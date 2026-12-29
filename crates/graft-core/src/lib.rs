@@ -27,8 +27,9 @@ pub use config_bridge::{
 pub use db::{canonicalize_workspace_path, default_db_path, GraftStore};
 pub use error::{GraftError, Result};
 pub use models::{
-    AcceptOutcome, AutoNodeInput, AutoUpsertResult, BriefSectionStats, CausalChain, CompiledBrief,
-    CreateNodeInput, Edge, EdgeKind, ExportResult, Node, NodeKind, NodeStatus, RedlineMatch,
-    RejectionOutcome, Session, ToolKind, Topic, TopicGraph, TopicStatus, UpdateNodeInput,
-    UpsertSessionInput, VerdictBy, Workspace,
+    compute_translation_source_hash, normalize_lang_code, AcceptOutcome, AutoNodeInput,
+    AutoUpsertResult, BriefSectionStats, CausalChain, ClearAutoNodesOutcome, CompiledBrief,
+    CreateNodeInput, Edge, EdgeKind, ExportResult, Node, NodeKind, NodeStatus, NodeTranslation,
+    RedlineMatch, RejectionOutcome, Session, ToolKind, Topic, TopicGraph, TopicStatus,
+    UpdateNodeInput, UpsertNodeTranslationInput, UpsertSessionInput, VerdictBy, Workspace,
 };

@@ -4,7 +4,7 @@
 //! in-memory database for tests), keeping target repositories completely untouched.
 
 use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -14,12 +14,14 @@ use uuid::Uuid;
 
 use crate::error::{GraftError, Result};
 use crate::models::{
-    now_rfc3339, CreateNodeInput, Edge, EdgeKind, Node, NodeKind, NodeStatus, Session, ToolKind,
-    Topic, TopicGraph, TopicStatus, UpdateNodeInput, UpsertSessionInput, VerdictBy, Workspace,
+    compute_translation_source_hash, normalize_lang_code, now_rfc3339, ClearAutoNodesOutcome,
+    CreateNodeInput, Edge, EdgeKind, Node, NodeKind, NodeStatus, NodeTranslation, Session,
+    ToolKind, Topic, TopicGraph, TopicStatus, UpdateNodeInput, UpsertNodeTranslationInput,
+    UpsertSessionInput, VerdictBy, Workspace,
 };
 use crate::{DEFAULT_DB_FILENAME, GRAFT_HOME_DIR};
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -148,6 +150,22 @@ CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE ON nodes BEGIN
     INSERT INTO nodes_fts(rowid, title, detail, verdict_reason)
     VALUES (new.rowid, new.title, new.detail, COALESCE(new.verdict_reason, ''));
 END;
+"#;
+
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS node_translations (
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    lang TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    verdict_reason TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (node_id, lang)
+);
+
+CREATE INDEX IF NOT EXISTS idx_node_translations_lang
+    ON node_translations(lang);
 "#;
 
 /// Returns the default Graft SQLite database path: `~/.graft/graft.db`.
@@ -486,11 +504,18 @@ impl GraftStore {
                     |row| row.get(0),
                 )?;
 
-                if applied < CURRENT_SCHEMA_VERSION {
+                if applied < 1 {
                     self.conn.execute_batch(SCHEMA_V1)?;
                     self.conn.execute(
-                        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                        params![CURRENT_SCHEMA_VERSION, now_rfc3339()],
+                        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+                        params![now_rfc3339()],
+                    )?;
+                }
+                if applied < 2 {
+                    self.conn.execute_batch(SCHEMA_V2)?;
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                        params![now_rfc3339()],
                     )?;
                 }
                 Ok(())
@@ -1218,6 +1243,272 @@ impl GraftStore {
                 }
             }
             Ok(affected > 0)
+        })
+    }
+
+    /// Safely clear unlocked auto-extracted nodes from `topic_id` while preserving ALL
+    /// `human_locked == true` nodes and ALL workspace global `RedLine` nodes
+    /// (`is_global_redline == true`).
+    ///
+    /// Bumps `topic.revision` only when `deleted_count > 0`. Incident edges and
+    /// `node_translations` for deleted nodes cascade-delete automatically via SQLite FKs.
+    pub fn clear_topic_auto_nodes(&self, topic_id: &str) -> Result<ClearAutoNodesOutcome> {
+        self.with_write_tx(|| {
+            let topic = self.get_topic(topic_id)?;
+            let deleted_count = self.conn.execute(
+                "DELETE FROM nodes
+                 WHERE topic_id = ?1
+                   AND human_locked = 0
+                   AND is_global_redline = 0",
+                params![topic_id],
+            )?;
+
+            let preserved_human_locked_count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM nodes WHERE topic_id = ?1 AND human_locked = 1",
+                params![topic_id],
+                |row| row.get(0),
+            )?;
+
+            let new_revision = if deleted_count > 0 {
+                self.bump_topic_revision(topic_id)?
+            } else {
+                topic.revision
+            };
+
+            Ok(ClearAutoNodesOutcome {
+                topic_id: topic.id,
+                deleted_count,
+                preserved_human_locked_count: preserved_human_locked_count.max(0) as usize,
+                new_revision,
+            })
+        })
+    }
+
+    // =========================================================================
+    // Display Translation Layer (`node_translations`) CRUD
+    // =========================================================================
+
+    /// Upsert a cached display-layer translation for a single existing node.
+    ///
+    /// Does not modify the canonical node or bump `topic.revision`.
+    /// Guards against out-of-order stale writes: if a hash-fresh translation already exists
+    /// for `(node_id, lang)` and `input.source_hash` does not match the live node's current
+    /// hash, the existing fresh translation is preserved and returned unchanged.
+    pub fn upsert_node_translation(
+        &self,
+        input: UpsertNodeTranslationInput,
+    ) -> Result<NodeTranslation> {
+        let validated = validate_translation_input(input)?;
+
+        self.with_write_tx(|| {
+            // Verify target node exists inside the write transaction and compute its live hash.
+            let node = self.get_node(&validated.node_id)?;
+            let expected_hash = node.translation_source_hash();
+            let now = now_rfc3339();
+
+            self.conn.execute(
+                "INSERT INTO node_translations (
+                    node_id, lang, source_hash, title, detail, verdict_reason, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(node_id, lang) DO UPDATE SET
+                    source_hash = excluded.source_hash,
+                    title = excluded.title,
+                    detail = excluded.detail,
+                    verdict_reason = excluded.verdict_reason,
+                    updated_at = excluded.updated_at
+                 WHERE node_translations.source_hash != ?8 OR excluded.source_hash = ?8",
+                params![
+                    validated.node_id,
+                    validated.lang,
+                    validated.source_hash,
+                    validated.title,
+                    validated.detail,
+                    validated.verdict_reason,
+                    now,
+                    expected_hash,
+                ],
+            )?;
+
+            self.conn
+                .query_row(
+                    "SELECT node_id, lang, source_hash, title, detail, verdict_reason, updated_at
+                     FROM node_translations
+                     WHERE node_id = ?1 AND lang = ?2",
+                    params![validated.node_id, validated.lang],
+                    row_to_node_translation,
+                )
+                .map_err(GraftError::from)
+        })
+    }
+
+    /// Atomically upsert a batch of node translations inside a single write transaction.
+    ///
+    /// Validates all inputs up front so malformed entries fail the entire batch cleanly.
+    /// Entries targeting nodes that no longer exist are skipped gracefully without failing
+    /// the batch, and stale out-of-order writes never overwrite an already-fresh cached row.
+    /// Returns the exact count of distinct `(node_id, lang)` rows actually inserted or updated.
+    pub fn upsert_node_translations_batch(
+        &self,
+        inputs: Vec<UpsertNodeTranslationInput>,
+    ) -> Result<usize> {
+        if inputs.is_empty() {
+            return Ok(0);
+        }
+
+        let validated: Vec<ValidatedTranslationInput> = inputs
+            .into_iter()
+            .map(validate_translation_input)
+            .collect::<Result<Vec<_>>>()?;
+
+        self.with_write_tx(|| {
+            let now = now_rfc3339();
+            let mut node_stmt = self
+                .conn
+                .prepare("SELECT title, detail, verdict_reason FROM nodes WHERE id = ?1")?;
+            let mut upsert_stmt = self.conn.prepare(
+                "INSERT INTO node_translations (
+                    node_id, lang, source_hash, title, detail, verdict_reason, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(node_id, lang) DO UPDATE SET
+                    source_hash = excluded.source_hash,
+                    title = excluded.title,
+                    detail = excluded.detail,
+                    verdict_reason = excluded.verdict_reason,
+                    updated_at = excluded.updated_at
+                 WHERE node_translations.source_hash != ?8 OR excluded.source_hash = ?8",
+            )?;
+
+            let mut upserted_keys: HashSet<(String, String)> = HashSet::new();
+            for item in validated {
+                let Some((node_title, node_detail, node_verdict_reason)) = node_stmt
+                    .query_row(params![item.node_id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .optional()?
+                else {
+                    continue;
+                };
+                let expected_hash = compute_translation_source_hash(
+                    &node_title,
+                    &node_detail,
+                    node_verdict_reason.as_deref(),
+                );
+                let affected = upsert_stmt.execute(params![
+                    item.node_id,
+                    item.lang,
+                    item.source_hash,
+                    item.title,
+                    item.detail,
+                    item.verdict_reason,
+                    now,
+                    expected_hash,
+                ])?;
+                if affected > 0 {
+                    upserted_keys.insert((item.node_id, item.lang));
+                }
+            }
+
+            Ok(upserted_keys.len())
+        })
+    }
+
+    /// Return all hash-fresh display translations in `lang` for every node visible in
+    /// `topic_id` (nodes belonging to `topic_id` plus active workspace global `RedLine` nodes).
+    ///
+    /// Cached translations whose `source_hash` no longer matches
+    /// `compute_translation_source_hash(node)` are automatically excluded.
+    pub fn list_translations_for_topic(
+        &self,
+        topic_id: &str,
+        lang: &str,
+    ) -> Result<HashMap<String, NodeTranslation>> {
+        let norm_lang = normalize_lang_code(lang);
+        if norm_lang.is_empty() {
+            return Err(GraftError::InvalidInput(format!(
+                "invalid translation language code: `{lang}`"
+            )));
+        }
+
+        self.with_read_tx(|| {
+            let topic = self.get_topic(topic_id)?;
+            let mut stmt = self.conn.prepare(
+                "SELECT t.node_id, t.lang, t.source_hash, t.title, t.detail, t.verdict_reason,
+                        t.updated_at, n.title, n.detail, n.verdict_reason
+                 FROM node_translations t
+                 JOIN nodes n ON n.id = t.node_id
+                 WHERE t.lang = ?1
+                   AND (
+                       n.topic_id = ?2
+                       OR (
+                           n.workspace_id = ?3
+                           AND n.is_global_redline = 1
+                           AND n.kind = 'red_line'
+                           AND n.status NOT IN ('rejected', 'superseded')
+                       )
+                   )",
+            )?;
+
+            let rows = stmt.query_map(
+                params![norm_lang, topic_id, topic.workspace_id],
+                |row| {
+                    let translation = row_to_node_translation(row)?;
+                    let node_title: String = row.get(7)?;
+                    let node_detail: String = row.get(8)?;
+                    let node_verdict_reason: Option<String> = row.get(9)?;
+                    Ok((translation, node_title, node_detail, node_verdict_reason))
+                },
+            )?;
+
+            let mut fresh = HashMap::new();
+            for row in rows {
+                let (translation, node_title, node_detail, node_verdict_reason) = row?;
+                let expected_hash = compute_translation_source_hash(
+                    &node_title,
+                    &node_detail,
+                    node_verdict_reason.as_deref(),
+                );
+                if translation.source_hash == expected_hash {
+                    fresh.insert(translation.node_id.clone(), translation);
+                }
+            }
+
+            Ok(fresh)
+        })
+    }
+
+    /// Return all nodes visible in `topic_id` (topic nodes plus active workspace global
+    /// `RedLine` nodes, deduplicated in deterministic order) that do not currently have a
+    /// hash-fresh translation in `lang`.
+    pub fn list_untranslated_nodes_for_topic(
+        &self,
+        topic_id: &str,
+        lang: &str,
+    ) -> Result<Vec<Node>> {
+        let norm_lang = normalize_lang_code(lang);
+        if norm_lang.is_empty() {
+            return Err(GraftError::InvalidInput(format!(
+                "invalid translation language code: `{lang}`"
+            )));
+        }
+
+        self.with_read_tx(|| {
+            let topic = self.get_topic(topic_id)?;
+            let topic_nodes = self.list_nodes(topic_id)?;
+            let global_redlines = self.list_global_redlines(&topic.workspace_id)?;
+            let fresh = self.list_translations_for_topic(topic_id, &norm_lang)?;
+
+            let mut seen = HashSet::new();
+            let mut untranslated = Vec::new();
+            for node in topic_nodes.into_iter().chain(global_redlines) {
+                if seen.insert(node.id.clone()) && !fresh.contains_key(&node.id) {
+                    untranslated.push(node);
+                }
+            }
+            Ok(untranslated)
         })
     }
 
@@ -2063,6 +2354,73 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         last_event_at: row.get(15)?,
         created_at: row.get(16)?,
         updated_at: row.get(17)?,
+    })
+}
+
+struct ValidatedTranslationInput {
+    node_id: String,
+    lang: String,
+    source_hash: String,
+    title: String,
+    detail: String,
+    verdict_reason: Option<String>,
+}
+
+fn validate_translation_input(
+    input: UpsertNodeTranslationInput,
+) -> Result<ValidatedTranslationInput> {
+    let node_id = input.node_id.trim();
+    if node_id.is_empty() {
+        return Err(GraftError::InvalidInput(
+            "translation node_id cannot be empty".to_string(),
+        ));
+    }
+    let lang = normalize_lang_code(&input.lang);
+    if lang.is_empty() {
+        return Err(GraftError::InvalidInput(format!(
+            "invalid translation language code: `{}`",
+            input.lang
+        )));
+    }
+    let source_hash = input.source_hash.trim();
+    if source_hash.is_empty() || source_hash.chars().any(char::is_control) {
+        return Err(GraftError::InvalidInput(
+            "translation source_hash cannot be empty or contain control characters".to_string(),
+        ));
+    }
+    let title = input.title.trim();
+    if title.is_empty() {
+        return Err(GraftError::InvalidInput(
+            "translation title cannot be empty".to_string(),
+        ));
+    }
+    let detail = input.detail.trim().to_string();
+    let verdict_reason = input
+        .verdict_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    Ok(ValidatedTranslationInput {
+        node_id: node_id.to_string(),
+        lang,
+        source_hash: source_hash.to_string(),
+        title: title.to_string(),
+        detail,
+        verdict_reason,
+    })
+}
+
+pub(crate) fn row_to_node_translation(row: &Row<'_>) -> rusqlite::Result<NodeTranslation> {
+    Ok(NodeTranslation {
+        node_id: row.get(0)?,
+        lang: row.get(1)?,
+        source_hash: row.get(2)?,
+        title: row.get(3)?,
+        detail: row.get(4)?,
+        verdict_reason: row.get(5)?,
+        updated_at: row.get(6)?,
     })
 }
 

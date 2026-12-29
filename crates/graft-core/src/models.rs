@@ -627,3 +627,321 @@ pub struct TopicGraph {
     pub global_redlines: Vec<Node>,
     pub edges: Vec<Edge>,
 }
+
+/// Persistent display-layer translation for a reasoning node in a target language.
+///
+/// Stored separately from canonical reasoning nodes so graph logic, FTS5 red-line
+/// matching, and deterministic brief compilation remain untouched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeTranslation {
+    pub node_id: String,
+    pub lang: String,
+    pub source_hash: String,
+    pub title: String,
+    pub detail: String,
+    pub verdict_reason: Option<String>,
+    pub updated_at: String,
+}
+
+/// Input payload for upserting a display-layer translation for a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertNodeTranslationInput {
+    pub node_id: String,
+    pub lang: String,
+    pub source_hash: String,
+    pub title: String,
+    pub detail: String,
+    pub verdict_reason: Option<String>,
+}
+
+/// Outcome of safely clearing unlocked auto-extracted nodes from a Topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearAutoNodesOutcome {
+    pub topic_id: String,
+    pub deleted_count: usize,
+    /// Number of `human_locked == true` nodes in `topic_id` preserved by the cleanup
+    /// (unlocked workspace global `RedLine` nodes in `topic_id` are also preserved).
+    pub preserved_human_locked_count: usize,
+    pub new_revision: i64,
+}
+
+impl Node {
+    /// Compute the deterministic translation source hash for this node's translatable fields
+    /// (`title`, `detail`, and `verdict_reason`).
+    pub fn translation_source_hash(&self) -> String {
+        compute_translation_source_hash(&self.title, &self.detail, self.verdict_reason.as_deref())
+    }
+}
+
+/// Normalize a BCP-47 or POSIX locale string into a canonical display-translation language code.
+///
+/// Examples:
+/// - `"zh_CN.UTF-8"`, `"zh-Hans-CN"`, `"zh"` -> `"zh-CN"`
+/// - `"zh-TW"`, `"zh-Hant"`, `"zh_TW.UTF-8"` -> `"zh-TW"`
+/// - `"en_US.UTF-8"`, `"en-US"`, `"en"` -> `"en"`
+/// - `"ja_JP.UTF-8"` -> `"ja-JP"`
+/// - Empty strings, whitespace-only strings, control characters, or malformed tags -> `""`.
+pub fn normalize_lang_code(raw: &str) -> String {
+    if raw.chars().any(char::is_control) {
+        return String::new();
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return String::new();
+    }
+
+    // Strip optional POSIX `@modifier` suffix (e.g. `@euro`), validating safe characters.
+    let without_modifier = match trimmed.split_once('@') {
+        Some((before, modifier)) => {
+            if modifier.is_empty()
+                || !modifier
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return String::new();
+            }
+            before
+        }
+        None => trimmed,
+    };
+
+    // Strip optional POSIX `.codeset` suffix (e.g. `.UTF-8`), validating safe characters.
+    let base = match without_modifier.split_once('.') {
+        Some((before, codeset)) => {
+            if codeset.is_empty()
+                || !codeset
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return String::new();
+            }
+            before
+        }
+        None => without_modifier,
+    };
+
+    if base.is_empty()
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return String::new();
+    }
+
+    let subtags: Vec<&str> = base.split(['-', '_']).collect();
+    if subtags.is_empty() {
+        return String::new();
+    }
+    for sub in &subtags {
+        if sub.is_empty() || sub.len() > 8 || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return String::new();
+        }
+    }
+
+    // Validate RFC 5646 §2.1 BCP-47 subtag grammar:
+    //   language (2*3ALPHA)
+    //   *0..3("-" extlang (3ALPHA))
+    //   ["-" script (4ALPHA)]
+    //   ["-" region (2ALPHA / 3DIGIT)]
+    //   *("-" variant (5*8alnum / DIGIT 3alnum))
+    //   *("-" extension (singleton 1*("-" 2*8alnum)))
+    //   ["-" privateuse ("x" 1*("-" 1*8alnum))]
+    let primary_raw = subtags[0];
+    if !(2..=3).contains(&primary_raw.len())
+        || !primary_raw.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return String::new();
+    }
+    let primary = primary_raw.to_ascii_lowercase();
+
+    let mut idx = 1;
+
+    // Optional extlang subtags: up to 3 `3ALPHA` subtags.
+    let mut extlangs: Vec<String> = Vec::new();
+    while idx < subtags.len() && extlangs.len() < 3 {
+        let sub = subtags[idx];
+        if sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            extlangs.push(sub.to_ascii_lowercase());
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Optional script subtag: `4ALPHA` (Titlecase).
+    let mut script: Option<String> = None;
+    if idx < subtags.len() {
+        let sub = subtags[idx];
+        if sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let mut bytes = sub.to_ascii_lowercase().into_bytes();
+            bytes[0] = bytes[0].to_ascii_uppercase();
+            script = Some(String::from_utf8(bytes).unwrap_or_default());
+            idx += 1;
+        }
+    }
+
+    // Optional region subtag: `2ALPHA` or `3DIGIT` (UPPERCASE).
+    let mut region: Option<String> = None;
+    if idx < subtags.len() {
+        let sub = subtags[idx];
+        let is_alpha_region = sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic());
+        let is_digit_region = sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit());
+        if is_alpha_region || is_digit_region {
+            region = Some(sub.to_ascii_uppercase());
+            idx += 1;
+        }
+    }
+
+    // Zero or more unique variant subtags: `5*8alnum` or `DIGIT 3alnum`.
+    let mut variants: Vec<String> = Vec::new();
+    while idx < subtags.len() {
+        let sub = subtags[idx];
+        let is_long_variant = (5..=8).contains(&sub.len());
+        let is_digit_variant = sub.len() == 4 && sub.as_bytes()[0].is_ascii_digit();
+        if is_long_variant || is_digit_variant {
+            let lower = sub.to_ascii_lowercase();
+            if variants.contains(&lower) {
+                return String::new();
+            }
+            variants.push(lower);
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Zero or more extensions with unique non-'x' 1-char singletons, each followed by >=1 `2..=8alnum`.
+    let mut extension_singletons: Vec<u8> = Vec::new();
+    let mut extensions: Vec<String> = Vec::new();
+    while idx < subtags.len() {
+        let singleton_str = subtags[idx];
+        if singleton_str.len() == 1 {
+            let singleton = singleton_str.as_bytes()[0].to_ascii_lowercase();
+            if singleton == b'x' {
+                break;
+            }
+            if extension_singletons.contains(&singleton) {
+                return String::new();
+            }
+            extension_singletons.push(singleton);
+            idx += 1;
+
+            let start = idx;
+            while idx < subtags.len() && (2..=8).contains(&subtags[idx].len()) {
+                idx += 1;
+            }
+            if idx == start {
+                // Dangling extension singleton with zero payload subtags.
+                return String::new();
+            }
+            extensions.push((singleton as char).to_string());
+            for payload in &subtags[start..idx] {
+                extensions.push(payload.to_ascii_lowercase());
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Optional privateuse: `x` followed by >=1 `1..=8alnum`.
+    let mut privateuse: Vec<String> = Vec::new();
+    if idx < subtags.len() && subtags[idx].eq_ignore_ascii_case("x") {
+        idx += 1;
+        if idx == subtags.len() {
+            // Dangling privateuse singleton `x` with zero payload subtags.
+            return String::new();
+        }
+        privateuse.push("x".to_string());
+        while idx < subtags.len() {
+            privateuse.push(subtags[idx].to_ascii_lowercase());
+            idx += 1;
+        }
+    }
+
+    // Reject if any trailing subtag did not conform to RFC 5646 §2.1 grammar.
+    if idx != subtags.len() {
+        return String::new();
+    }
+
+    if primary == "en" {
+        return "en".to_string();
+    }
+
+    if primary == "zh" {
+        // Inspect ONLY parsed BCP-47 script and region subtags (never extension/privateuse payloads).
+        if let Some(ref sc) = script {
+            if sc == "Hans" {
+                return "zh-CN".to_string();
+            }
+            if sc == "Hant" {
+                return "zh-TW".to_string();
+            }
+        }
+        if let Some(ref reg) = region {
+            if matches!(reg.as_str(), "TW" | "HK" | "MO") {
+                return "zh-TW".to_string();
+            }
+        }
+        return "zh-CN".to_string();
+    }
+
+    let mut normalized = Vec::with_capacity(subtags.len());
+    normalized.push(primary);
+    normalized.extend(extlangs);
+    if let Some(sc) = script {
+        normalized.push(sc);
+    }
+    if let Some(reg) = region {
+        normalized.push(reg);
+    }
+    normalized.extend(variants);
+    normalized.extend(extensions);
+    normalized.extend(privateuse);
+
+    normalized.join("-")
+}
+
+/// Compute a deterministic 32-hex-char (128-bit) digest over length-prefixed
+/// `(title, detail, verdict_reason)` using standard 128-bit FNV-1a.
+///
+/// Any modification to `title`, `detail`, or `verdict_reason` (including `None` vs `Some("")`)
+/// produces a different hash, automatically invalidating stale cached translations.
+pub fn compute_translation_source_hash(
+    title: &str,
+    detail: &str,
+    verdict_reason: Option<&str>,
+) -> String {
+    const FNV1A_128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+    #[inline]
+    fn update(hash: &mut u128, bytes: &[u8]) {
+        for &b in bytes {
+            *hash ^= u128::from(b);
+            *hash = hash.wrapping_mul(FNV1A_128_PRIME);
+        }
+    }
+
+    let mut hash = FNV1A_128_OFFSET_BASIS;
+
+    update(&mut hash, &(title.len() as u64).to_be_bytes());
+    update(&mut hash, title.as_bytes());
+
+    update(&mut hash, &(detail.len() as u64).to_be_bytes());
+    update(&mut hash, detail.as_bytes());
+
+    match verdict_reason {
+        None => update(&mut hash, &[0u8]),
+        Some(reason) => {
+            update(&mut hash, &[1u8]);
+            update(&mut hash, &(reason.len() as u64).to_be_bytes());
+            update(&mut hash, reason.as_bytes());
+        }
+    }
+
+    // Domain trailer ensures full 128-bit avalanche even on single-bit changes at the final byte.
+    update(&mut hash, b"graft-i18n-v1");
+
+    format!("{hash:032x}")
+}

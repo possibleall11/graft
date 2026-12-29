@@ -13,9 +13,10 @@ use graft_core::config_bridge::{
     unregister_codex_mcp_at, CodexProfileOptions,
 };
 use graft_core::{
-    estimate_tokens, AutoNodeInput, AutoUpsertResult, CreateNodeInput, EdgeKind, GraftError,
-    GraftStore, NodeKind, NodeStatus, ToolKind, TopicGraph, TopicStatus, UpdateNodeInput,
-    UpsertSessionInput, VerdictBy,
+    compute_translation_source_hash, estimate_tokens, normalize_lang_code, AutoNodeInput,
+    AutoUpsertResult, ClearAutoNodesOutcome, CreateNodeInput, EdgeKind, GraftError, GraftStore,
+    NodeKind, NodeStatus, ToolKind, TopicGraph, TopicStatus, UpdateNodeInput,
+    UpsertNodeTranslationInput, UpsertSessionInput, VerdictBy,
 };
 use uuid::Uuid;
 
@@ -2631,4 +2632,1162 @@ fn test_failed_export_leaves_target_repo_completely_clean() {
         !clean_repo.join(".graft").exists(),
         "failed export with cross-workspace topic polluted repo with .graft/"
     );
+}
+
+// =============================================================================
+// Feature 6A: Display Translation Layer (Schema v2) & Safe Auto-Node Cleanup
+// =============================================================================
+
+#[test]
+fn test_schema_v1_to_v2_seamless_migration_preserves_existing_data() {
+    let dir = TempDir::new("migrate-v1-v2");
+    let db_path = dir.path().join("graft.db");
+    let repo_dir = dir.path().join("legacy-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let canon_repo = fs::canonicalize(&repo_dir)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    // 1. Initialize an exact v1 database manually (without `node_translations`).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );
+            CREATE TABLE workspaces (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL UNIQUE,
+                active_topic_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE topics (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                revision INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE nodes (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'proposed',
+                verdict_reason TEXT,
+                verdict_by TEXT,
+                is_global_redline INTEGER NOT NULL DEFAULT 0,
+                human_locked INTEGER NOT NULL DEFAULT 0,
+                source_tool TEXT,
+                source_session_id TEXT,
+                file_anchors_json TEXT NOT NULL DEFAULT '[]',
+                confidence REAL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE edges (
+                id TEXT PRIMARY KEY,
+                topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+                from_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                to_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(from_id, to_id, kind)
+            );
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+                topic_id TEXT REFERENCES topics(id) ON DELETE SET NULL,
+                tool TEXT NOT NULL,
+                external_session_id TEXT,
+                log_path TEXT NOT NULL UNIQUE,
+                cwd TEXT,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                byte_offset INTEGER NOT NULL DEFAULT 0,
+                line_cursor INTEGER NOT NULL DEFAULT 0,
+                epoch INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                last_event_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE kv_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE nodes_fts USING fts5(
+                title, detail, verdict_reason,
+                content='nodes', content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TRIGGER nodes_ai AFTER INSERT ON nodes BEGIN
+                INSERT INTO nodes_fts(rowid, title, detail, verdict_reason)
+                VALUES (new.rowid, new.title, new.detail, COALESCE(new.verdict_reason, ''));
+            END;
+            CREATE TRIGGER nodes_ad AFTER DELETE ON nodes BEGIN
+                INSERT INTO nodes_fts(nodes_fts, rowid, title, detail, verdict_reason)
+                VALUES ('delete', old.rowid, old.title, old.detail, COALESCE(old.verdict_reason, ''));
+            END;
+            CREATE TRIGGER nodes_au AFTER UPDATE ON nodes BEGIN
+                INSERT INTO nodes_fts(nodes_fts, rowid, title, detail, verdict_reason)
+                VALUES ('delete', old.rowid, old.title, old.detail, COALESCE(old.verdict_reason, ''));
+                INSERT INTO nodes_fts(rowid, title, detail, verdict_reason)
+                VALUES (new.rowid, new.title, new.detail, COALESCE(new.verdict_reason, ''));
+            END;
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (1, '2026-01-01T00:00:00.000000Z');
+            "#,
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO workspaces (id, name, root_path, active_topic_id, created_at, updated_at)
+             VALUES ('ws-1', 'legacy-repo', ?1, 'topic-1', '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z')",
+            rusqlite::params![canon_repo],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO topics (id, workspace_id, title, summary, status, revision, created_at, updated_at)
+             VALUES ('topic-1', 'ws-1', 'Legacy Topic', 'Pre-v2 data', 'active', 7, '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (
+                id, workspace_id, topic_id, kind, title, detail, status,
+                verdict_reason, verdict_by, is_global_redline, human_locked,
+                source_tool, source_session_id, file_anchors_json, confidence,
+                created_at, updated_at
+             ) VALUES (
+                'node-1', 'ws-1', 'topic-1', 'goal', 'Zero repo pollution',
+                'Keep all database files under ~/.graft', 'accepted',
+                'Verified invariant', 'human', 0, 1,
+                'codex', 'sess-1', '[\"crates/graft-core/src/db.rs\"]', 0.95,
+                '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z'
+             )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at)
+             VALUES ('display_lang', 'zh-CN', '2026-01-01T00:00:00.000000Z')",
+            [],
+        )
+        .unwrap();
+
+        let has_translations_before: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'node_translations')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_translations_before);
+    }
+
+    // 2. Reopen with GraftStore::open — must upgrade seamlessly to v2 without losing any data.
+    {
+        let store = GraftStore::open(&db_path).expect("seamlessly migrate v1 -> v2");
+        let ws = store.get_workspace("ws-1").unwrap();
+        assert_eq!(ws.name, "legacy-repo");
+        assert_eq!(ws.root_path, canon_repo);
+
+        let topic = store.get_topic("topic-1").unwrap();
+        assert_eq!(topic.title, "Legacy Topic");
+        assert_eq!(topic.revision, 7);
+
+        let node = store.get_node("node-1").unwrap();
+        assert_eq!(node.title, "Zero repo pollution");
+        assert!(node.human_locked);
+        assert_eq!(store.get_setting("display_lang").unwrap().as_deref(), Some("zh-CN"));
+
+        // FTS5 search still works on migrated v1 rows.
+        let search = store
+            .search_nodes("ws-1", Some("topic-1"), "pollution", 10)
+            .unwrap();
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].id, "node-1");
+
+        // Can immediately persist and retrieve a translation for the migrated v1 node.
+        let tr = store
+            .upsert_node_translation(UpsertNodeTranslationInput {
+                node_id: node.id.clone(),
+                lang: "zh_CN.UTF-8".to_string(),
+                source_hash: node.translation_source_hash(),
+                title: "零仓库污染".to_string(),
+                detail: "所有数据库文件仅保存在 ~/.graft 下".to_string(),
+                verdict_reason: Some("已验证的不变量".to_string()),
+            })
+            .unwrap();
+        assert_eq!(tr.lang, "zh-CN");
+        assert_eq!(store.get_topic("topic-1").unwrap().revision, 7);
+    }
+
+    // 3. Inspect raw SQLite metadata and verify second reopen is cleanly idempotent.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let max_version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(max_version, 2);
+
+        let version_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_count, 2);
+
+        let has_index: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_node_translations_lang')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_index);
+
+        conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')", [])
+            .expect("FTS5 index healthy after v1 -> v2 migration");
+    }
+
+    let reopened = GraftStore::open(&db_path).unwrap();
+    let fresh = reopened
+        .list_translations_for_topic("topic-1", "zh-CN")
+        .unwrap();
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh["node-1"].title, "零仓库污染");
+}
+
+#[test]
+fn test_normalize_lang_code_and_translation_source_hash() {
+    // Simplified Chinese canonicalization
+    for raw in [
+        "zh",
+        "ZH",
+        "zh-cn",
+        "zh-CN",
+        "zh_CN",
+        "zh_CN.UTF-8",
+        "zh_CN.utf8",
+        "zh-Hans",
+        "zh-Hans-CN",
+        "zh_Hans_CN",
+        "zh-SG",
+        "zh-Hans-HK",
+        "  zh_CN.UTF-8  ",
+    ] {
+        assert_eq!(normalize_lang_code(raw), "zh-CN", "input={raw:?}");
+    }
+
+    // Traditional Chinese canonicalization
+    for raw in [
+        "zh-TW",
+        "zh_TW",
+        "zh_TW.UTF-8",
+        "zh-Hant",
+        "zh-Hant-TW",
+        "zh_Hant_TW",
+        "zh-HK",
+        "zh-Hant-HK",
+        "zh-MO",
+        "  zh-Hant  ",
+    ] {
+        assert_eq!(normalize_lang_code(raw), "zh-TW", "input={raw:?}");
+    }
+
+    // English canonicalization
+    for raw in [
+        "en",
+        "EN",
+        "en-US",
+        "en_US",
+        "en_US.UTF-8",
+        "en-GB",
+        "en_AU.UTF-8@euro",
+        "  en-US ",
+    ] {
+        assert_eq!(normalize_lang_code(raw), "en", "input={raw:?}");
+    }
+
+    // Other BCP-47 / POSIX locales
+    assert_eq!(normalize_lang_code("ja"), "ja");
+    assert_eq!(normalize_lang_code("ja_JP.UTF-8"), "ja-JP");
+    assert_eq!(normalize_lang_code("ko_kr"), "ko-KR");
+    assert_eq!(normalize_lang_code("pt_br"), "pt-BR");
+    assert_eq!(normalize_lang_code("fr_FR.UTF-8@euro"), "fr-FR");
+    assert_eq!(normalize_lang_code("es-419"), "es-419");
+    assert_eq!(normalize_lang_code("sr_cyrl_rs.UTF-8"), "sr-Cyrl-RS");
+
+    // Idempotency
+    for canonical in ["zh-CN", "zh-TW", "en", "ja-JP", "sr-Cyrl-RS"] {
+        assert_eq!(normalize_lang_code(canonical), canonical);
+    }
+
+    // Empty, control characters, and malformed inputs rejected (`""`)
+    for invalid in [
+        "",
+        "   ",
+        "\n",
+        "\t",
+        "\r",
+        "zh-CN\n",
+        "zh\0CN",
+        "en\r\n",
+        "\x1b[31mzh",
+        "zh\x7fCN",
+        "zh CN",
+        "zh/CN",
+        "../zh",
+        "zh;DROP",
+        "zh--CN",
+        "-zh",
+        "zh-",
+        "zh_",
+        "en.",
+        "en@",
+        ".UTF-8",
+        "@euro",
+        "123",
+        "a",
+        "C",
+        "POSIX",
+        "toolonglang",
+        "zh-123456789",
+        "中文",
+    ] {
+        assert_eq!(normalize_lang_code(invalid), "", "expected rejection for {invalid:?}");
+    }
+
+    // Deterministic 32-hex-char 128-bit translation source hash
+    let h1 = compute_translation_source_hash("Title", "Detail", Some("Reason"));
+    let h2 = compute_translation_source_hash("Title", "Detail", Some("Reason"));
+    assert_eq!(h1, h2);
+    assert_eq!(h1.len(), 32);
+    assert!(h1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+    // Single-char edit to any field invalidates hash
+    assert_ne!(h1, compute_translation_source_hash("Title!", "Detail", Some("Reason")));
+    assert_ne!(h1, compute_translation_source_hash("Title", "Detail!", Some("Reason")));
+    assert_ne!(h1, compute_translation_source_hash("Title", "Detail", Some("Reason!")));
+    assert_ne!(h1, compute_translation_source_hash("Title", "Detail", None));
+
+    // Distinguishes None vs Some("") and prevents field-boundary concatenation collisions
+    assert_ne!(
+        compute_translation_source_hash("A", "B", None),
+        compute_translation_source_hash("A", "B", Some(""))
+    );
+    assert_ne!(
+        compute_translation_source_hash("ab", "c", None),
+        compute_translation_source_hash("a", "bc", None)
+    );
+    assert_ne!(
+        compute_translation_source_hash("a", "bc", None),
+        compute_translation_source_hash("a", "b", Some("c"))
+    );
+}
+
+#[test]
+fn test_node_translations_crud_batch_invalidation_cascade_and_global_redline_visibility() {
+    let dir = TempDir::new("i18n-crud");
+    let db_path = dir.path().join("graft.db");
+    let store = GraftStore::open(&db_path).unwrap();
+    let ws = store
+        .get_or_create_workspace(dir.path().join("repo"), Some("demo"))
+        .unwrap();
+    let topic_a = store.create_topic(&ws.id, "Topic A", "", true).unwrap();
+    let topic_b = store.create_topic(&ws.id, "Topic B", "", false).unwrap();
+
+    let mut n1_in = CreateNodeInput::new(
+        &ws.id,
+        &topic_a.id,
+        NodeKind::Goal,
+        "Keep brief compiler deterministic",
+    );
+    n1_in.detail = "No synchronous LLM calls during brief compilation".to_string();
+    n1_in.verdict_reason = Some("Latency budget is 50ms".to_string());
+    let n1 = store.create_node(n1_in).unwrap();
+
+    let mut n2_in = CreateNodeInput::new(
+        &ws.id,
+        &topic_a.id,
+        NodeKind::Proposal,
+        "Cache translations in SQLite",
+    );
+    n2_in.detail = "Keyed by (node_id, lang)".to_string();
+    let n2 = store.create_node(n2_in).unwrap();
+
+    // Global active RedLine living in topic_a (must be visible from topic_b too!)
+    let mut rl_in = CreateNodeInput::new(
+        &ws.id,
+        &topic_a.id,
+        NodeKind::RedLine,
+        "Never write state into target repo",
+    );
+    rl_in.detail = "Store everything in ~/.graft/graft.db".to_string();
+    rl_in.status = NodeStatus::Accepted;
+    rl_in.is_global_redline = true;
+    rl_in.human_locked = true;
+    let global_rl = store.create_node(rl_in).unwrap();
+
+    // Revoked (Rejected) global RedLine in topic_a — must NOT leak into topic_b.
+    let mut revoked_rl_in = CreateNodeInput::new(
+        &ws.id,
+        &topic_a.id,
+        NodeKind::RedLine,
+        "Deprecated temporary ban",
+    );
+    revoked_rl_in.status = NodeStatus::Rejected;
+    revoked_rl_in.is_global_redline = true;
+    let revoked_rl = store.create_node(revoked_rl_in).unwrap();
+
+    let b_node = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic_b.id,
+            NodeKind::Premise,
+            "Topic B premise",
+        ))
+        .unwrap();
+
+    // 1. Validation checks on single upsert & listing
+    assert!(matches!(
+        store.upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: "   ".to_string(),
+            lang: "zh-CN".to_string(),
+            source_hash: "abc".to_string(),
+            title: "标题".to_string(),
+            detail: String::new(),
+            verdict_reason: None,
+        }),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "zh\0CN".to_string(),
+            source_hash: "abc".to_string(),
+            title: "标题".to_string(),
+            detail: String::new(),
+            verdict_reason: None,
+        }),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "zh-CN".to_string(),
+            source_hash: "  ".to_string(),
+            title: "标题".to_string(),
+            detail: String::new(),
+            verdict_reason: None,
+        }),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "zh-CN".to_string(),
+            source_hash: "abc".to_string(),
+            title: "   ".to_string(),
+            detail: String::new(),
+            verdict_reason: None,
+        }),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: "missing-node-id".to_string(),
+            lang: "zh-CN".to_string(),
+            source_hash: "abc".to_string(),
+            title: "标题".to_string(),
+            detail: String::new(),
+            verdict_reason: None,
+        }),
+        Err(GraftError::NotFound { entity: "node", .. })
+    ));
+    assert!(matches!(
+        store.list_translations_for_topic("missing-topic", "zh-CN"),
+        Err(GraftError::NotFound { entity: "topic", .. })
+    ));
+    assert!(matches!(
+        store.list_translations_for_topic(&topic_a.id, ""),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.list_untranslated_nodes_for_topic(&topic_a.id, "en\n"),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // 2. Initially all nodes visible in topic_a (4, deduplicated) and topic_b (b_node + global_rl = 2) are untranslated.
+    let unt_a0 = store
+        .list_untranslated_nodes_for_topic(&topic_a.id, "zh_CN.UTF-8")
+        .unwrap();
+    assert_eq!(unt_a0.len(), 4);
+    let unt_b0 = store
+        .list_untranslated_nodes_for_topic(&topic_b.id, "zh-CN")
+        .unwrap();
+    let unt_b0_ids: Vec<&str> = unt_b0.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(unt_b0_ids, vec![b_node.id.as_str(), global_rl.id.as_str()]);
+    assert!(!unt_b0_ids.contains(&revoked_rl.id.as_str()));
+
+    // 3. Single upsert normalizes lang, updates in place on conflict, and does NOT bump topic revision.
+    let rev_a_before = store.get_topic(&topic_a.id).unwrap().revision;
+    let t1 = store
+        .upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "zh_CN.UTF-8".to_string(),
+            source_hash: n1.translation_source_hash(),
+            title: "  保持简报编译器确定性  ".to_string(),
+            detail: "  简报编译期间不调用同步 LLM  ".to_string(),
+            verdict_reason: Some("  延迟预算为 50ms  ".to_string()),
+        })
+        .unwrap();
+    assert_eq!(t1.lang, "zh-CN");
+    assert_eq!(t1.title, "保持简报编译器确定性");
+    assert_eq!(t1.detail, "简报编译期间不调用同步 LLM");
+    assert_eq!(t1.verdict_reason.as_deref(), Some("延迟预算为 50ms"));
+    assert_eq!(store.get_topic(&topic_a.id).unwrap().revision, rev_a_before);
+
+    // Updating same (node_id, lang) via alias "zh-Hans-CN" overwrites cleanly.
+    let t1_v2 = store
+        .upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "zh-Hans-CN".to_string(),
+            source_hash: n1.translation_source_hash(),
+            title: "保持简报编译器完全确定性".to_string(),
+            detail: "编译期间禁止同步 LLM 调用".to_string(),
+            verdict_reason: Some("延迟预算 50ms".to_string()),
+        })
+        .unwrap();
+    assert_eq!(t1_v2.lang, "zh-CN");
+    assert_eq!(t1_v2.title, "保持简报编译器完全确定性");
+
+    // 4. Atomic batch upsert: invalid entry fails the whole batch without partial writes.
+    assert!(matches!(
+        store.upsert_node_translations_batch(vec![
+            UpsertNodeTranslationInput {
+                node_id: n2.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: n2.translation_source_hash(),
+                title: "在 SQLite 中缓存翻译".to_string(),
+                detail: "按 (node_id, lang) 作为主键".to_string(),
+                verdict_reason: None,
+            },
+            UpsertNodeTranslationInput {
+                node_id: global_rl.id.clone(),
+                lang: "".to_string(), // invalid!
+                source_hash: global_rl.translation_source_hash(),
+                title: "严禁向目标仓库写入状态".to_string(),
+                detail: String::new(),
+                verdict_reason: None,
+            },
+        ]),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(!store
+        .list_translations_for_topic(&topic_a.id, "zh-CN")
+        .unwrap()
+        .contains_key(&n2.id));
+
+    // Empty batch returns 0.
+    assert_eq!(store.upsert_node_translations_batch(Vec::new()).unwrap(), 0);
+
+    // Valid batch skips missing nodes gracefully and returns exact distinct upserted count.
+    let batch_count = store
+        .upsert_node_translations_batch(vec![
+            UpsertNodeTranslationInput {
+                node_id: n2.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: n2.translation_source_hash(),
+                title: "在 SQLite 中缓存翻译".to_string(),
+                detail: "按 (node_id, lang) 作为主键".to_string(),
+                verdict_reason: Some("   ".to_string()),
+            },
+            UpsertNodeTranslationInput {
+                node_id: "ghost-deleted-node".to_string(),
+                lang: "zh-CN".to_string(),
+                source_hash: "00000000000000000000000000000000".to_string(),
+                title: "幽灵节点".to_string(),
+                detail: String::new(),
+                verdict_reason: None,
+            },
+            UpsertNodeTranslationInput {
+                node_id: global_rl.id.clone(),
+                lang: "zh".to_string(),
+                source_hash: global_rl.translation_source_hash(),
+                title: "严禁向目标仓库写入状态".to_string(),
+                detail: "所有状态统一存于 ~/.graft/graft.db".to_string(),
+                verdict_reason: None,
+            },
+            // Duplicate key alias in same batch updates cleanly without inflating count.
+            UpsertNodeTranslationInput {
+                node_id: global_rl.id.clone(),
+                lang: "zh_CN.UTF-8".to_string(),
+                source_hash: global_rl.translation_source_hash(),
+                title: "禁止向目标仓库写入任何状态".to_string(),
+                detail: "所有状态统一存于 ~/.graft/graft.db".to_string(),
+                verdict_reason: None,
+            },
+            // Also translate revoked_rl in topic_a to verify it does NOT appear in topic_b.
+            UpsertNodeTranslationInput {
+                node_id: revoked_rl.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: revoked_rl.translation_source_hash(),
+                title: "已废弃的临时禁令".to_string(),
+                detail: String::new(),
+                verdict_reason: None,
+            },
+        ])
+        .unwrap();
+    assert_eq!(batch_count, 3);
+
+    // 5. Cross-topic global RedLine visibility in topic_b!
+    let map_b = store
+        .list_translations_for_topic(&topic_b.id, "zh-Hans-CN")
+        .unwrap();
+    assert_eq!(map_b.len(), 1);
+    assert_eq!(map_b[&global_rl.id].title, "禁止向目标仓库写入任何状态");
+    assert!(!map_b.contains_key(&revoked_rl.id));
+
+    let unt_b1 = store
+        .list_untranslated_nodes_for_topic(&topic_b.id, "zh-CN")
+        .unwrap();
+    assert_eq!(unt_b1.len(), 1);
+    assert_eq!(unt_b1[0].id, b_node.id);
+
+    // Whitespace-only verdict_reason normalized to None on n2.
+    let map_a = store
+        .list_translations_for_topic(&topic_a.id, "zh-CN")
+        .unwrap();
+    assert_eq!(map_a.len(), 4);
+    assert_eq!(map_a[&n2.id].verdict_reason, None);
+    assert!(store
+        .list_untranslated_nodes_for_topic(&topic_a.id, "zh-CN")
+        .unwrap()
+        .is_empty());
+
+    // Different language ("ja-JP") has no translations yet.
+    assert!(store
+        .list_translations_for_topic(&topic_a.id, "ja-JP")
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .list_untranslated_nodes_for_topic(&topic_a.id, "ja-JP")
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // 6. Automatic source_hash invalidation on title / detail / verdict_reason edits!
+    // Pure status update (no text change) keeps translation fresh.
+    store
+        .update_node(
+            &n1.id,
+            UpdateNodeInput {
+                status: Some(NodeStatus::Accepted),
+                actor: Some(VerdictBy::Human),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(store
+        .list_translations_for_topic(&topic_a.id, "zh-CN")
+        .unwrap()
+        .contains_key(&n1.id));
+
+    // Edit `title` -> n1 translation immediately becomes stale & excluded.
+    let n1_after_title = store
+        .update_node(
+            &n1.id,
+            UpdateNodeInput {
+                title: Some("Keep brief compiler strictly deterministic".to_string()),
+                actor: Some(VerdictBy::Human),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!store
+        .list_translations_for_topic(&topic_a.id, "zh-CN")
+        .unwrap()
+        .contains_key(&n1.id));
+    let unt_after_title = store
+        .list_untranslated_nodes_for_topic(&topic_a.id, "zh-CN")
+        .unwrap();
+    assert_eq!(unt_after_title.len(), 1);
+    assert_eq!(unt_after_title[0].id, n1.id);
+
+    // Re-translate with updated source_hash -> fresh again.
+    store
+        .upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "zh-CN".to_string(),
+            source_hash: n1_after_title.translation_source_hash(),
+            title: "保持简报编译器严格确定性".to_string(),
+            detail: "编译期间禁止同步 LLM 调用".to_string(),
+            verdict_reason: Some("延迟预算 50ms".to_string()),
+        })
+        .unwrap();
+    assert!(store
+        .list_translations_for_topic(&topic_a.id, "zh-CN")
+        .unwrap()
+        .contains_key(&n1.id));
+
+    // Edit `detail` -> invalidated automatically.
+    let n1_after_detail = store
+        .update_node(
+            &n1.id,
+            UpdateNodeInput {
+                detail: Some("Pure Rust deterministic rendering under 50ms".to_string()),
+                actor: Some(VerdictBy::Human),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!store
+        .list_translations_for_topic(&topic_a.id, "zh-CN")
+        .unwrap()
+        .contains_key(&n1.id));
+
+    // Re-translate then clear `verdict_reason` -> invalidated automatically!
+    store
+        .upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "zh-CN".to_string(),
+            source_hash: n1_after_detail.translation_source_hash(),
+            title: "保持简报编译器严格确定性".to_string(),
+            detail: "纯 Rust 50ms 内确定性渲染".to_string(),
+            verdict_reason: Some("延迟预算 50ms".to_string()),
+        })
+        .unwrap();
+    assert!(store
+        .list_translations_for_topic(&topic_a.id, "zh-CN")
+        .unwrap()
+        .contains_key(&n1.id));
+
+    store
+        .update_node(
+            &n1.id,
+            UpdateNodeInput {
+                verdict_reason: Some(None),
+                actor: Some(VerdictBy::Human),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!store
+        .list_translations_for_topic(&topic_a.id, "zh-CN")
+        .unwrap()
+        .contains_key(&n1.id));
+
+    // 7. FK ON DELETE CASCADE removes translations when a node is deleted.
+    assert!(store.delete_node(&n2.id, VerdictBy::Human).unwrap());
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let remaining_n2_tr: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM node_translations WHERE node_id = ?1",
+            rusqlite::params![n2.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_n2_tr, 0);
+}
+
+#[test]
+fn test_clear_topic_auto_nodes_preserves_human_locked_and_global_redlines() {
+    let dir = TempDir::new("clear-auto");
+    let db_path = dir.path().join("graft.db");
+    let store = GraftStore::open(&db_path).unwrap();
+    let ws = store
+        .get_or_create_workspace(dir.path().join("repo"), Some("clear-test"))
+        .unwrap();
+    let topic_a = store.create_topic(&ws.id, "Topic A", "", true).unwrap();
+    let topic_b = store.create_topic(&ws.id, "Topic B", "", false).unwrap();
+
+    // Missing topic returns NotFound.
+    assert!(matches!(
+        store.clear_topic_auto_nodes("nonexistent-topic"),
+        Err(GraftError::NotFound { entity: "topic", .. })
+    ));
+
+    // Empty topic: deleted=0, preserved=0, revision unchanged.
+    let empty_rev = store.get_topic(&topic_a.id).unwrap().revision;
+    let empty_out = store.clear_topic_auto_nodes(&topic_a.id).unwrap();
+    assert_eq!(
+        empty_out,
+        ClearAutoNodesOutcome {
+            topic_id: topic_a.id.clone(),
+            deleted_count: 0,
+            preserved_human_locked_count: 0,
+            new_revision: empty_rev,
+        }
+    );
+
+    // Populate topic_a with:
+    // - 2 unlocked auto nodes (should be DELETED)
+    let auto1 = match store
+        .upsert_auto_node(AutoNodeInput::new(
+            &ws.id,
+            &topic_a.id,
+            NodeKind::Proposal,
+            "Auto Proposal 1",
+            "Extracted from transcript",
+        ))
+        .unwrap()
+    {
+        AutoUpsertResult::Created { node, .. } => node,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let auto2 = match store
+        .upsert_auto_node(AutoNodeInput::new(
+            &ws.id,
+            &topic_a.id,
+            NodeKind::Premise,
+            "Auto Premise 2",
+            "Extracted premise",
+        ))
+        .unwrap()
+    {
+        AutoUpsertResult::Created { node, .. } => node,
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    // - 2 human-locked regular nodes (should be PRESERVED)
+    let mut locked_goal_in =
+        CreateNodeInput::new(&ws.id, &topic_a.id, NodeKind::Goal, "Human Locked Goal");
+    locked_goal_in.status = NodeStatus::Accepted;
+    locked_goal_in.verdict_by = Some(VerdictBy::Human);
+    locked_goal_in.human_locked = true;
+    let locked_goal = store.create_node(locked_goal_in).unwrap();
+
+    let mut locked_prop_in = CreateNodeInput::new(
+        &ws.id,
+        &topic_a.id,
+        NodeKind::Proposal,
+        "Human Locked Proposal",
+    );
+    locked_prop_in.status = NodeStatus::Accepted;
+    locked_prop_in.verdict_by = Some(VerdictBy::Human);
+    locked_prop_in.human_locked = true;
+    let locked_prop = store.create_node(locked_prop_in).unwrap();
+
+    // - 1 human-locked global RedLine (should be PRESERVED, counted in human_locked)
+    let mut locked_global_rl_in = CreateNodeInput::new(
+        &ws.id,
+        &topic_a.id,
+        NodeKind::RedLine,
+        "Locked Global RedLine",
+    );
+    locked_global_rl_in.status = NodeStatus::Accepted;
+    locked_global_rl_in.verdict_by = Some(VerdictBy::Human);
+    locked_global_rl_in.human_locked = true;
+    locked_global_rl_in.is_global_redline = true;
+    let locked_global_rl = store.create_node(locked_global_rl_in).unwrap();
+
+    // - 1 unlocked global RedLine (should be PRESERVED because is_global_redline == true!)
+    let mut unlocked_global_rl_in = CreateNodeInput::new(
+        &ws.id,
+        &topic_a.id,
+        NodeKind::RedLine,
+        "Unlocked Global RedLine",
+    );
+    unlocked_global_rl_in.status = NodeStatus::Proposed;
+    unlocked_global_rl_in.is_global_redline = true;
+    unlocked_global_rl_in.human_locked = false;
+    let unlocked_global_rl = store.create_node(unlocked_global_rl_in).unwrap();
+
+    // Edges: one between preserved locked nodes, one touching an auto node.
+    let preserved_edge = store
+        .create_edge(&topic_a.id, &locked_prop.id, &locked_goal.id, EdgeKind::PartOf)
+        .unwrap();
+    store
+        .create_edge(&topic_a.id, &auto1.id, &locked_goal.id, EdgeKind::BasedOn)
+        .unwrap();
+
+    // Cached translations for both an auto node (must cascade-delete) and a locked node (must stay).
+    store
+        .upsert_node_translations_batch(vec![
+            UpsertNodeTranslationInput {
+                node_id: auto1.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: auto1.translation_source_hash(),
+                title: "自动提案 1".to_string(),
+                detail: "来自转录".to_string(),
+                verdict_reason: None,
+            },
+            UpsertNodeTranslationInput {
+                node_id: locked_goal.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: locked_goal.translation_source_hash(),
+                title: "人工锁定目标".to_string(),
+                detail: String::new(),
+                verdict_reason: None,
+            },
+        ])
+        .unwrap();
+
+    // Peer topic_b auto node must remain untouched.
+    let peer_auto = match store
+        .upsert_auto_node(AutoNodeInput::new(
+            &ws.id,
+            &topic_b.id,
+            NodeKind::Proposal,
+            "Peer Topic Auto Proposal",
+            "Should survive clearing topic A",
+        ))
+        .unwrap()
+    {
+        AutoUpsertResult::Created { node, .. } => node,
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    let rev_a_before = store.get_topic(&topic_a.id).unwrap().revision;
+    let rev_b_before = store.get_topic(&topic_b.id).unwrap().revision;
+
+    let outcome = store.clear_topic_auto_nodes(&topic_a.id).unwrap();
+    assert_eq!(outcome.topic_id, topic_a.id);
+    assert_eq!(outcome.deleted_count, 2);
+    assert_eq!(outcome.preserved_human_locked_count, 3);
+    assert_eq!(outcome.new_revision, rev_a_before + 1);
+    assert_eq!(store.get_topic(&topic_a.id).unwrap().revision, rev_a_before + 1);
+    assert_eq!(store.get_topic(&topic_b.id).unwrap().revision, rev_b_before);
+
+    // Deleted auto nodes are gone; all 4 preserved nodes in topic_a and peer_auto in topic_b remain.
+    assert!(matches!(
+        store.get_node(&auto1.id),
+        Err(GraftError::NotFound { entity: "node", .. })
+    ));
+    assert!(matches!(
+        store.get_node(&auto2.id),
+        Err(GraftError::NotFound { entity: "node", .. })
+    ));
+    let remaining_a: Vec<String> = store
+        .list_nodes(&topic_a.id)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(remaining_a.len(), 4);
+    assert!(remaining_a.contains(&locked_goal.id));
+    assert!(remaining_a.contains(&locked_prop.id));
+    assert!(remaining_a.contains(&locked_global_rl.id));
+    assert!(remaining_a.contains(&unlocked_global_rl.id));
+    assert!(store.get_node(&peer_auto.id).is_ok());
+
+    // Edges & translations cascaded cleanly.
+    let edges_a = store.list_edges(&topic_a.id).unwrap();
+    assert_eq!(edges_a.len(), 1);
+    assert_eq!(edges_a[0].id, preserved_edge.id);
+
+    let fresh_a = store
+        .list_translations_for_topic(&topic_a.id, "zh-CN")
+        .unwrap();
+    assert_eq!(fresh_a.len(), 1);
+    assert!(fresh_a.contains_key(&locked_goal.id));
+
+    // Verify deleted node's translation row physically cascaded and FTS5 index is healthy.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let auto1_tr_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM node_translations WHERE node_id = ?1",
+                rusqlite::params![auto1.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(auto1_tr_count, 0);
+        conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')", [])
+            .expect("FTS5 index healthy after clear_topic_auto_nodes");
+    }
+
+    // Calling clear_topic_auto_nodes again is a no-op and MUST NOT bump revision.
+    let second = store.clear_topic_auto_nodes(&topic_a.id).unwrap();
+    assert_eq!(second.deleted_count, 0);
+    assert_eq!(second.preserved_human_locked_count, 3);
+    assert_eq!(second.new_revision, outcome.new_revision);
+    assert_eq!(
+        store.get_topic(&topic_a.id).unwrap().revision,
+        outcome.new_revision
+    );
+}
+
+#[test]
+fn test_r2_audit_bcp47_lang_validation_and_stale_upsert_guard() {
+    // 1. Reject macOS LC_CTYPE=UTF-8 / charset sentinels and invalid BCP-47 subtag sequences.
+    for invalid in [
+        "UTF-8",
+        "UTF_8",
+        "UTF-16",
+        "UTF-32",
+        "ISO-8859-1",
+        "ISO-8859-15",
+        "ja-1",
+        "ja-x",
+        "en-x",
+        "zh-1",
+        "zh-CN-TW",
+        "zh-Hans-Hant",
+        "en-u-a",
+        "en-u-hc-h23-u-ca-iso8601",
+        "de-DE-1901-1901",
+        "ja-u-x-priv",
+    ] {
+        assert_eq!(
+            normalize_lang_code(invalid),
+            "",
+            "expected BCP-47 rejection for {invalid:?}"
+        );
+    }
+
+    // Valid BCP-47 tags with extlang, script, region, variants, extensions, and privateuse.
+    assert_eq!(normalize_lang_code("zh-Hans-JP"), "zh-CN");
+    assert_eq!(normalize_lang_code("zh-cmn-Hans-CN"), "zh-CN");
+    assert_eq!(normalize_lang_code("zh-cmn-Hant-TW"), "zh-TW");
+    assert_eq!(normalize_lang_code("zh-Hant-CN"), "zh-TW");
+    assert_eq!(normalize_lang_code("sr_cyrl_rs.UTF-8"), "sr-Cyrl-RS");
+    assert_eq!(normalize_lang_code("es-419"), "es-419");
+    assert_eq!(normalize_lang_code("de-DE-1901"), "de-DE-1901");
+    assert_eq!(normalize_lang_code("en-US-u-hc-h23"), "en");
+    assert_eq!(normalize_lang_code("ja-JP-u-ca-japanese"), "ja-JP-u-ca-japanese");
+    assert_eq!(normalize_lang_code("fr_FR.ISO-8859-1"), "fr-FR");
+
+    // `zh` must ONLY inspect parsed script/region subtags, NOT extension or privateuse payloads.
+    assert_eq!(normalize_lang_code("zh-x-tw"), "zh-CN");
+    assert_eq!(normalize_lang_code("zh-u-rg-tw"), "zh-CN");
+    assert_eq!(normalize_lang_code("zh-x-hant"), "zh-CN");
+
+    // Store methods reject "UTF-8" as InvalidInput.
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-r2-i18n", None).unwrap();
+    let topic = store.create_topic(&ws.id, "R2 i18n", "", true).unwrap();
+    let n1 = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "v1"))
+        .unwrap();
+    let h1 = n1.translation_source_hash();
+
+    assert!(matches!(
+        store.upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "UTF-8".to_string(),
+            source_hash: h1.clone(),
+            title: "bad".to_string(),
+            detail: String::new(),
+            verdict_reason: None,
+        }),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.list_translations_for_topic(&topic.id, "UTF-8"),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // 2. Out-of-order stale translation upserts MUST NEVER clobber an already-fresh cached row.
+    let n1_v2 = store
+        .update_node(
+            &n1.id,
+            UpdateNodeInput {
+                title: Some("v2".to_string()),
+                actor: Some(VerdictBy::Human),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let h2 = n1_v2.translation_source_hash();
+    assert_ne!(h1, h2);
+
+    // Fast worker persists fresh v2 translation.
+    let fresh = store
+        .upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "zh-CN".to_string(),
+            source_hash: h2.clone(),
+            title: "标题v2".to_string(),
+            detail: String::new(),
+            verdict_reason: None,
+        })
+        .unwrap();
+    assert_eq!(fresh.source_hash, h2);
+    assert_eq!(fresh.title, "标题v2");
+
+    // Slower in-flight worker tries to write stale v1 via single upsert -> fresh v2 preserved!
+    let after_stale_single = store
+        .upsert_node_translation(UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "zh-CN".to_string(),
+            source_hash: h1.clone(),
+            title: "标题v1".to_string(),
+            detail: String::new(),
+            verdict_reason: None,
+        })
+        .unwrap();
+    assert_eq!(after_stale_single.source_hash, h2);
+    assert_eq!(after_stale_single.title, "标题v2");
+
+    // Slower in-flight worker tries to write stale v1 via batch upsert -> returns 0 and preserves v2!
+    let stale_batch_count = store
+        .upsert_node_translations_batch(vec![UpsertNodeTranslationInput {
+            node_id: n1.id.clone(),
+            lang: "zh-CN".to_string(),
+            source_hash: h1.clone(),
+            title: "标题v1-batch".to_string(),
+            detail: String::new(),
+            verdict_reason: None,
+        }])
+        .unwrap();
+    assert_eq!(stale_batch_count, 0);
+
+    let map = store
+        .list_translations_for_topic(&topic.id, "zh-CN")
+        .unwrap();
+    assert_eq!(map.len(), 1);
+    assert_eq!(map[&n1.id].title, "标题v2");
+    assert_eq!(map[&n1.id].source_hash, h2);
+    assert!(store
+        .list_untranslated_nodes_for_topic(&topic.id, "zh-CN")
+        .unwrap()
+        .is_empty());
+
+    // Fresh -> fresh re-translation STILL succeeds and updates cleanly!
+    let retranslated_count = store
+        .upsert_node_translations_batch(vec![
+            UpsertNodeTranslationInput {
+                node_id: n1.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: h2.clone(),
+                title: "标题v2-精修".to_string(),
+                detail: String::new(),
+                verdict_reason: None,
+            },
+            // Same-batch trailing stale entry cannot undo the fresh write either!
+            UpsertNodeTranslationInput {
+                node_id: n1.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: h1,
+                title: "标题v1-滞后".to_string(),
+                detail: String::new(),
+                verdict_reason: None,
+            },
+        ])
+        .unwrap();
+    assert_eq!(retranslated_count, 1);
+
+    let map_after = store
+        .list_translations_for_topic(&topic.id, "zh-CN")
+        .unwrap();
+    assert_eq!(map_after[&n1.id].title, "标题v2-精修");
+    assert_eq!(map_after[&n1.id].source_hash, h2);
 }
