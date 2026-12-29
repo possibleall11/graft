@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use graft_core::{
-    AutoNodeInput, AutoUpsertResult, EdgeKind, GraftError, GraftStore, Node, NodeKind, NodeStatus,
-    TopicStatus, VerdictBy,
+    normalize_lang_code, AutoNodeInput, AutoUpsertResult, EdgeKind, GraftError, GraftStore, Node,
+    NodeKind, NodeStatus, TopicStatus, VerdictBy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -70,13 +70,276 @@ const MAX_CONCURRENT_DISTILLS: usize = 4;
 const DELTA_SCHEMA_KEYS: &[&str] = &["nodes_to_upsert", "rejections", "acceptances", "edges"];
 const GEMINI_CLI_INSTALL_HINT: &str = "npm i -g @google/gemini-cli";
 const AGY_CLI_INSTALL_HINT: &str = "Install Antigravity CLI (~/.gemini/bin/agy)";
-const GEMINI_CLI_INSTRUCTION: &str = "You are Graft's incremental reasoning graph distiller. Read the prompt and conversation delta from stdin and return ONLY strict DistillDelta JSON matching the schema provided on stdin (no commentary, no tool execution).";
+const GEMINI_CLI_INSTRUCTION: &str = "Read the system instructions and input payload from stdin and return ONLY strict JSON matching the exact schema requested on stdin (no commentary, no markdown wrapper, no tool execution).";
 
-const SYSTEM_PROMPT: &str = r#"You are Graft's incremental reasoning graph distiller.
+/// Detect the host system's preferred display language, normalized via
+/// [`graft_core::normalize_lang_code`] (e.g. `"zh-CN"`, `"zh-TW"`, `"en"`, `"ja-JP"`).
+///
+/// Inspects `LC_ALL`, `LC_MESSAGES`, and `LANG` in priority order (skipping empty,
+/// `C`, `POSIX`, and charset sentinels like `UTF-8`). On macOS, falls back to a
+/// process-wide cached probe of `/usr/bin/defaults read -g AppleLanguages` (preferred
+/// UI languages) followed by `/usr/bin/defaults read -g AppleLocale` with a short
+/// bounded timeout when POSIX environment variables are unset (such as inside `.app`
+/// bundles launched by `launchd`). Defaults to `"en"` when undetectable.
+pub fn detect_system_language() -> String {
+    let lc_all = std::env::var("LC_ALL").ok();
+    let lc_messages = std::env::var("LC_MESSAGES").ok();
+    let lang = std::env::var("LANG").ok();
+
+    if let Some(detected) = detect_system_language_from_env(
+        lc_all.as_deref(),
+        lc_messages.as_deref(),
+        lang.as_deref(),
+    ) {
+        return detected;
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(detected) = cached_macos_locale() {
+        return detected;
+    }
+
+    "en".to_string()
+}
+
+/// Resolve the effective display language from an optional user configuration value.
+///
+/// - `None`, empty/whitespace, or `"auto"` (case-insensitive) resolves via [`detect_system_language`].
+/// - Explicit locale tags are normalized via [`graft_core::normalize_lang_code`],
+///   falling back to [`detect_system_language`] if invalid.
+pub fn resolve_display_language(configured: Option<&str>) -> String {
+    match configured.map(str::trim) {
+        None | Some("") => detect_system_language(),
+        Some(raw) if raw.eq_ignore_ascii_case("auto") => detect_system_language(),
+        Some(raw) => normalize_locale_candidate(raw).unwrap_or_else(detect_system_language),
+    }
+}
+
+fn is_posix_neutral_locale(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "c"
+        || lower == "posix"
+        || lower.starts_with("c.")
+        || lower.starts_with("posix.")
+        || lower.starts_with("c@")
+        || lower.starts_with("posix@")
+}
+
+fn normalize_locale_candidate(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if is_posix_neutral_locale(trimmed) {
+        return None;
+    }
+    // Allow standard POSIX `@modifier` and macOS ICU `@key=val;key2=val2` suffixes
+    // (e.g. `en_US@rg=cnzzzz`, `zh_CN@calendar=gregorian`) while rejecting invalid chars.
+    let base = match trimmed.split_once('@') {
+        Some((before, modifier)) => {
+            if modifier.is_empty()
+                || !modifier.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b';')
+                })
+            {
+                return None;
+            }
+            before.trim()
+        }
+        None => trimmed,
+    };
+    let normalized = normalize_lang_code(base);
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn detect_system_language_from_env(
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+) -> Option<String> {
+    for candidate in [lc_all, lc_messages, lang].into_iter().flatten() {
+        if let Some(norm) = normalize_locale_candidate(candidate) {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_defaults_line(raw: &str) -> Option<String> {
+    // Strip only trailing line endings from `defaults read` stdout while still
+    // rejecting embedded control characters (such as `\0` or internal `\n`).
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    normalize_locale_candidate(trimmed)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_apple_languages(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('(')?.strip_suffix(')')?;
+
+    let mut chars = inner.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() || ch == ',' {
+            chars.next();
+            continue;
+        }
+        let item = if ch == '"' {
+            chars.next();
+            let mut s = String::new();
+            let mut escaped = false;
+            let mut closed = false;
+            for c in chars.by_ref() {
+                if escaped {
+                    s.push(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    closed = true;
+                    break;
+                } else {
+                    s.push(c);
+                }
+            }
+            if !closed {
+                return None;
+            }
+            s
+        } else {
+            let mut s = String::new();
+            while let Some(&c) = chars.peek() {
+                if c == ',' || c.is_whitespace() {
+                    break;
+                }
+                s.push(c);
+                chars.next();
+            }
+            s
+        };
+
+        if let Some(norm) = normalize_locale_candidate(&item) {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_defaults_outputs(
+    apple_languages: Option<&str>,
+    apple_locale: Option<&str>,
+) -> Option<String> {
+    if let Some(raw_langs) = apple_languages {
+        if let Some(parsed) = parse_macos_apple_languages(raw_langs) {
+            return Some(parsed);
+        }
+    }
+    if let Some(raw_locale) = apple_locale {
+        if let Some(parsed) = parse_macos_defaults_line(raw_locale) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn cached_macos_locale() -> Option<String> {
+    use std::sync::OnceLock;
+    static MACOS_LOCALE_CACHE: OnceLock<Option<String>> = OnceLock::new();
+    MACOS_LOCALE_CACHE.get_or_init(detect_macos_locale).clone()
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_locale() -> Option<String> {
+    let raw_langs = run_macos_defaults_read("AppleLanguages", 4_096);
+    if let Some(parsed) = resolve_macos_defaults_outputs(raw_langs.as_deref(), None) {
+        return Some(parsed);
+    }
+    let raw_locale = run_macos_defaults_read("AppleLocale", 256);
+    resolve_macos_defaults_outputs(None, raw_locale.as_deref())
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_defaults_read(key: &str, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    use std::time::Instant as StdInstant;
+
+    let mut child = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", key])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let deadline = StdInstant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut raw = String::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(max_bytes).read_to_string(&mut raw);
+                }
+                return Some(raw);
+            }
+            Ok(None) => {
+                if StdInstant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Format a normalized language code as a clear human-readable label for LLM prompts
+/// (e.g. `"zh-CN"` -> `"Simplified Chinese (zh-CN)"`).
+pub(crate) fn describe_display_language(normalized_lang: &str) -> String {
+    let norm = normalize_lang_code(normalized_lang);
+    let code = if norm.is_empty() {
+        normalized_lang.trim()
+    } else {
+        norm.as_str()
+    };
+    match code {
+        "zh-CN" => "Simplified Chinese (zh-CN)".to_string(),
+        "zh-TW" => "Traditional Chinese (zh-TW)".to_string(),
+        "en" => "English (en)".to_string(),
+        c if c == "ja" || c.starts_with("ja-") => format!("Japanese ({c})"),
+        c if c == "ko" || c.starts_with("ko-") => format!("Korean ({c})"),
+        c if c == "fr" || c.starts_with("fr-") => format!("French ({c})"),
+        c if c == "de" || c.starts_with("de-") => format!("German ({c})"),
+        c if c == "es" || c.starts_with("es-") => format!("Spanish ({c})"),
+        c if c == "pt" || c.starts_with("pt-") => format!("Portuguese ({c})"),
+        c if c == "ru" || c.starts_with("ru-") => format!("Russian ({c})"),
+        "" => "English (en)".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Build the crisp English distiller system prompt with an explicit
+/// **Language & Single-Root Hierarchy Contract** for `target_lang`.
+pub fn build_system_prompt(target_lang: &str) -> String {
+    let resolved = resolve_display_language(Some(target_lang));
+    let lang_label = describe_display_language(&resolved);
+    format!(
+        r#"You are Graft's incremental reasoning graph distiller.
 Given a compact directory of existing reasoning nodes and a tiny recent 1-2 turn conversation delta, emit ONLY strict JSON matching this exact schema (no commentary outside JSON):
-{
+{{
   "nodes_to_upsert": [
-    {
+    {{
       "id": null,
       "temp_id": "optional_local_alias",
       "kind": "goal" | "premise" | "proposal" | "red_line" | "gap",
@@ -85,23 +348,27 @@ Given a compact directory of existing reasoning nodes and a tiny recent 1-2 turn
       "status": "proposed" | "accepted" | "rejected" | "stale" | "superseded" | "completed" | null,
       "file_anchors": ["relative/path.rs"],
       "confidence": 0.85
-    }
+    }}
   ],
   "rejections": [
-    { "node_id": "existing_id", "reason": "explicit rejection rationale" }
+    {{ "node_id": "existing_id", "reason": "explicit rejection rationale" }}
   ],
   "acceptances": [
-    { "node_id": "existing_id", "reason": "optional verification note" }
+    {{ "node_id": "existing_id", "reason": "optional verification note" }}
   ],
   "edges": [
-    { "from_id": "node_or_temp_id", "to_id": "node_or_temp_id", "kind": "based_on" | "part_of" | "refutes" | "supersedes" | "blocks" }
+    {{ "from_id": "node_or_temp_id", "to_id": "node_or_temp_id", "kind": "based_on" | "part_of" | "refutes" | "supersedes" | "blocks" }}
   ]
+}}
+
+Language & Single-Root Hierarchy Contract:
+1. Output Language: Keep ALL JSON keys and ALL enum values (`kind`, `status`, edge `kind`) strictly in the exact English schema above. Write all human-facing strings (`title`, `detail`, `reason`) in natural {lang_label}, while preserving technical identifiers, code symbols, API/crate/module names, CLI flags, and file paths verbatim.
+2. Single Primary Goal Root: Maintain AT MOST ONE primary `goal` root per topic. If a `goal` node already exists in the Existing Node Directory, DO NOT create another top-level `goal`; attach new `proposal` nodes to the existing primary `goal` (or a parent `proposal`) via `part_of` edges.
+3. Anchored Premises: Every `premise` must be linked via a `based_on` edge from a `proposal` or `goal` (no floating orphan premises).
+4. High Signal Only: Extract ONLY high-signal architectural goals, concrete design proposals, key verified premises, explicit user rejections/red-lines, acceptances, and unresolved gaps. Skip trivial test/build/lint/formatting chatter; return empty arrays when nothing high-signal occurred. Cap output to at most ~6 nodes per batch.
+5. Reuse Existing IDs & Conciseness: Reuse existing node IDs from the directory when updating, accepting, rejecting, or linking edges. Keep titles under 90 characters and details concise."#
+    )
 }
-Rules:
-1. Extract only high-signal goals, verified premises, concrete proposals, explicit constraints/red_lines, rejections, acceptances, or unresolved gaps.
-2. Never invent speculative nodes when the turn is trivial chatter; return empty arrays instead.
-3. Reuse existing node IDs from the directory when updating, accepting, rejecting, or linking edges.
-4. Keep titles under 90 characters and details concise."#;
 
 /// Supported fast-model backends for incremental graph distillation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -295,6 +562,11 @@ pub struct DistillerConfig {
     /// Optional explicit binary path override for CLI-backed providers (`GeminiCli`, `AgyCli`).
     #[serde(default)]
     pub cli_path: Option<String>,
+    /// Optional target display language for distilled human-facing node text (`None` or
+    /// `"auto"` resolves to OS locale; explicit tags like `"zh-CN"` / `"en"` are normalized
+    /// via `graft_core::normalize_lang_code`).
+    #[serde(default)]
+    pub display_language: Option<String>,
     #[serde(default = "default_debounce_ms")]
     pub debounce_ms: u64,
     /// Optional hard upper bound (milliseconds) from the first queued turn before
@@ -324,6 +596,7 @@ impl fmt::Debug for DistillerConfig {
             .field("api_key", &redacted_key)
             .field("model", &self.model)
             .field("cli_path", &self.cli_path)
+            .field("display_language", &self.display_language)
             .field("debounce_ms", &self.debounce_ms)
             .field("max_wait_ms", &self.max_wait_ms)
             .field("max_delta_chars", &self.max_delta_chars)
@@ -358,6 +631,7 @@ impl Default for DistillerConfig {
             api_key: None,
             model: "gpt-4o-mini".to_string(),
             cli_path: None,
+            display_language: None,
             debounce_ms: DEFAULT_DISTILL_DEBOUNCE_MS,
             max_wait_ms: None,
             max_delta_chars: DEFAULT_MAX_DELTA_CHARS,
@@ -593,13 +867,15 @@ impl Distiller {
             return Ok(None);
         }
 
-        // 1. Validate target topic is active & belongs to `workspace_id`, then read
-        // compact existing node directory from SQLite inside `spawn_blocking`.
-        // Skip before calling the LLM if the topic/workspace was deleted or archived.
+        // 1. Resolve display language (off the Tokio worker thread and BEFORE acquiring
+        // the SQLite mutex so any one-time OS locale probe never blocks async workers or DB
+        // locks), then validate target topic and read the compact existing node directory.
         let ws_id = batch.workspace_id.clone();
         let topic_id = batch.topic_id.clone();
+        let configured_lang = cfg.display_language.clone();
         let store_for_read = Arc::clone(&store);
         let maybe_context = tokio::task::spawn_blocking(move || {
+            let target_lang = resolve_display_language(configured_lang.as_deref());
             let guard = store_for_read
                 .lock()
                 .map_err(|e| WatcherError::Sync(format!("store mutex poisoned: {e}")))?;
@@ -611,30 +887,34 @@ impl Distiller {
             }
             let nodes = guard.list_nodes(&topic_id)?;
             let globals = guard.list_global_redlines(&ws_id)?;
-            Ok::<_, WatcherError>(Some((nodes, globals)))
+            Ok::<_, WatcherError>(Some((nodes, globals, target_lang)))
         })
         .await
         .map_err(|e| WatcherError::Sync(format!("blocking store read join error: {e}")))??;
 
-        let Some((topic_nodes, global_redlines)) = maybe_context else {
+        let Some((topic_nodes, global_redlines, target_lang)) = maybe_context else {
             return Ok(None);
         };
 
-        // 2. Build compact user prompt (tiny recent turns + compact node directory).
+        // 2. Build compact system & user prompts with resolved target language & single-root contract.
         let effective_max_turns = max_turns_override.unwrap_or(cfg.max_turns_per_batch).max(1);
         let effective_max_chars = max_delta_chars_override
             .unwrap_or(cfg.max_delta_chars)
             .max(256);
-        let user_prompt = build_user_prompt(
+        let system_prompt = build_system_prompt(&target_lang);
+        let user_prompt = build_user_prompt_with_language(
             &topic_nodes,
             &global_redlines,
             &batch.turns,
             effective_max_turns,
             effective_max_chars,
+            &target_lang,
         );
 
         // 3. Call configured provider (HTTP or local headless CLI) with bounded timeout & I/O.
-        let raw_content = self.invoke_provider(&cfg, &user_prompt).await?;
+        let raw_content = self
+            .invoke_provider_with_prompts(&cfg, &system_prompt, &user_prompt)
+            .await?;
 
         // 4. Extract strict JSON `DistillDelta` (handling markdown fences & prose).
         let delta = parse_distill_delta_json(&raw_content)?;
@@ -676,7 +956,26 @@ impl Distiller {
         Ok(maybe_stats)
     }
 
-    async fn invoke_provider(&self, cfg: &DistillerConfig, user_prompt: &str) -> Result<String> {
+    /// Shared prompt invocation helper reusing ALL configured HTTP (`OpenAiCompatible`,
+    /// `Gemini`, `Ollama`) and local headless CLI (`GeminiCli`, `AgyCli`) backends with
+    /// `INTERNAL_DISTILL_SENTINEL`, isolated `0700` sandboxes, timeouts, and O(N) envelope
+    /// unwrapping. Used by both graph distillation and batch display translation.
+    pub(crate) async fn invoke_prompt(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String> {
+        let cfg = self.config();
+        self.invoke_provider_with_prompts(&cfg, system_prompt, user_prompt)
+            .await
+    }
+
+    async fn invoke_provider_with_prompts(
+        &self,
+        cfg: &DistillerConfig,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String> {
         let timeout = Duration::from_millis(cfg.request_timeout_ms.max(500));
         match cfg.provider {
             DistillerProvider::OpenAiCompatible => {
@@ -695,7 +994,7 @@ impl Distiller {
                     "temperature": 0.0,
                     "response_format": { "type": "json_object" },
                     "messages": [
-                        { "role": "system", "content": SYSTEM_PROMPT },
+                        { "role": "system", "content": system_prompt },
                         { "role": "user", "content": user_prompt }
                     ]
                 });
@@ -733,7 +1032,7 @@ impl Distiller {
 
                 let body = json!({
                     "systemInstruction": {
-                        "parts": [{ "text": SYSTEM_PROMPT }]
+                        "parts": [{ "text": system_prompt }]
                     },
                     "contents": [
                         {
@@ -775,7 +1074,7 @@ impl Distiller {
                     "format": "json",
                     "options": { "temperature": 0.0 },
                     "messages": [
-                        { "role": "system", "content": SYSTEM_PROMPT },
+                        { "role": "system", "content": system_prompt },
                         { "role": "user", "content": user_prompt }
                     ]
                 });
@@ -803,12 +1102,18 @@ impl Distiller {
                 extract_ollama_response_text(&resp_text)
             }
             DistillerProvider::GeminiCli | DistillerProvider::AgyCli => {
-                self.invoke_cli_provider(cfg, user_prompt).await
+                self.invoke_cli_provider(cfg, system_prompt, user_prompt)
+                    .await
             }
         }
     }
 
-    async fn invoke_cli_provider(&self, cfg: &DistillerConfig, user_prompt: &str) -> Result<String> {
+    async fn invoke_cli_provider(
+        &self,
+        cfg: &DistillerConfig,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String> {
         let binary_path = detect_cli_binary(cfg.provider, cfg.effective_cli_path()).ok_or_else(
             || {
                 WatcherError::Distill(format!(
@@ -861,7 +1166,7 @@ impl Distiller {
             _ => unreachable!("invoke_cli_provider called for non-CLI provider"),
         }
 
-        let stdin_payload = format!("{INTERNAL_DISTILL_SENTINEL}\n{SYSTEM_PROMPT}\n\n{user_prompt}");
+        let stdin_payload = format!("{INTERNAL_DISTILL_SENTINEL}\n{system_prompt}\n\n{user_prompt}");
 
         let mut child = cmd.spawn().map_err(|err| {
             WatcherError::Distill(format!(
@@ -1042,7 +1347,7 @@ pub async fn distill_session_backfill(
     .await
     .map_err(|e| WatcherError::Sync(format!("backfill transcript parse join error: {e}")))??;
 
-    if delta.is_internal_distill {
+    if delta.is_internal_distill || delta.is_subagent {
         return Ok(None);
     }
 
@@ -1547,6 +1852,10 @@ fn is_delta_object(map: &serde_json::Map<String, Value>) -> bool {
     DELTA_SCHEMA_KEYS.iter().any(|k| map.contains_key(*k))
 }
 
+fn is_known_structured_payload(map: &serde_json::Map<String, Value>) -> bool {
+    is_delta_object(map) || map.contains_key("translations")
+}
+
 enum CliEnvelopeMatch {
     Matched(Result<String>),
     BareEmptyObject,
@@ -1591,7 +1900,7 @@ fn unwrap_cli_json_envelope(v: &Value) -> CliEnvelopeMatch {
     }
 
     if let Some(structured) = obj.get("structured_output").and_then(Value::as_object) {
-        if is_delta_object(structured) {
+        if is_known_structured_payload(structured) {
             return CliEnvelopeMatch::Matched(Ok(Value::Object(structured.clone()).to_string()));
         }
     }
@@ -1600,7 +1909,7 @@ fn unwrap_cli_json_envelope(v: &Value) -> CliEnvelopeMatch {
             return CliEnvelopeMatch::Matched(Ok(resp.to_string()));
         }
         if let Some(resp_obj) = resp_val.as_object() {
-            if is_delta_object(resp_obj) || resp_obj.is_empty() {
+            if is_known_structured_payload(resp_obj) || resp_obj.is_empty() {
                 return CliEnvelopeMatch::Matched(Ok(Value::Object(resp_obj.clone()).to_string()));
             }
         }
@@ -1620,7 +1929,7 @@ fn unwrap_cli_json_envelope(v: &Value) -> CliEnvelopeMatch {
             }
         }
     }
-    if is_delta_object(obj) {
+    if is_known_structured_payload(obj) {
         return CliEnvelopeMatch::Matched(Ok(v.to_string()));
     }
     CliEnvelopeMatch::Unrelated
@@ -1792,6 +2101,8 @@ pub fn apply_distill_delta(
     }
 
     let mut id_aliases: HashMap<String, String> = HashMap::new();
+    let mut newly_created_proposal_ids: Vec<String> = Vec::new();
+    let mut seen_new_proposals: HashSet<String> = HashSet::new();
 
     // 1. Apply node upserts strictly via `upsert_auto_node` with `VerdictBy::Auto`.
     for op in &delta.nodes_to_upsert {
@@ -1854,6 +2165,9 @@ pub fn apply_distill_delta(
         match store.upsert_auto_node(input) {
             Ok(AutoUpsertResult::Created { node, .. }) => {
                 stats.nodes_created += 1;
+                if node.kind == NodeKind::Proposal && seen_new_proposals.insert(node.id.clone()) {
+                    newly_created_proposal_ids.push(node.id.clone());
+                }
                 record_aliases(
                     &mut id_aliases,
                     op.temp_id.as_deref(),
@@ -2043,7 +2357,74 @@ pub fn apply_distill_delta(
         }
     }
 
+    // 5. Deterministic single-root auto-anchoring: ensure every newly inserted `Proposal`
+    //    without an outgoing `part_of` edge (or direct `based_on` link to the primary goal)
+    //    anchors cleanly under the topic's primary non-rejected `Goal`.
+    if !newly_created_proposal_ids.is_empty() {
+        if let Ok(topic_nodes) = store.list_nodes(topic_id) {
+            if let Some(primary_goal) = select_primary_goal(&topic_nodes) {
+                let primary_goal_id = primary_goal.id.clone();
+                let mut existing_edges = store.list_edges(topic_id).unwrap_or_default();
+                for proposal_id in newly_created_proposal_ids {
+                    if proposal_id == primary_goal_id {
+                        continue;
+                    }
+                    let already_anchored = existing_edges.iter().any(|e| {
+                        e.from_id == proposal_id
+                            && (e.kind == EdgeKind::PartOf
+                                || (e.kind == EdgeKind::BasedOn && e.to_id == primary_goal_id))
+                    });
+                    if already_anchored {
+                        continue;
+                    }
+                    if let Ok(edge) =
+                        store.create_edge(topic_id, &proposal_id, &primary_goal_id, EdgeKind::PartOf)
+                    {
+                        stats.edges_created += 1;
+                        existing_edges.push(edge);
+                    }
+                }
+            }
+        }
+    }
+
     stats
+}
+
+/// Select the deterministic primary non-rejected `Goal` root for a topic:
+/// ranks active lifecycle tier first (`Accepted`/`Proposed` > `Completed` > `Stale`),
+/// then prefers `human_locked`, then `Accepted`, then oldest `Goal` (`created_at` ASC, `id` ASC).
+pub(crate) fn select_primary_goal(nodes: &[Node]) -> Option<&Node> {
+    fn lifecycle_tier(status: NodeStatus) -> u8 {
+        match status {
+            NodeStatus::Accepted | NodeStatus::Proposed => 0,
+            NodeStatus::Completed => 1,
+            NodeStatus::Stale => 2,
+            NodeStatus::Rejected | NodeStatus::Superseded => 3,
+        }
+    }
+
+    fn rank_key(n: &Node) -> (u8, u8, u8, &str, &str) {
+        (
+            lifecycle_tier(n.status),
+            if n.human_locked { 0 } else { 1 },
+            if n.status == NodeStatus::Accepted {
+                0
+            } else {
+                1
+            },
+            n.created_at.as_str(),
+            n.id.as_str(),
+        )
+    }
+
+    nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::Goal
+                && !matches!(n.status, NodeStatus::Rejected | NodeStatus::Superseded)
+        })
+        .min_by(|a, b| rank_key(a).cmp(&rank_key(b)))
 }
 
 fn record_aliases(
@@ -2353,8 +2734,9 @@ async fn run_debounced_loop(
 // Prompt Formatting, Provider URLs, & Robust JSON Extraction
 // =============================================================================
 
-/// Build the compact user prompt combining the existing node directory and the
-/// most recent 1–2 turn delta bounded strictly by `max_delta_chars`.
+/// Build the compact user prompt combining the output language & hierarchy directives,
+/// the existing node directory, and the most recent 1–2 turn delta bounded strictly by
+/// `max_delta_chars`, using the resolved host/system display language.
 pub fn build_user_prompt(
     topic_nodes: &[Node],
     global_redlines: &[Node],
@@ -2362,7 +2744,51 @@ pub fn build_user_prompt(
     max_turns: usize,
     max_delta_chars: usize,
 ) -> String {
+    let target_lang = resolve_display_language(None);
+    build_user_prompt_with_language(
+        topic_nodes,
+        global_redlines,
+        turns,
+        max_turns,
+        max_delta_chars,
+        &target_lang,
+    )
+}
+
+/// Build the compact user prompt with an explicit target display language (normalized
+/// via [`resolve_display_language`]) and single-root primary goal guidance.
+pub fn build_user_prompt_with_language(
+    topic_nodes: &[Node],
+    global_redlines: &[Node],
+    turns: &[TurnRecord],
+    max_turns: usize,
+    max_delta_chars: usize,
+    target_lang: &str,
+) -> String {
+    let resolved_lang = resolve_display_language(Some(target_lang));
+    let lang_label = describe_display_language(&resolved_lang);
+
     let mut prompt = String::new();
+    prompt.push_str("## Output Language & Hierarchy Contract\n");
+    prompt.push_str(&format!(
+        "- Target display language: {lang_label}. Write `title`, `detail`, and `reason` in natural {lang_label}; keep JSON keys, enum values, code symbols, and file paths in English.\n"
+    ));
+    if let Some(primary_goal) = select_primary_goal(topic_nodes) {
+        prompt.push_str(&format!(
+            "- Existing primary goal root: [{}] \"{}\". DO NOT create another top-level `goal`; attach new `proposal` nodes to `{}` (or a parent `proposal`) via `part_of` edges.\n",
+            primary_goal.id,
+            truncate_chars(&single_line(&primary_goal.title), 80),
+            primary_goal.id
+        ));
+    } else {
+        prompt.push_str(
+            "- No `goal` root exists yet: emit AT MOST ONE concise primary `goal` root if stated, and attach `proposal` nodes to it via `part_of` edges.\n",
+        );
+    }
+    prompt.push_str(
+        "- Anchor every `premise` via `based_on` from a `proposal` or `goal` (no orphan premises). Skip trivial build/test/lint chatter (cap ~6 high-signal nodes per batch).\n\n",
+    );
+
     prompt.push_str("## Existing Node Directory\n");
 
     let mut seen_ids = HashSet::new();
@@ -2521,7 +2947,7 @@ fn try_parse_delta_candidate(candidate: &str) -> CandidateParse {
     }
 }
 
-fn extract_markdown_fenced_blocks(input: &str) -> Vec<&str> {
+pub(crate) fn extract_markdown_fenced_blocks(input: &str) -> Vec<&str> {
     let mut blocks = Vec::new();
     let mut rest = input;
     while let Some(open_pos) = rest.find("```") {
@@ -2829,7 +3255,7 @@ fn single_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -2853,5 +3279,112 @@ fn truncate_tail_chars(s: &str, max_chars: usize) -> String {
     match s.char_indices().nth(skip) {
         Some((idx, _)) => format!("…{}", &s[idx..]),
         None => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_locale_precedence_and_posix_neutral_skipping() {
+        assert_eq!(
+            detect_system_language_from_env(
+                Some("zh_CN.UTF-8"),
+                Some("en_US.UTF-8"),
+                Some("ja_JP.UTF-8")
+            ),
+            Some("zh-CN".to_string())
+        );
+        // LC_ALL=C / POSIX / UTF-8 are skipped in favor of LC_MESSAGES -> LANG.
+        assert_eq!(
+            detect_system_language_from_env(Some("C"), Some("zh_TW.UTF-8"), Some("en_US.UTF-8")),
+            Some("zh-TW".to_string())
+        );
+        assert_eq!(
+            detect_system_language_from_env(Some("POSIX.UTF-8"), Some("UTF-8"), Some("ja_JP.UTF-8")),
+            Some("ja-JP".to_string())
+        );
+        assert_eq!(
+            detect_system_language_from_env(Some("C.UTF-8"), Some(""), Some("POSIX")),
+            None
+        );
+        // macOS ICU `@rg=...` / `@calendar=...` modifiers normalize cleanly while invalid chars fail.
+        assert_eq!(
+            normalize_locale_candidate("en_US@rg=cnzzzz"),
+            Some("en".to_string())
+        );
+        assert_eq!(
+            normalize_locale_candidate("zh_CN@calendar=gregorian"),
+            Some("zh-CN".to_string())
+        );
+        assert_eq!(normalize_locale_candidate("zh_CN@bad!modifier"), None);
+        assert_eq!(normalize_locale_candidate("zh_CN\0"), None);
+    }
+
+    #[test]
+    fn macos_defaults_apple_languages_and_newline_terminated_apple_locale() {
+        // Real newline-terminated `defaults read -g AppleLocale` outputs.
+        assert_eq!(
+            parse_macos_defaults_line("zh-Hans_JP\n"),
+            Some("zh-CN".to_string())
+        );
+        assert_eq!(
+            parse_macos_defaults_line("zh_CN\r\n"),
+            Some("zh-CN".to_string())
+        );
+        assert_eq!(
+            parse_macos_defaults_line("en_US@rg=cnzzzz\n"),
+            Some("en".to_string())
+        );
+        // Embedded control chars (NUL, internal newline) must still be rejected.
+        assert_eq!(parse_macos_defaults_line("zh_CN\0\n"), None);
+        assert_eq!(parse_macos_defaults_line("zh_CN\nen_US\n"), None);
+
+        // Real OpenStep plist arrays from `defaults read -g AppleLanguages`.
+        assert_eq!(
+            parse_macos_apple_languages("(\n    \"zh-Hans-JP\",\n    \"en-JP\"\n)\n"),
+            Some("zh-CN".to_string())
+        );
+        assert_eq!(
+            parse_macos_apple_languages("(\n    \"zh-Hans-US\",\n    \"en-US\"\n)\n"),
+            Some("zh-CN".to_string())
+        );
+        assert_eq!(
+            parse_macos_apple_languages("(\n    \"en-CN\",\n    \"zh-Hans-CN\"\n)\n"),
+            Some("en".to_string())
+        );
+        assert_eq!(
+            parse_macos_apple_languages("(\n    \"zh-Hant-TW\",\n    \"en-US\"\n)\n"),
+            Some("zh-TW".to_string())
+        );
+        assert_eq!(
+            parse_macos_apple_languages("(\n    en,\n    \"zh-Hans-CN\"\n)\n"),
+            Some("en".to_string())
+        );
+        assert_eq!(
+            parse_macos_apple_languages("(\n    \"C\",\n    \"UTF-8\",\n    \"ja-JP\"\n)\n"),
+            Some("ja-JP".to_string())
+        );
+        assert_eq!(parse_macos_apple_languages("(\n)\n"), None);
+        assert_eq!(parse_macos_apple_languages("not-a-plist\n"), None);
+
+        // Precedence: AppleLanguages (Preferred UI Languages) wins over AppleLocale (region),
+        // and falls back cleanly to newline-terminated AppleLocale when AppleLanguages is empty.
+        assert_eq!(
+            resolve_macos_defaults_outputs(
+                Some("(\n    \"zh-Hans-US\",\n    \"en-US\"\n)\n"),
+                Some("en_US\n"),
+            ),
+            Some("zh-CN".to_string())
+        );
+        assert_eq!(
+            resolve_macos_defaults_outputs(Some("(\n)\n"), Some("zh_CN@calendar=gregorian\n")),
+            Some("zh-CN".to_string())
+        );
+        assert_eq!(
+            resolve_macos_defaults_outputs(None, Some("zh-Hans_JP\n")),
+            Some("zh-CN".to_string())
+        );
     }
 }

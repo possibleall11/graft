@@ -11,18 +11,21 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use graft_core::{
-    AutoNodeInput, CreateNodeInput, EdgeKind, GraftStore, NodeKind, NodeStatus, VerdictBy,
+    AutoNodeInput, CreateNodeInput, EdgeKind, GraftStore, NodeKind, NodeStatus, ToolKind,
+    UpdateNodeInput, UpsertSessionInput, VerdictBy,
 };
 use graft_watcher::{
-    apply_distill_delta, build_gemini_url, build_ollama_url, build_openai_url,
-    compute_session_status, detect_cli_binary, detect_local_cli_distillers,
-    distill_session_backfill, is_transcript_file, load_session_meta, parse_distill_delta_json,
-    parse_transcript_incremental, parse_transcript_incremental_with_limit, strip_user_request_tags,
-    AgentSource, DebouncedDistiller, DistillAcceptanceOp, DistillApplyStats, DistillBatch,
-    DistillDelta, DistillEdgeOp, DistillNodeOp, DistillRejectionOp, Distiller, DistillerConfig,
-    DistillerProvider, IncrementalCursor, SessionHealthStatus, SessionWatcher, TurnRecord,
-    TurnRole, WatchRoot, WatcherConfig, WatcherEvent, DEFAULT_CLI_DISTILL_TIMEOUT_MS,
-    INTERNAL_DISTILL_SENTINEL, MAX_CLI_DISTILL_TIMEOUT_MS, MAX_HTTP_RESPONSE_BYTES,
+    apply_distill_delta, build_gemini_url, build_ollama_url, build_openai_url, build_system_prompt,
+    build_user_prompt_with_language, compute_session_status, detect_cli_binary,
+    detect_local_cli_distillers, detect_system_language, distill_session_backfill,
+    is_text_already_in_language, is_transcript_file, load_session_meta, parse_distill_delta_json,
+    parse_transcript_incremental, parse_transcript_incremental_with_limit, resolve_display_language,
+    strip_user_request_tags, translate_topic_nodes, AgentSource, DebouncedDistiller,
+    DistillAcceptanceOp, DistillApplyStats, DistillBatch, DistillDelta, DistillEdgeOp,
+    DistillNodeOp, DistillRejectionOp, Distiller, DistillerConfig, DistillerProvider,
+    IncrementalCursor, SessionHealthStatus, SessionWatcher, TurnRecord, TurnRole, WatchRoot,
+    WatcherConfig, WatcherEvent, DEFAULT_CLI_DISTILL_TIMEOUT_MS, INTERNAL_DISTILL_SENTINEL,
+    MAX_CLI_DISTILL_TIMEOUT_MS, MAX_HTTP_RESPONSE_BYTES,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -6027,5 +6030,1690 @@ async fn cli_envelope_r2_nested_status_ring_buffer_trailing_braces_and_adversari
         started.elapsed() < Duration::from_secs(3),
         "adversarial flood took too long (expected linear O(N)): {:?}",
         started.elapsed()
+    );
+}
+
+// =============================================================================
+// 9. Feature 6B: Antigravity Subagent Filter, Locale/Single-Root Distiller,
+//    and Hermetic Batch Display Translation Layer
+// =============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_subagent_and_swarm_worker_transcripts_filtered_end_to_end() {
+    let tmp = TempDir::new("feature6b-subagent");
+    let ag_root = tmp.path().join("ag-brain");
+    let workspace_dir = tmp.path().join("project-repo");
+    fs::create_dir_all(&ag_root).unwrap();
+    fs::create_dir_all(workspace_dir.join(".git")).unwrap();
+
+    // 1. Direct parser verification (cursor == 0 AND incremental cursor > 0):
+    //    Swarm worker transcript starting with step_index:0 SYSTEM_MESSAGE & 0 USER_EXPLICIT.
+    let sub_logs = ag_root.join("swarm-worker-01/.system_generated/logs");
+    fs::create_dir_all(&sub_logs).unwrap();
+    let sub_path = sub_logs.join("transcript.jsonl");
+    let sub_step0 = json!({
+        "step_index": 0,
+        "source": "SYSTEM",
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": "2026-12-30T00:00:00Z",
+        "cwd": workspace_dir.to_string_lossy(),
+        "content": "You have just started. Your assignment on the board as #138..."
+    });
+    let sub_step1 = json!({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-30T00:00:05Z",
+        "input_tokens": 12000,
+        "cache_read_tokens": 0,
+        "output_tokens": 350,
+        "content": "Reading files for Swarm slice."
+    });
+    fs::write(&sub_path, format!("{sub_step0}\n{sub_step1}\n")).unwrap();
+
+    let d0 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &sub_path,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(
+        d0.is_subagent,
+        "step_index:0 SYSTEM_MESSAGE with 0 USER_EXPLICIT must set is_subagent=true"
+    );
+
+    // Append another PLANNER_RESPONSE and parse from cursor > 0 -> must STILL be subagent!
+    let sub_step2 = json!({
+        "step_index": 2,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-30T00:00:10Z",
+        "input_tokens": 14000,
+        "output_tokens": 200,
+        "content": "Running tests for Swarm worker."
+    });
+    append_bytes(&sub_path, format!("{sub_step2}\n").as_bytes());
+    let d1 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &sub_path,
+        IncrementalCursor {
+            byte_offset: d0.new_byte_offset,
+            line_cursor: d0.new_line_cursor,
+        },
+    )
+    .unwrap();
+    assert!(
+        d1.is_subagent,
+        "incremental read (cursor > 0) of Swarm worker transcript must remain is_subagent=true"
+    );
+
+    // Also verify a transcript where step_index:0 is non-USER_INPUT non-USER_EXPLICIT.
+    let agent_only_path = tmp.path().join("agent-only.jsonl");
+    fs::write(
+        &agent_only_path,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "AGENT",
+                "type": "PLANNER_RESPONSE",
+                "content": "Autonomous background sweep"
+            })
+        ),
+    )
+    .unwrap();
+    let d_agent = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &agent_only_path,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(d_agent.is_subagent);
+
+    // Verify real interactive user transcript (`step_index: 0` USER_EXPLICIT USER_INPUT) is NOT subagent.
+    let user_logs = ag_root.join("interactive-user-01/.system_generated/logs");
+    fs::create_dir_all(&user_logs).unwrap();
+    let user_path = user_logs.join("transcript.jsonl");
+    let u_step0 = json!({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-30T00:01:00Z",
+        "cwd": workspace_dir.to_string_lossy(),
+        "content": "<USER_REQUEST>Build Feature 6B cleanly</USER_REQUEST>"
+    });
+    let u_step1 = json!({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-30T00:01:05Z",
+        "input_tokens": 5000,
+        "output_tokens": 180,
+        "content": "Implementing subagent filter and display translator."
+    });
+    fs::write(&user_path, format!("{u_step0}\n{u_step1}\n")).unwrap();
+    let d_user0 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &user_path,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(!d_user0.is_subagent);
+
+    // Incremental read after another MODEL turn on a real user transcript -> must stay NOT subagent!
+    append_bytes(
+        &user_path,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "input_tokens": 6000,
+                "output_tokens": 100,
+                "content": "Follow-up response."
+            })
+        )
+        .as_bytes(),
+    );
+    let d_user1 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &user_path,
+        IncrementalCursor {
+            byte_offset: d_user0.new_byte_offset,
+            line_cursor: d_user0.new_line_cursor,
+        },
+    )
+    .unwrap();
+    assert!(!d_user1.is_subagent);
+
+    // 2. `distill_session_backfill`: subagent returns Ok(None) with 0 CLI calls,
+    //    while USER_EXPLICIT interactive transcript distills normally!
+    let hits_log = tmp.path().join("backfill-hits.log");
+    let mock_cli = write_executable_script(
+        tmp.path(),
+        "subagent-test-cli",
+        &format!(
+            r#"#!/bin/sh
+cat >/dev/null
+echo hit >> "{hits}"
+echo '{{"status":"SUCCESS","response":"{{\"nodes_to_upsert\":[{{\"kind\":\"goal\",\"title\":\"Interactive session distilled\",\"detail\":\"OK\"}}]}}"}}'
+"#,
+            hits = hits_log.display()
+        ),
+    );
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(mock_cli.to_string_lossy().to_string()),
+        model: String::new(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    let backfill_store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = backfill_store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace(&workspace_dir, None)
+            .unwrap();
+        let topic = g.create_topic(&ws.id, "Subagent Test", "", true).unwrap();
+        (ws.id, topic.id)
+    };
+
+    let sub_bf = distill_session_backfill(
+        Arc::clone(&backfill_store),
+        &distiller,
+        &sub_path,
+        AgentSource::Antigravity,
+        &ws_id,
+        &topic_id,
+        20,
+    )
+    .await
+    .expect("subagent backfill check succeeds");
+    assert!(sub_bf.is_none(), "subagent backfill must return Ok(None)");
+    assert!(!hits_log.exists(), "subagent backfill must make 0 CLI calls");
+
+    let user_bf = distill_session_backfill(
+        Arc::clone(&backfill_store),
+        &distiller,
+        &user_path,
+        AgentSource::Antigravity,
+        &ws_id,
+        &topic_id,
+        20,
+    )
+    .await
+    .expect("interactive backfill succeeds")
+    .expect("interactive backfill returns stats");
+    assert_eq!(user_bf.nodes_created, 1);
+
+    // 3. End-to-end `SessionWatcher`:
+    //    - Pre-existing legacy DB row for `sub_path` (`is_active = true`) is deactivated cleanly.
+    //    - Newly spawned Swarm worker transcript produces 0 DB rows, 0 events, 0 distill calls.
+    //    - Real `USER_EXPLICIT` transcript is tracked & distilled normally.
+    //    - Split-flush transcript that starts with `SYSTEM_MESSAGE` and later receives a
+    //      `USER_EXPLICIT` turn is un-ignored cleanly and tracked!
+    let watcher_hits = tmp.path().join("watcher-hits.log");
+    let watcher_cli = write_executable_script(
+        tmp.path(),
+        "watcher-subagent-cli",
+        &format!(
+            r#"#!/bin/sh
+cat >/dev/null
+echo hit >> "{hits}"
+echo '{{"status":"SUCCESS","response":"{{\"nodes_to_upsert\":[{{\"kind\":\"proposal\",\"title\":\"Tracked real user session\",\"detail\":\"OK\"}}]}}"}}'
+"#,
+            hits = watcher_hits.display()
+        ),
+    );
+
+    let db_path = tmp.path().join("watcher-subagent.db");
+    let canon_sub_path = fs::canonicalize(&sub_path).unwrap_or_else(|_| sub_path.clone());
+    {
+        let store_init = GraftStore::open(&db_path).unwrap();
+        let ws = store_init
+            .get_or_create_workspace(&workspace_dir, None)
+            .unwrap();
+        let topic = store_init.ensure_active_topic(&ws.id, "Main").unwrap();
+        // Simulate a legacy DB session row left over from an earlier Graft version.
+        store_init
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id),
+                topic_id: Some(topic.id),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("swarm-worker-01".to_string()),
+                log_path: canon_sub_path.to_string_lossy().to_string(),
+                cwd: Some(workspace_dir.to_string_lossy().to_string()),
+                input_tokens: 14_000,
+                output_tokens: 200,
+                cached_tokens: 0,
+                total_tokens: 14_200,
+                byte_offset: d0.new_byte_offset as i64,
+                line_cursor: d0.new_line_cursor as i64,
+                epoch: 0,
+                is_active: true,
+                last_event_at: None,
+            })
+            .unwrap();
+    }
+
+    // Remove interactive-user-01 before startup so we only observe live post-startup events.
+    fs::remove_dir_all(ag_root.join("interactive-user-01")).unwrap();
+
+    let watcher = SessionWatcher::start_with_db_path(
+        &db_path,
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Antigravity, &ag_root)],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            distiller: DistillerConfig {
+                enabled: true,
+                provider: DistillerProvider::AgyCli,
+                cli_path: Some(watcher_cli.to_string_lossy().to_string()),
+                model: String::new(),
+                debounce_ms: 80,
+                ..DistillerConfig::default()
+            },
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    // Legacy pre-existing subagent row must now be marked `is_active = false`!
+    {
+        let store_check = GraftStore::open(&db_path).unwrap();
+        let legacy_row = store_check
+            .get_session_by_log_path(&canon_sub_path.to_string_lossy())
+            .unwrap()
+            .expect("legacy row exists");
+        assert!(
+            !legacy_row.is_active,
+            "pre-existing subagent DB session row must be deactivated cleanly"
+        );
+    }
+
+    // Create a brand-new Swarm worker transcript after startup and stream multiple lines.
+    let sub2_logs = ag_root.join("swarm-worker-02/.system_generated/logs");
+    fs::create_dir_all(&sub2_logs).unwrap();
+    let sub2_path = sub2_logs.join("transcript.jsonl");
+    fs::write(
+        &sub2_path,
+        format!(
+            "{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "cwd": workspace_dir.to_string_lossy(),
+                "content": "Swarm worker #2 assignment"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "input_tokens": 18000,
+                "output_tokens": 400,
+                "content": "Working on audit..."
+            })
+        ),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    append_bytes(
+        &sub2_path,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "input_tokens": 22000,
+                "output_tokens": 300,
+                "content": "Audit finished."
+            })
+        )
+        .as_bytes(),
+    );
+    tokio::time::sleep(Duration::from_millis(220)).await;
+
+    assert!(
+        rx.try_recv().is_err(),
+        "Swarm worker transcripts must emit 0 WatcherEvents"
+    );
+    assert!(
+        !watcher_hits.exists(),
+        "Swarm worker transcripts must trigger 0 distiller CLI calls"
+    );
+    {
+        let canon_sub2 = fs::canonicalize(&sub2_path).unwrap_or_else(|_| sub2_path.clone());
+        let store_check = GraftStore::open(&db_path).unwrap();
+        assert!(
+            store_check
+                .get_session_by_log_path(&canon_sub2.to_string_lossy())
+                .unwrap()
+                .is_none(),
+            "new Swarm worker transcript must create 0 DB session rows"
+        );
+        // Active session count must be 0!
+        assert!(store_check.list_sessions(None, true, 100).unwrap().is_empty());
+    }
+
+    // Create a split-flush transcript that begins with `step_index: 0 SYSTEM_MESSAGE`
+    // (temporarily ignored as subagent) and then receives a `USER_EXPLICIT` turn later!
+    let split_logs = ag_root.join("interactive-late-user/.system_generated/logs");
+    fs::create_dir_all(&split_logs).unwrap();
+    let split_path = split_logs.join("transcript.jsonl");
+    fs::write(
+        &split_path,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "cwd": workspace_dir.to_string_lossy(),
+                "content": "Session system prelude"
+            })
+        ),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(rx.try_recv().is_err());
+
+    append_bytes(
+        &split_path,
+        format!(
+            "{}\n{}\n",
+            json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T00:02:00Z",
+                "cwd": workspace_dir.to_string_lossy(),
+                "content": "<USER_REQUEST>Now the human explicitly prompts!</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-30T00:02:05Z",
+                "input_tokens": 7500,
+                "output_tokens": 250,
+                "content": "Handling explicit user request."
+            })
+        )
+        .as_bytes(),
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_session = false;
+    let mut saw_distill = false;
+    while !(saw_session && saw_distill) {
+        let now = tokio::time::Instant::now();
+        assert!(
+            now < deadline,
+            "timed out waiting for late USER_EXPLICIT session (session={saw_session}, distill={saw_distill})"
+        );
+        if let Ok(Ok(ev)) = tokio::time::timeout(deadline - now, rx.recv()).await {
+            match ev {
+                WatcherEvent::SessionUpdated(s)
+                    if s.external_session_id.as_deref() == Some("interactive-late-user") =>
+                {
+                    assert_eq!(s.last_input_tokens, 7_500);
+                    saw_session = true;
+                }
+                WatcherEvent::DistillCompleted(d)
+                    if d.external_session_id.as_deref() == Some("interactive-late-user") =>
+                {
+                    assert_eq!(d.stats.nodes_created, 1);
+                    saw_distill = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    watcher.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn display_language_resolution_prompt_contract_and_single_root_auto_anchoring() {
+    // 1. Locale resolution checks.
+    assert_eq!(resolve_display_language(Some("zh-CN")), "zh-CN");
+    assert_eq!(resolve_display_language(Some("zh_CN.UTF-8")), "zh-CN");
+    assert_eq!(resolve_display_language(Some("zh-Hans-CN")), "zh-CN");
+    assert_eq!(resolve_display_language(Some("zh_TW.UTF-8")), "zh-TW");
+    assert_eq!(resolve_display_language(Some("en_US.UTF-8")), "en");
+    assert_eq!(resolve_display_language(Some("ja_JP.UTF-8")), "ja-JP");
+
+    let sys_lang = detect_system_language();
+    assert!(!sys_lang.is_empty());
+    assert_eq!(resolve_display_language(None), sys_lang);
+    assert_eq!(resolve_display_language(Some("auto")), sys_lang);
+    assert_eq!(resolve_display_language(Some("AUTO")), sys_lang);
+    assert_eq!(resolve_display_language(Some("C")), sys_lang);
+    assert_eq!(resolve_display_language(Some("UTF-8")), sys_lang);
+    assert_eq!(resolve_display_language(Some("invalid!!locale")), sys_lang);
+
+    // 2. Single-root primary Goal selection precedence + deterministic Proposal -> Goal auto-anchoring.
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store
+        .get_or_create_workspace("/workspace/single-root-demo", None)
+        .unwrap();
+    let topic = store
+        .create_topic(&ws.id, "Single Root Hierarchy", "", true)
+        .unwrap();
+
+    // Create multiple Goals to verify precedence:
+    // Rejected human-locked Goal MUST be ignored; human-locked non-rejected Goal wins over
+    // Accepted Goal, which wins over oldest Proposed Goal.
+    let mut g_rejected_locked = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Goal,
+        "Rejected locked goal (must not anchor)",
+    );
+    g_rejected_locked.status = NodeStatus::Rejected;
+    g_rejected_locked.human_locked = true;
+    let _g_rej = store.create_node(g_rejected_locked).unwrap();
+
+    let g_oldest = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Goal,
+            "Oldest proposed goal",
+        ))
+        .unwrap();
+
+    let mut g_accepted_in = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Goal,
+        "Accepted goal",
+    );
+    g_accepted_in.status = NodeStatus::Accepted;
+    let g_accepted = store.create_node(g_accepted_in).unwrap();
+
+    let mut g_locked_in = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Goal,
+        "Human-locked primary goal",
+    );
+    g_locked_in.human_locked = true;
+    let g_locked = store.create_node(g_locked_in).unwrap();
+
+    // Create an existing parent Proposal for sub-proposal anchoring test.
+    let parent_proposal = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "Existing parent proposal",
+        ))
+        .unwrap();
+
+    // Prompt checks: system prompt & user prompt carry target language AND primary goal ID!
+    let topic_nodes = store.list_nodes(&topic.id).unwrap();
+    let sys_prompt = build_system_prompt("zh-CN");
+    assert!(sys_prompt.contains("Simplified Chinese (zh-CN)"));
+    assert!(sys_prompt.contains("AT MOST ONE primary `goal` root"));
+    assert!(sys_prompt.contains("part_of"));
+    assert!(sys_prompt.contains("based_on"));
+
+    let user_prompt = build_user_prompt_with_language(
+        &topic_nodes,
+        &[],
+        &[sample_turn(TurnRole::User, "Add caching proposal", 1)],
+        4,
+        4_000,
+        "zh-CN",
+    );
+    assert!(user_prompt.contains("Simplified Chinese (zh-CN)"));
+    assert!(
+        user_prompt.contains(&g_locked.id),
+        "user prompt must identify the human-locked primary goal root"
+    );
+
+    // Apply a delta containing:
+    // - `p_orphan`: Proposal with NO edges -> MUST auto-anchor `p_orphan --part_of--> g_locked`!
+    // - `p_with_premise`: Proposal with `based_on` a Premise (no `part_of`) -> MUST ALSO auto-anchor `p_with_premise --part_of--> g_locked`!
+    // - `p_nested`: Proposal with explicit `p_nested --part_of--> parent_proposal` -> MUST NOT get a second `part_of` to `g_locked`!
+    // - `p_cycle`: Proposal where model linked `g_locked --based_on--> p_cycle` -> auto-anchor cycle MUST be safely ignored (0 errors)!
+    let delta = DistillDelta {
+        nodes_to_upsert: vec![
+            DistillNodeOp {
+                id: None,
+                temp_id: Some("p_orphan".to_string()),
+                kind: NodeKind::Proposal,
+                title: "Orphan proposal needing anchor".to_string(),
+                detail: "Should automatically attach to primary goal".to_string(),
+                status: None,
+                file_anchors: vec![],
+                confidence: Some(0.9),
+            },
+            DistillNodeOp {
+                id: None,
+                temp_id: Some("m1".to_string()),
+                kind: NodeKind::Premise,
+                title: "SQLite WAL supports concurrent readers".to_string(),
+                detail: "Verified premise".to_string(),
+                status: None,
+                file_anchors: vec![],
+                confidence: Some(0.95),
+            },
+            DistillNodeOp {
+                id: None,
+                temp_id: Some("p_with_premise".to_string()),
+                kind: NodeKind::Proposal,
+                title: "Proposal backed by premise".to_string(),
+                detail: "Needs both based_on premise and part_of primary goal".to_string(),
+                status: None,
+                file_anchors: vec![],
+                confidence: Some(0.9),
+            },
+            DistillNodeOp {
+                id: None,
+                temp_id: Some("p_nested".to_string()),
+                kind: NodeKind::Proposal,
+                title: "Nested sub-proposal".to_string(),
+                detail: "Already part_of parent_proposal".to_string(),
+                status: None,
+                file_anchors: vec![],
+                confidence: Some(0.85),
+            },
+            DistillNodeOp {
+                id: None,
+                temp_id: Some("p_cycle".to_string()),
+                kind: NodeKind::Proposal,
+                title: "Reverse-linked proposal".to_string(),
+                detail: "Primary goal depends on this; cycle must be skipped safely".to_string(),
+                status: None,
+                file_anchors: vec![],
+                confidence: Some(0.8),
+            },
+        ],
+        rejections: vec![],
+        acceptances: vec![],
+        edges: vec![
+            DistillEdgeOp {
+                from_id: "p_with_premise".to_string(),
+                to_id: "m1".to_string(),
+                kind: EdgeKind::BasedOn,
+            },
+            DistillEdgeOp {
+                from_id: "p_nested".to_string(),
+                to_id: parent_proposal.id.clone(),
+                kind: EdgeKind::PartOf,
+            },
+            DistillEdgeOp {
+                from_id: g_locked.id.clone(),
+                to_id: "p_cycle".to_string(),
+                kind: EdgeKind::BasedOn,
+            },
+        ],
+    };
+
+    let stats = apply_distill_delta(
+        &store,
+        &ws.id,
+        &topic.id,
+        AgentSource::Antigravity,
+        Some("conv-anchor"),
+        &delta,
+    );
+    assert_eq!(stats.nodes_created, 5);
+    assert_eq!(stats.skipped_errors, 0);
+    // 3 explicit edges + 2 auto-anchored `part_of` edges (`p_orphan`, `p_with_premise`) = 5!
+    assert_eq!(stats.edges_created, 5);
+
+    let all_nodes = store.list_nodes(&topic.id).unwrap();
+    let find_id = |title: &str| {
+        all_nodes
+            .iter()
+            .find(|n| n.title == title)
+            .unwrap_or_else(|| panic!("missing node `{title}`"))
+            .id
+            .clone()
+    };
+    let p_orphan_id = find_id("Orphan proposal needing anchor");
+    let p_with_premise_id = find_id("Proposal backed by premise");
+    let p_nested_id = find_id("Nested sub-proposal");
+    let p_cycle_id = find_id("Reverse-linked proposal");
+
+    let edges = store.list_edges(&topic.id).unwrap();
+    assert!(edges.iter().any(|e| {
+        e.from_id == p_orphan_id && e.to_id == g_locked.id && e.kind == EdgeKind::PartOf
+    }));
+    assert!(edges.iter().any(|e| {
+        e.from_id == p_with_premise_id && e.to_id == g_locked.id && e.kind == EdgeKind::PartOf
+    }));
+    // `p_nested` must ONLY have its existing `part_of` to `parent_proposal`, NOT to `g_locked`.
+    assert!(!edges.iter().any(|e| {
+        e.from_id == p_nested_id && e.to_id == g_locked.id && e.kind == EdgeKind::PartOf
+    }));
+    // `p_cycle` must NOT have created a cycle edge to `g_locked`.
+    assert!(!edges.iter().any(|e| {
+        e.from_id == p_cycle_id && e.to_id == g_locked.id && e.kind == EdgeKind::PartOf
+    }));
+    // Neither `g_accepted` nor `g_oldest` should have received the auto-anchored edges.
+    assert!(!edges.iter().any(|e| e.to_id == g_accepted.id || e.to_id == g_oldest.id));
+
+    // 3. End-to-end `Distiller::distill_batch` with `display_language: Some("zh-CN")` passes
+    //    `Simplified Chinese (zh-CN)` into the model prompt!
+    let tmp = TempDir::new("feature6b-lang-prompt");
+    let capture_stdin = tmp.path().join("distill-stdin.txt");
+    let mock_cli = write_executable_script(
+        tmp.path(),
+        "lang-prompt-cli",
+        &format!(
+            r#"#!/bin/sh
+cat > "{stdin}"
+echo '{{"status":"SUCCESS","response":"{{\"nodes_to_upsert\":[{{\"kind\":\"proposal\",\"title\":\"使用批量翻译缓存\",\"detail\":\"写入 node_translations 表\"}}]}}"}}'
+"#,
+            stdin = capture_stdin.display()
+        ),
+    );
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(mock_cli.to_string_lossy().to_string()),
+        model: String::new(),
+        display_language: Some("zh-CN".to_string()),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let store_arc = Arc::new(Mutex::new(store));
+    let batch = DistillBatch {
+        session_key: "sess-lang".to_string(),
+        workspace_id: ws.id.clone(),
+        topic_id: topic.id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/lang.jsonl"),
+        external_session_id: Some("conv-lang".to_string()),
+        turns: vec![sample_turn(
+            TurnRole::User,
+            "Add batch translation cache in node_translations",
+            1,
+        )],
+    };
+    let batch_stats = distiller
+        .distill_batch(Arc::clone(&store_arc), &batch)
+        .await
+        .expect("distill_batch with display_language succeeds")
+        .expect("stats");
+    assert_eq!(batch_stats.nodes_created, 1);
+    assert_eq!(
+        batch_stats.edges_created, 1,
+        "new proposal must auto-anchor to primary goal via part_of"
+    );
+    let sent = fs::read_to_string(&capture_stdin).unwrap();
+    assert!(
+        sent.contains("Simplified Chinese (zh-CN)"),
+        "distiller stdin must include resolved target display language"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn translate_topic_nodes_hermetic_mock_cli_caching_human_lock_and_retranslation() {
+    // 1. Unit checks for `is_text_already_in_language`.
+    assert!(is_text_already_in_language("", "zh-CN"));
+    assert!(is_text_already_in_language("   ", "zh-CN"));
+    assert!(is_text_already_in_language("v1.2.3 / #42", "zh-CN"));
+    assert!(is_text_already_in_language("使用 SQLite WAL 模式持久化", "zh-CN"));
+    assert!(is_text_already_in_language("中文标题", "zh-CN"));
+    assert!(is_text_already_in_language("使用 SQLite WAL 模式", "zh-TW"));
+    assert!(!is_text_already_in_language(
+        "Use SQLite WAL mode for local persistence",
+        "zh-CN"
+    ));
+    assert!(!is_text_already_in_language(
+        "Enforce Human Authority Lock across all automated writes (锁)",
+        "zh-CN"
+    ));
+    assert!(!is_text_already_in_language("日本語のテスト文字列", "zh-CN"));
+
+    assert!(is_text_already_in_language(
+        "Use SQLite WAL mode — <50ms → fast",
+        "en"
+    ));
+    assert!(is_text_already_in_language("naïve résumé", "en"));
+    assert!(!is_text_already_in_language("使用 SQLite WAL 模式", "en"));
+    assert!(!is_text_already_in_language("Mixed 混合 text", "en"));
+    assert!(!is_text_already_in_language("Привет мир", "en"));
+
+    // 2. Setup store with English unlocked Goal, English human-locked RedLine (with verdict_reason),
+    //    already-Chinese Proposal, and an active workspace Global RedLine from a sibling topic!
+    let tmp = TempDir::new("feature6b-translator");
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (topic_id, en_goal_id, en_locked_id, zh_prop_id, global_rl_id) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/i18n-translate-demo", None)
+            .unwrap();
+        let topic = g.create_topic(&ws.id, "Translation Topic", "", true).unwrap();
+        let other_topic = g.create_topic(&ws.id, "Other Topic", "", false).unwrap();
+
+        let mut en_goal_in = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Goal,
+            "Build local reasoning graph",
+        );
+        en_goal_in.detail = "Persist topics and edges in SQLite WAL mode".to_string();
+        let en_goal = g.create_node(en_goal_in).unwrap();
+
+        let mut en_locked_in = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::RedLine,
+            "Never depend on external Redis",
+        );
+        en_locked_in.detail = "All storage must stay local in SQLite".to_string();
+        en_locked_in.status = NodeStatus::Accepted;
+        en_locked_in.verdict_by = Some(VerdictBy::Human);
+        en_locked_in.verdict_reason = Some("Human vetoed external daemons".to_string());
+        en_locked_in.human_locked = true;
+        let en_locked = g.create_node(en_locked_in).unwrap();
+
+        let mut zh_prop_in = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "使用 SQLite WAL 模式持久化",
+        );
+        zh_prop_in.detail = "采用本地 WAL 存储，无需外部守护进程".to_string();
+        let zh_prop = g.create_node(zh_prop_in).unwrap();
+
+        let mut global_rl_in = CreateNodeInput::new(
+            &ws.id,
+            &other_topic.id,
+            NodeKind::RedLine,
+            "Never break Human Authority Lock",
+        );
+        global_rl_in.detail = "Automated jobs must never mutate locked nodes".to_string();
+        global_rl_in.status = NodeStatus::Accepted;
+        global_rl_in.is_global_redline = true;
+        global_rl_in.human_locked = true;
+        let global_rl = g.create_node(global_rl_in).unwrap();
+
+        (topic.id, en_goal.id, en_locked.id, zh_prop.id, global_rl.id)
+    };
+
+    // 3. Fail-fast config errors when disabled or unconfigured.
+    let disabled = Distiller::new(DistillerConfig {
+        enabled: false,
+        provider: DistillerProvider::AgyCli,
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let err_dis = translate_topic_nodes(Arc::clone(&store), &disabled, &topic_id, "zh-CN")
+        .await
+        .expect_err("disabled distiller must return WatcherError::Config");
+    assert!(err_dis.to_string().contains("disabled"));
+
+    let uncfg = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::OpenAiCompatible,
+        api_key: None,
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let err_uncfg = translate_topic_nodes(Arc::clone(&store), &uncfg, &topic_id, "zh-CN")
+        .await
+        .expect_err("unconfigured distiller must return WatcherError::Config");
+    assert!(err_uncfg.to_string().contains("not configured"));
+
+    // 4. Hermetic mock CLI translating English nodes into zh-CN (plus testing foreign ID skip
+    //    and `null` detail handling in response!).
+    let capture_stdin = tmp.path().join("tr-stdin.txt");
+    let hits_log = tmp.path().join("tr-hits.log");
+    let reply_file = tmp.path().join("tr-reply.json");
+
+    let run1_translations = json!({
+        "translations": [
+            {
+                "id": en_goal_id,
+                "title": "构建本地推理图谱",
+                "detail": "使用 SQLite WAL 模式持久化主题与边",
+                "verdict_reason": null
+            },
+            {
+                "id": en_locked_id,
+                "title": "禁止依赖外部 Redis",
+                "detail": "所有存储必须保留在本地 SQLite 中",
+                "verdict_reason": "人工否决外部守护进程"
+            },
+            {
+                "id": global_rl_id,
+                "title": "绝不破坏人工权威锁",
+                "detail": "自动化任务绝不能修改已锁定节点",
+                "verdict_reason": null
+            },
+            {
+                "id": "hallucinated-foreign-id",
+                "title": "Should be ignored and counted in skipped_errors",
+                "detail": null,
+                "verdict_reason": null
+            }
+        ]
+    });
+    fs::write(
+        &reply_file,
+        json!({
+            "status": "SUCCESS",
+            "response": run1_translations
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mock_cli = write_executable_script(
+        tmp.path(),
+        "mock-translator-cli",
+        &format!(
+            r#"#!/bin/sh
+cat > "{stdin}"
+echo hit >> "{hits}"
+cat "{reply}"
+"#,
+            stdin = capture_stdin.display(),
+            hits = hits_log.display(),
+            reply = reply_file.display(),
+        ),
+    );
+
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(mock_cli.to_string_lossy().to_string()),
+        model: String::new(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    // Run 1: translate with POSIX tag `zh_CN.UTF-8` -> normalized `zh-CN`.
+    let stats1 = translate_topic_nodes(Arc::clone(&store), &distiller, &topic_id, "zh_CN.UTF-8")
+        .await
+        .expect("run 1 translation succeeds");
+    assert_eq!(stats1.target_lang, "zh-CN");
+    assert_eq!(stats1.skipped_already_localized, 1);
+    assert_eq!(stats1.translated, 3);
+    assert_eq!(stats1.skipped_errors, 1); // 1 hallucinated-foreign-id rejected!
+
+    // Stdin must start with INTERNAL_DISTILL_SENTINEL and exclude the already-Chinese node.
+    let sent1 = fs::read_to_string(&capture_stdin).unwrap();
+    assert!(sent1.starts_with(INTERNAL_DISTILL_SENTINEL));
+    assert!(sent1.contains(&en_goal_id));
+    assert!(sent1.contains(&en_locked_id));
+    assert!(sent1.contains(&global_rl_id));
+    assert!(
+        !sent1.contains(&zh_prop_id),
+        "already-Chinese node must be skipped without sending to LLM"
+    );
+
+    // Verify canonical `nodes` table (including `human_locked`) is 100% UNTOUCHED,
+    // and `node_translations` contains all 4 hash-fresh zh-CN rows!
+    {
+        let g = store.lock().unwrap();
+        let locked_canonical = g.get_node(&en_locked_id).unwrap();
+        assert_eq!(locked_canonical.title, "Never depend on external Redis");
+        assert_eq!(locked_canonical.detail, "All storage must stay local in SQLite");
+        assert_eq!(
+            locked_canonical.verdict_reason.as_deref(),
+            Some("Human vetoed external daemons")
+        );
+        assert!(locked_canonical.human_locked);
+        assert_eq!(locked_canonical.verdict_by, Some(VerdictBy::Human));
+
+        let goal_canonical = g.get_node(&en_goal_id).unwrap();
+        assert_eq!(goal_canonical.title, "Build local reasoning graph");
+
+        let cached = g.list_translations_for_topic(&topic_id, "zh-CN").unwrap();
+        assert_eq!(cached.len(), 4);
+        assert_eq!(cached[&en_goal_id].title, "构建本地推理图谱");
+        assert_eq!(cached[&en_goal_id].source_hash, goal_canonical.translation_source_hash());
+        assert_eq!(cached[&en_locked_id].title, "禁止依赖外部 Redis");
+        assert_eq!(
+            cached[&en_locked_id].verdict_reason.as_deref(),
+            Some("人工否决外部守护进程")
+        );
+        assert_eq!(cached[&zh_prop_id].title, "使用 SQLite WAL 模式持久化");
+        assert_eq!(cached[&global_rl_id].title, "绝不破坏人工权威锁");
+        assert!(g.list_untranslated_nodes_for_topic(&topic_id, "zh-CN").unwrap().is_empty());
+    }
+    assert_eq!(fs::read_to_string(&hits_log).unwrap().lines().count(), 1);
+
+    // Run 2: immediate re-call must hit cache in O(1) with ZERO additional CLI invocations!
+    let stats2 = translate_topic_nodes(Arc::clone(&store), &distiller, &topic_id, "zh-CN")
+        .await
+        .expect("run 2 cached translation succeeds");
+    assert_eq!(stats2.translated, 0);
+    assert_eq!(stats2.skipped_already_localized, 0);
+    assert_eq!(stats2.skipped_errors, 0);
+    assert_eq!(fs::read_to_string(&hits_log).unwrap().lines().count(), 1);
+
+    // Run 3: edit canonical `en_goal_id` -> invalidates `source_hash` -> re-translates ONLY that node!
+    {
+        let g = store.lock().unwrap();
+        g.update_node(
+            &en_goal_id,
+            UpdateNodeInput {
+                title: Some("Build local reasoning graph v2".to_string()),
+                actor: Some(VerdictBy::Human),
+                ..UpdateNodeInput::default()
+            },
+        )
+        .unwrap();
+        // Stale translation is automatically excluded from fresh translations.
+        let cached_after_edit = g.list_translations_for_topic(&topic_id, "zh-CN").unwrap();
+        assert!(!cached_after_edit.contains_key(&en_goal_id));
+        assert_eq!(cached_after_edit.len(), 3);
+    }
+
+    fs::write(
+        &reply_file,
+        json!({
+            "status": "SUCCESS",
+            "response": json!({
+                "translations": [
+                    {
+                        "id": en_goal_id,
+                        "title": "构建本地推理图谱 v2",
+                        "detail": "使用 SQLite WAL 模式持久化主题与边",
+                        "verdict_reason": null
+                    }
+                ]
+            })
+            .to_string()
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let stats3 = translate_topic_nodes(Arc::clone(&store), &distiller, &topic_id, "zh-CN")
+        .await
+        .expect("run 3 re-translation after edit succeeds");
+    assert_eq!(stats3.translated, 1);
+    assert_eq!(stats3.skipped_already_localized, 0);
+    assert_eq!(stats3.skipped_errors, 0);
+    assert_eq!(fs::read_to_string(&hits_log).unwrap().lines().count(), 2);
+
+    let sent3 = fs::read_to_string(&capture_stdin).unwrap();
+    assert!(sent3.contains(&en_goal_id));
+    assert!(!sent3.contains(&en_locked_id));
+    assert!(!sent3.contains(&global_rl_id));
+
+    {
+        let g = store.lock().unwrap();
+        let goal_v2 = g.get_node(&en_goal_id).unwrap();
+        assert_eq!(goal_v2.title, "Build local reasoning graph v2");
+        let cached = g.list_translations_for_topic(&topic_id, "zh-CN").unwrap();
+        assert_eq!(cached.len(), 4);
+        assert_eq!(cached[&en_goal_id].title, "构建本地推理图谱 v2");
+        assert_eq!(cached[&en_goal_id].source_hash, goal_v2.translation_source_hash());
+    }
+
+    // 5. Verify batch chunking (> 16 nodes -> 2 CLI calls: 16 + 4) using a dynamic mock script!
+    let chunk_hits = tmp.path().join("chunk-hits.log");
+    let (chunk_topic_id, chunk_node_ids) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/i18n-chunk-demo", None)
+            .unwrap();
+        let topic = g.create_topic(&ws.id, "Chunk Topic", "", true).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..20_usize {
+            let mut input = CreateNodeInput::new(
+                &ws.id,
+                &topic.id,
+                NodeKind::Proposal,
+                format!("English proposal number {i}"),
+            );
+            input.detail = format!("Technical architecture detail for item {i}");
+            ids.push(g.create_node(input).unwrap().id);
+        }
+        (topic.id, ids)
+    };
+
+    // Python/sh hermetic script that reads JSON node IDs from stdin and returns translated entries
+    // for every node in the chunk.
+    let chunk_cli = write_executable_script(
+        tmp.path(),
+        "chunk-translator-cli",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+data = sys.stdin.read()
+with open("{hits}", "a") as f:
+    f.write("hit\n")
+idx = data.rfind("{{\"nodes\":")
+if idx < 0:
+    idx = data.rfind("{{")
+payload = json.loads(data[idx:])
+out = []
+for n in payload["nodes"]:
+    out.append({{
+        "id": n["id"],
+        "title": "翻译-" + n["title"],
+        "detail": "详情-" + n["detail"],
+        "verdict_reason": None
+    }})
+print(json.dumps({{"status": "SUCCESS", "response": json.dumps({{"translations": out}})}}))
+"#,
+            hits = chunk_hits.display()
+        ),
+    );
+    let chunk_distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(chunk_cli.to_string_lossy().to_string()),
+        model: String::new(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    let chunk_stats =
+        translate_topic_nodes(Arc::clone(&store), &chunk_distiller, &chunk_topic_id, "zh-CN")
+            .await
+            .expect("20-node chunked translation succeeds");
+    assert_eq!(chunk_stats.translated, 20);
+    assert_eq!(chunk_stats.skipped_errors, 0);
+    assert_eq!(
+        fs::read_to_string(&chunk_hits).unwrap().lines().count(),
+        2,
+        "20 nodes must be split into 2 chunks of <= 16 nodes each"
+    );
+    {
+        let g = store.lock().unwrap();
+        let cached = g.list_translations_for_topic(&chunk_topic_id, "zh-CN").unwrap();
+        assert_eq!(cached.len(), 20);
+        for nid in &chunk_node_ids {
+            assert!(cached[nid].title.starts_with("翻译-English proposal number "));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn feature6b_r1_audit_regressions_goal_lifecycle_tier_and_subagent_partial_truncation() {
+    // 1. `select_primary_goal` lifecycle tier regression:
+    //    - Active `Proposed`/`Accepted` Goal must beat older/human-locked `Completed` & `Stale` Goals.
+    //    - Same-batch new `Goal` + `Proposal` auto-anchors `Proposal --part_of--> new Goal` even when
+    //      an older `human_locked` `Completed` Goal already exists in the topic!
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store
+        .get_or_create_workspace("/workspace/r1-goal-tier-demo", None)
+        .unwrap();
+    let topic = store.create_topic(&ws.id, "Goal Tier", "", true).unwrap();
+
+    let mut completed_locked_in = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Goal,
+        "Old completed locked goal",
+    );
+    completed_locked_in.status = NodeStatus::Completed;
+    completed_locked_in.human_locked = true;
+    let completed_locked = store.create_node(completed_locked_in).unwrap();
+
+    let mut stale_locked_in = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Goal,
+        "Old stale locked goal",
+    );
+    stale_locked_in.status = NodeStatus::Stale;
+    stale_locked_in.human_locked = true;
+    let stale_locked = store.create_node(stale_locked_in).unwrap();
+
+    // (a) Same-batch new active `Proposed` Goal + `Proposal` (no explicit edge) ->
+    //     Proposal MUST auto-anchor to the new active Goal (tier 0), NOT `completed_locked` (tier 1)
+    //     or `stale_locked` (tier 2)!
+    let same_batch_delta = DistillDelta {
+        nodes_to_upsert: vec![
+            DistillNodeOp {
+                id: None,
+                temp_id: None,
+                kind: NodeKind::Goal,
+                title: "New active phase goal".to_string(),
+                detail: "Current active sprint objective".to_string(),
+                status: Some(NodeStatus::Proposed),
+                file_anchors: vec![],
+                confidence: Some(0.95),
+            },
+            DistillNodeOp {
+                id: None,
+                temp_id: None,
+                kind: NodeKind::Proposal,
+                title: "Same-batch proposal under new goal".to_string(),
+                detail: "Must attach to new active phase goal".to_string(),
+                status: None,
+                file_anchors: vec![],
+                confidence: Some(0.9),
+            },
+        ],
+        rejections: vec![],
+        acceptances: vec![],
+        edges: vec![],
+    };
+    let s1 = apply_distill_delta(
+        &store,
+        &ws.id,
+        &topic.id,
+        AgentSource::Antigravity,
+        Some("conv-tier-1"),
+        &same_batch_delta,
+    );
+    assert_eq!(s1.nodes_created, 2);
+    assert_eq!(s1.edges_created, 1);
+    assert_eq!(s1.skipped_errors, 0);
+
+    let nodes = store.list_nodes(&topic.id).unwrap();
+    let new_goal_id = nodes
+        .iter()
+        .find(|n| n.title == "New active phase goal")
+        .unwrap()
+        .id
+        .clone();
+    let new_prop_id = nodes
+        .iter()
+        .find(|n| n.title == "Same-batch proposal under new goal")
+        .unwrap()
+        .id
+        .clone();
+    let edges = store.list_edges(&topic.id).unwrap();
+    assert!(
+        edges.iter().any(|e| {
+            e.from_id == new_prop_id && e.to_id == new_goal_id && e.kind == EdgeKind::PartOf
+        }),
+        "same-batch proposal must auto-anchor to active new goal, not completed/stale locked goals"
+    );
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e.to_id == completed_locked.id || e.to_id == stale_locked.id)
+    );
+
+    // (b) When ONLY `Completed` and `Stale` goals exist in a topic, `Completed` (tier 1) beats `Stale` (tier 2).
+    let topic2 = store
+        .create_topic(&ws.id, "Completed vs Stale", "", false)
+        .unwrap();
+    let mut t2_stale = CreateNodeInput::new(&ws.id, &topic2.id, NodeKind::Goal, "Stale locked goal");
+    t2_stale.status = NodeStatus::Stale;
+    t2_stale.human_locked = true;
+    let t2_stale_node = store.create_node(t2_stale).unwrap();
+
+    let mut t2_completed =
+        CreateNodeInput::new(&ws.id, &topic2.id, NodeKind::Goal, "Completed goal");
+    t2_completed.status = NodeStatus::Completed;
+    let t2_completed_node = store.create_node(t2_completed).unwrap();
+
+    let p2_delta = DistillDelta {
+        nodes_to_upsert: vec![DistillNodeOp {
+            id: None,
+            temp_id: None,
+            kind: NodeKind::Proposal,
+            title: "Follow-up proposal".to_string(),
+            detail: "Should prefer completed over stale".to_string(),
+            status: None,
+            file_anchors: vec![],
+            confidence: Some(0.85),
+        }],
+        ..DistillDelta::default()
+    };
+    let s2 = apply_distill_delta(
+        &store,
+        &ws.id,
+        &topic2.id,
+        AgentSource::Antigravity,
+        None,
+        &p2_delta,
+    );
+    assert_eq!(s2.edges_created, 1);
+    let edges2 = store.list_edges(&topic2.id).unwrap();
+    assert_eq!(edges2[0].to_id, t2_completed_node.id);
+    assert_ne!(edges2[0].to_id, t2_stale_node.id);
+
+    // 2. Truncating/rotating a partially-written ignored subagent file into a `USER_EXPLICIT`
+    //    interactive transcript where `cursor.byte_offset <= new_len < last_observed_file_len`
+    //    MUST un-ignore the file and track the interactive session cleanly!
+    let tmp = TempDir::new("r1-subagent-trunc");
+    let ag_root = tmp.path().join("ag-brain");
+    let workspace_dir = tmp.path().join("trunc-repo");
+    fs::create_dir_all(&ag_root).unwrap();
+    fs::create_dir_all(workspace_dir.join(".git")).unwrap();
+
+    let db_path = tmp.path().join("trunc.db");
+    let watcher = SessionWatcher::start_with_db_path(
+        &db_path,
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Antigravity, &ag_root)],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            fallback_workspace_path: Some(workspace_dir.clone()),
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let logs_dir = ag_root.join("conv-trunc-subagent/.system_generated/logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    let transcript = logs_dir.join("transcript.jsonl");
+
+    // Step A: Write complete line 0 (`step_index: 0 SYSTEM_MESSAGE`, ~105 bytes) + a LONG partial
+    // trailing line (~260 bytes, NO `\n`), so `cursor.byte_offset` (~105) << `last_observed_file_len` (~365).
+    let line0 = format!(
+        "{}\n",
+        json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "content": "Swarm worker init"
+        })
+    );
+    let partial_tail = format!(
+        "{{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"{}",
+        "x".repeat(220)
+    );
+    let initial_subagent = format!("{line0}{partial_tail}");
+    fs::write(&transcript, initial_subagent.as_bytes()).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "partial subagent file must be ignored with 0 events"
+    );
+
+    // Step B: Truncate/replace the file with a complete `USER_EXPLICIT` transcript whose total
+    // length satisfies `line0.len() <= rotated.len() < initial_subagent.len()`!
+    let rotated = format!(
+        "{}\n",
+        json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-12-30T01:00:00Z",
+            "content": "<USER_REQUEST>Rotated into real user chat!</USER_REQUEST>"
+        })
+    );
+    assert!(
+        rotated.len() >= line0.len() && rotated.len() < initial_subagent.len(),
+        "expected {} <= {} < {}",
+        line0.len(),
+        rotated.len(),
+        initial_subagent.len()
+    );
+    fs::write(&transcript, rotated.as_bytes()).unwrap();
+
+    let snap = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-trunc-subagent")
+    })
+    .await
+    .expect("rotated USER_EXPLICIT transcript between cursor and last_observed_file_len must be tracked");
+    assert_eq!(snap.cursor_offset, rotated.len() as u64);
+    assert_eq!(snap.line_cursor, 1);
+
+    watcher.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn feature6b_r2_audit_regressions_subagent_step0_multichunk_errors_and_latin_extended() {
+    // 1. Finding 3: Latin Extended words (e.g. "naïve", "déjà vu", "Été") must NOT be
+    //    misclassified as already localized for CJK / Japanese / Korean targets, while
+    //    remaining `true` for English (`"en"`).
+    assert!(!is_text_already_in_language("naïve", "zh-CN"));
+    assert!(!is_text_already_in_language("déjà vu", "zh-CN"));
+    assert!(!is_text_already_in_language("naïve résumé", "zh-TW"));
+    assert!(!is_text_already_in_language("Été", "ja-JP"));
+    assert!(!is_text_already_in_language("naïve résumé", "ko-KR"));
+    assert!(is_text_already_in_language("naïve résumé", "en"));
+    assert!(is_text_already_in_language("v1.2.3 / #42", "zh-CN"));
+
+    let tmp = TempDir::new("feature6b-r2-regs");
+
+    // 2. Finding 1a: `step_index: 0` with `type: "USER_INPUT"` and non-explicit `source`
+    //    (`"SYSTEM"`, `"USER_IMPLICIT"`, `"SUBAGENT"`) must set `is_subagent = true` at BOTH
+    //    `cursor == 0` AND `cursor > 0`, while legacy `source: None` `USER_INPUT` stays `false`.
+    for non_explicit_source in ["SYSTEM", "USER_IMPLICIT", "SUBAGENT"] {
+        let p = tmp.path().join(format!("sub-{non_explicit_source}.jsonl"));
+        let line0 = json!({
+            "step_index": 0,
+            "source": non_explicit_source,
+            "type": "USER_INPUT",
+            "content": "Automated worker prompt"
+        });
+        let line1 = json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "Working..."
+        });
+        fs::write(&p, format!("{line0}\n{line1}\n")).unwrap();
+        let d0 = parse_transcript_incremental(
+            AgentSource::Antigravity,
+            &p,
+            IncrementalCursor::default(),
+        )
+        .unwrap();
+        assert!(
+            d0.is_subagent,
+            "step_index:0 USER_INPUT with source={non_explicit_source} must be is_subagent=true at cursor=0"
+        );
+
+        append_bytes(
+            &p,
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "content": "Still working..."
+                })
+            )
+            .as_bytes(),
+        );
+        let d1 = parse_transcript_incremental(
+            AgentSource::Antigravity,
+            &p,
+            IncrementalCursor {
+                byte_offset: d0.new_byte_offset,
+                line_cursor: d0.new_line_cursor,
+            },
+        )
+        .unwrap();
+        assert!(
+            d1.is_subagent,
+            "step_index:0 USER_INPUT with source={non_explicit_source} must remain is_subagent=true at cursor>0"
+        );
+    }
+
+    let legacy_user_path = tmp.path().join("legacy-step0-user.jsonl");
+    fs::write(
+        &legacy_user_path,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>Legacy fixture without source field</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    let d_legacy = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &legacy_user_path,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(!d_legacy.is_subagent);
+
+    // 3. Finding 1b: Non-`step_index` header line (e.g. `SESSION_META`) followed by
+    //    `step_index: 0` `SYSTEM_MESSAGE` must behave identically across `cursor == 0`,
+    //    `cursor > 0`, AND `SessionWatcher` legacy DB hydration!
+    let ag_root = tmp.path().join("ag-brain");
+    let ws_dir = tmp.path().join("hdr-repo");
+    fs::create_dir_all(ws_dir.join(".git")).unwrap();
+    let hdr_logs = ag_root.join("conv-hdr-subagent/.system_generated/logs");
+    fs::create_dir_all(&hdr_logs).unwrap();
+    let hdr_path = hdr_logs.join("transcript.jsonl");
+
+    let hdr_lines = format!(
+        "{}\n{}\n{}\n",
+        json!({ "type": "SESSION_META", "created_at": "2026-12-30T01:10:00Z" }),
+        json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "content": "Swarm worker after SESSION_META header"
+        }),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "Executing background task"
+        })
+    );
+    fs::write(&hdr_path, hdr_lines.as_bytes()).unwrap();
+
+    let hdr_d0 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &hdr_path,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(
+        hdr_d0.is_subagent,
+        "SESSION_META header + step_index:0 SYSTEM_MESSAGE must be is_subagent=true at cursor=0"
+    );
+
+    append_bytes(
+        &hdr_path,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "More background work"
+            })
+        )
+        .as_bytes(),
+    );
+    let hdr_d1 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &hdr_path,
+        IncrementalCursor {
+            byte_offset: hdr_d0.new_byte_offset,
+            line_cursor: hdr_d0.new_line_cursor,
+        },
+    )
+    .unwrap();
+    assert!(
+        hdr_d1.is_subagent,
+        "SESSION_META header + step_index:0 SYSTEM_MESSAGE must stay is_subagent=true at cursor>0"
+    );
+
+    // Watcher hydration with a legacy active DB row pointing to `hdr_path` must deactivate it!
+    let db_path = tmp.path().join("hdr-hydrate.db");
+    let canon_hdr = fs::canonicalize(&hdr_path).unwrap_or_else(|_| hdr_path.clone());
+    {
+        let s = GraftStore::open(&db_path).unwrap();
+        let ws = s.get_or_create_workspace(&ws_dir, None).unwrap();
+        let topic = s.ensure_active_topic(&ws.id, "Main").unwrap();
+        s.upsert_session(UpsertSessionInput {
+            workspace_id: Some(ws.id),
+            topic_id: Some(topic.id),
+            tool: ToolKind::Antigravity,
+            external_session_id: Some("conv-hdr-subagent".to_string()),
+            log_path: canon_hdr.to_string_lossy().to_string(),
+            cwd: Some(ws_dir.to_string_lossy().to_string()),
+            input_tokens: 4000,
+            output_tokens: 100,
+            cached_tokens: 0,
+            total_tokens: 4100,
+            byte_offset: hdr_d1.new_byte_offset as i64,
+            line_cursor: hdr_d1.new_line_cursor as i64,
+            epoch: 0,
+            is_active: true,
+            last_event_at: None,
+        })
+        .unwrap();
+    }
+    let watcher = SessionWatcher::start_with_db_path(
+        &db_path,
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Antigravity, &ag_root)],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    {
+        let s = GraftStore::open(&db_path).unwrap();
+        let row = s
+            .get_session_by_log_path(&canon_hdr.to_string_lossy())
+            .unwrap()
+            .expect("legacy row exists");
+        assert!(
+            !row.is_active,
+            "watcher hydration must deactivate header+step0 subagent session cleanly"
+        );
+    }
+    watcher.shutdown().await;
+
+    // 4. Finding 2: Multi-chunk translation error handling:
+    //    (a) Chunk 1 succeeds + Chunk 2 fails -> Ok(partial stats: 16 translated, 4 skipped_errors).
+    //    (b) Chunk 1 fails + Chunk 2 returns empty/invalid entries (0 translated) -> Err!
+    //    (c) All chunks fail -> Err!
+    let make_20_node_topic = |store: &Arc<Mutex<GraftStore>>, name: &str| -> String {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace(format!("/workspace/r2-chunk-{name}"), None)
+            .unwrap();
+        let topic = g.create_topic(&ws.id, name, "", true).unwrap();
+        for i in 0..20_usize {
+            let mut input = CreateNodeInput::new(
+                &ws.id,
+                &topic.id,
+                NodeKind::Proposal,
+                format!("English proposal {name}-{i}"),
+            );
+            input.detail = format!("Detailed English rationale {i}");
+            g.create_node(input).unwrap();
+        }
+        topic.id
+    };
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+
+    // (a) Chunk 1 succeeds (16 nodes), Chunk 2 exits with code 1 -> Ok partial progress!
+    let topic_a = make_20_node_topic(&store, "partial-ok");
+    let count_a = tmp.path().join("count-a.txt");
+    let cli_a = write_executable_script(
+        tmp.path(),
+        "cli-chunk-partial",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+data = sys.stdin.read()
+n = int(open("{cnt}").read().strip()) if os.path.exists("{cnt}") else 0
+open("{cnt}", "w").write(str(n + 1))
+if n == 1:
+    sys.stderr.write("chunk 2 transient rate limit\n")
+    sys.exit(1)
+idx = data.rfind("{{\"nodes\":")
+payload = json.loads(data[idx:])
+out = [{{"id": item["id"], "title": "译-" + item["title"], "detail": "详-" + item["detail"], "verdict_reason": None}} for item in payload["nodes"]]
+print(json.dumps({{"status": "SUCCESS", "response": json.dumps({{"translations": out}})}}))
+"#,
+            cnt = count_a.display()
+        ),
+    );
+    let distiller_a = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(cli_a.to_string_lossy().to_string()),
+        model: String::new(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let stats_a = translate_topic_nodes(Arc::clone(&store), &distiller_a, &topic_a, "zh-CN")
+        .await
+        .expect("partial progress (chunk 1 ok, chunk 2 failed) must return Ok(stats)");
+    assert_eq!(stats_a.translated, 16);
+    assert_eq!(stats_a.skipped_errors, 4);
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .list_translations_for_topic(&topic_a, "zh-CN")
+            .unwrap()
+            .len(),
+        16
+    );
+
+    // (b) Chunk 1 fails (exit 1), Chunk 2 returns valid JSON with 0 valid persisted entries
+    //     (empty list / unknown IDs / empty title) -> MUST return Err (never swallow error)!
+    let topic_b = make_20_node_topic(&store, "fail-plus-empty");
+    let count_b = tmp.path().join("count-b.txt");
+    let cli_b = write_executable_script(
+        tmp.path(),
+        "cli-chunk-fail-empty",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+_ = sys.stdin.read()
+n = int(open("{cnt}").read().strip()) if os.path.exists("{cnt}") else 0
+open("{cnt}", "w").write(str(n + 1))
+if n == 0:
+    sys.stderr.write("chunk 1 backend unavailable\n")
+    sys.exit(1)
+print(json.dumps({{"status": "SUCCESS", "response": json.dumps({{"translations": [{{"id": "bogus-id", "title": "Ignored"}}]}} )}}))
+"#,
+            cnt = count_b.display()
+        ),
+    );
+    let distiller_b = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(cli_b.to_string_lossy().to_string()),
+        model: String::new(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let err_b = translate_topic_nodes(Arc::clone(&store), &distiller_b, &topic_b, "zh-CN")
+        .await
+        .expect_err("chunk 1 failure + chunk 2 zero persisted translations must return Err");
+    assert!(
+        err_b.to_string().contains("chunk 1 backend unavailable"),
+        "expected chunk 1 failure message, got: {err_b}"
+    );
+
+    // (c) All chunks fail -> MUST return Err!
+    let topic_c = make_20_node_topic(&store, "all-fail");
+    let cli_c = write_executable_script(
+        tmp.path(),
+        "cli-chunk-all-fail",
+        "#!/bin/sh\ncat >/dev/null\necho 'all chunks offline' >&2\nexit 1\n",
+    );
+    let distiller_c = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(cli_c.to_string_lossy().to_string()),
+        model: String::new(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let err_c = translate_topic_nodes(Arc::clone(&store), &distiller_c, &topic_c, "zh-CN")
+        .await
+        .expect_err("all chunks failing must return Err");
+    assert!(
+        err_c.to_string().contains("all chunks offline"),
+        "expected failure message, got: {err_c}"
     );
 }

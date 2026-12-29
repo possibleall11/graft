@@ -41,6 +41,10 @@ pub const DEFAULT_CLAUDE_CONTEXT_LIMIT: u64 = 200_000;
 /// Maximum buffered byte length of a single JSONL line before draining safely (4 MiB).
 pub const MAX_JSONL_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum prefix byte window scanned when checking an Antigravity transcript
+/// at `cursor.byte_offset > 0` for background subagent / Swarm worker origin (16 MiB).
+const MAX_SUBAGENT_PREFIX_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Sentinel marker prepended to prompts issued by Graft's own CLI-backed distillers
 /// so `SessionWatcher` completely ignores those internal transcripts and can never
 /// trigger an infinite distillation feedback loop.
@@ -201,6 +205,11 @@ pub struct ParsedTranscriptDelta {
     /// must completely ignore.
     #[serde(default)]
     pub is_internal_distill: bool,
+    /// `true` when an Antigravity transcript belongs to a background subagent or
+    /// Swarm worker (`step_index: 0` is `SYSTEM_MESSAGE` / non-user source and zero
+    /// `USER_EXPLICIT` `USER_INPUT` turns exist in the transcript so far).
+    #[serde(default)]
+    pub is_subagent: bool,
 }
 
 impl ParsedTranscriptDelta {
@@ -424,15 +433,26 @@ pub fn parse_transcript_incremental_with_limit(
         partial_trailing_bytes: 0,
         last_event_at: None,
         is_internal_distill: false,
+        is_subagent: false,
     };
 
     if initial_file_len == pos {
+        if source == AgentSource::Antigravity
+            && pos > 0
+            && is_antigravity_subagent_prefix(path, pos, max_line_bytes)?
+        {
+            delta.is_subagent = true;
+        }
         return Ok(delta);
     }
 
     file.seek(SeekFrom::Start(pos))?;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::with_capacity(4096.min(max_line_bytes.max(64)));
+    let mut saw_ag_explicit_user = false;
+    let mut saw_ag_first_valid_record = false;
+    let mut saw_ag_step0 = false;
+    let mut ag_started_as_subagent = false;
 
     loop {
         match read_bounded_line(&mut reader, &mut buf, max_line_bytes)? {
@@ -492,6 +512,25 @@ pub fn parse_transcript_incremental_with_limit(
 
                 match source {
                     AgentSource::Antigravity => {
+                        if let Some(obj) = value.as_object() {
+                            if is_antigravity_explicit_user_input(obj) {
+                                saw_ag_explicit_user = true;
+                            }
+                            if start_offset == 0 {
+                                let is_step0 =
+                                    obj.get("step_index").and_then(Value::as_u64) == Some(0);
+                                if !saw_ag_first_valid_record {
+                                    saw_ag_first_valid_record = true;
+                                    if is_step0 {
+                                        saw_ag_step0 = true;
+                                    }
+                                    ag_started_as_subagent = is_antigravity_subagent_step0(obj);
+                                } else if !ag_started_as_subagent && !saw_ag_step0 && is_step0 {
+                                    saw_ag_step0 = true;
+                                    ag_started_as_subagent = is_antigravity_subagent_step0(obj);
+                                }
+                            }
+                        }
                         parse_antigravity_record(&value, line_cursor, pos, &mut delta)
                     }
                     AgentSource::Codex => parse_codex_record(&value, line_cursor, pos, &mut delta),
@@ -508,6 +547,20 @@ pub fn parse_transcript_incremental_with_limit(
     delta.file_len = delta
         .file_len
         .max(pos.saturating_add(delta.partial_trailing_bytes as u64));
+
+    // Antigravity background subagent / Swarm worker detection:
+    // Real user interactive conversations contain `USER_EXPLICIT` `USER_INPUT` turns,
+    // whereas background Swarm workers start at `step_index: 0` with `SYSTEM_MESSAGE` /
+    // non-user source and contain zero `USER_EXPLICIT` turns.
+    if source == AgentSource::Antigravity && !saw_ag_explicit_user {
+        if start_offset == 0 {
+            if ag_started_as_subagent {
+                delta.is_subagent = true;
+            }
+        } else if is_antigravity_subagent_prefix(path, start_offset, max_line_bytes)? {
+            delta.is_subagent = true;
+        }
+    }
 
     // Precise Turn-0 sentinel check: flag `is_internal_distill` ONLY when the
     // transcript's very first non-boilerplate user message starts with
@@ -566,6 +619,7 @@ fn has_prior_user_turn_before(
         partial_trailing_bytes: 0,
         last_event_at: None,
         is_internal_distill: false,
+        is_subagent: false,
     };
 
     let mut line_num: u64 = 0;
@@ -611,6 +665,206 @@ fn has_prior_user_turn_before(
         }
     }
     Ok(false)
+}
+
+/// Returns `true` when an Antigravity JSON record represents an explicit interactive user turn.
+///
+/// Real Antigravity logs carry `"source": "USER_EXPLICIT"` + `"type": "USER_INPUT"`.
+/// Legacy/synthetic test fixtures that omit `"source"` on `"type": "USER_INPUT"` are also
+/// treated as interactive user turns, while explicit non-user sources (e.g. `"SYSTEM"`) are not.
+fn is_antigravity_explicit_user_input(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj.get("type").and_then(Value::as_str) != Some("USER_INPUT") {
+        return false;
+    }
+    match obj.get("source").and_then(Value::as_str) {
+        Some(src) => src == "USER_EXPLICIT",
+        None => true,
+    }
+}
+
+/// Returns `true` when the initial record of an Antigravity transcript indicates a
+/// background subagent or Swarm worker origin:
+/// - `step_index == 0` and NOT an explicit interactive user turn (covering `SYSTEM_MESSAGE`,
+///   non-user `PLANNER_RESPONSE`/`TASK_BOUNDARY`, and non-explicit `USER_INPUT` such as
+///   `source: "SYSTEM"` / `"USER_IMPLICIT"` / `"SUBAGENT"`, while preserving legacy
+///   `source: None` `USER_INPUT` fixtures), OR
+/// - explicit `source == "SYSTEM"` + `type == "SYSTEM_MESSAGE"` when `step_index` is omitted.
+fn is_antigravity_subagent_step0(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj.get("step_index").and_then(Value::as_u64) == Some(0) {
+        return !is_antigravity_explicit_user_input(obj);
+    }
+    let record_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let source = obj.get("source").and_then(Value::as_str);
+    source == Some("SYSTEM") && record_type == "SYSTEM_MESSAGE"
+}
+
+/// Perform a bounded prefix scan over `0..prefix_end_offset` of an Antigravity transcript
+/// to check whether `step_index == 0` (or an initial `SYSTEM`+`SYSTEM_MESSAGE`) is a
+/// subagent/system header AND zero `USER_EXPLICIT` `USER_INPUT` turns appear before
+/// `prefix_end_offset`.
+///
+/// Mirrors the `start_offset == 0` state machine (including tolerating a non-`step_index`
+/// header line before `step_index == 0`) while exiting in O(1) lines for normal user
+/// conversations (`USER_EXPLICIT` or non-subagent `step_index == 0`).
+fn is_antigravity_subagent_prefix(
+    path: &Path,
+    prefix_end_offset: u64,
+    max_line_bytes: usize,
+) -> Result<bool> {
+    use std::io::Read;
+
+    if prefix_end_offset == 0 {
+        return Ok(false);
+    }
+    let scan_limit = prefix_end_offset.min(MAX_SUBAGENT_PREFIX_SCAN_BYTES);
+    let file = File::open(path)?;
+    let limited = file.take(scan_limit);
+    let mut reader = BufReader::new(limited);
+    let mut buf = Vec::with_capacity(4096.min(max_line_bytes.max(64)));
+
+    let mut saw_first_valid = false;
+    let mut saw_step0 = false;
+    let mut started_as_subagent = false;
+
+    loop {
+        match read_bounded_line(&mut reader, &mut buf, max_line_bytes)? {
+            BoundedLineRead::Eof | BoundedLineRead::Incomplete(_) => break,
+            BoundedLineRead::TooLongComplete(_) => continue,
+            BoundedLineRead::Complete(_) => {
+                let Ok(line_text) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                let trimmed = line_text.trim_end_matches(['\r', '\n']).trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                // Fast substring filters after line 0 so large tool/planner lines skip JSON
+                // deserialization while preserving exact parity with `start_offset == 0`.
+                if saw_first_valid {
+                    if started_as_subagent {
+                        if !trimmed.contains("USER_INPUT") {
+                            continue;
+                        }
+                    } else if !trimmed.contains("USER_INPUT") && !trimmed.contains("step_index") {
+                        continue;
+                    }
+                }
+
+                let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                if is_antigravity_explicit_user_input(&obj) {
+                    return Ok(false);
+                }
+
+                let is_step0 = obj.get("step_index").and_then(Value::as_u64) == Some(0);
+                if !saw_first_valid {
+                    saw_first_valid = true;
+                    started_as_subagent = is_antigravity_subagent_step0(&obj);
+                    if is_step0 {
+                        saw_step0 = true;
+                        if !started_as_subagent {
+                            return Ok(false);
+                        }
+                    }
+                } else if !started_as_subagent && !saw_step0 && is_step0 {
+                    saw_step0 = true;
+                    started_as_subagent = is_antigravity_subagent_step0(&obj);
+                    if !started_as_subagent {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(started_as_subagent)
+}
+
+/// Check whether an entire Antigravity transcript file on disk is a background subagent
+/// or Swarm worker transcript (bounded scan). Used during watcher hydration to clean up
+/// pre-existing DB session rows from earlier versions.
+pub(crate) fn is_antigravity_subagent_file(path: &Path) -> Result<bool> {
+    let file_len = std::fs::metadata(path)?.len();
+    if file_len == 0 {
+        return Ok(false);
+    }
+    is_antigravity_subagent_prefix(path, file_len, MAX_JSONL_LINE_BYTES)
+}
+
+/// Incrementally scan newly appended bytes of a previously ignored Antigravity subagent
+/// transcript starting at `cursor` to check whether any `USER_EXPLICIT` `USER_INPUT` turn
+/// has appeared. Returns `(found_explicit_user, new_cursor, file_len)` in O(delta) time.
+pub(crate) fn scan_antigravity_range_for_explicit_user(
+    path: &Path,
+    cursor: IncrementalCursor,
+) -> Result<(bool, IncrementalCursor, u64)> {
+    let mut file = File::open(path)?;
+    let initial_len = file.metadata()?.len();
+    if initial_len < cursor.byte_offset {
+        // File truncated/rotated -> force re-evaluation from offset 0 by caller.
+        return Ok((true, IncrementalCursor::default(), initial_len));
+    }
+    if initial_len == cursor.byte_offset {
+        return Ok((false, cursor, initial_len));
+    }
+
+    file.seek(SeekFrom::Start(cursor.byte_offset))?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::with_capacity(4096);
+    let mut pos = cursor.byte_offset;
+    let mut line_cursor = cursor.line_cursor;
+    let mut trailing_bytes: u64 = 0;
+
+    loop {
+        match read_bounded_line(&mut reader, &mut buf, MAX_JSONL_LINE_BYTES)? {
+            BoundedLineRead::Eof => break,
+            BoundedLineRead::Incomplete(bytes_seen) => {
+                trailing_bytes = bytes_seen;
+                break;
+            }
+            BoundedLineRead::TooLongComplete(bytes) => {
+                pos = pos.saturating_add(bytes);
+                line_cursor = line_cursor.saturating_add(1);
+                continue;
+            }
+            BoundedLineRead::Complete(bytes) => {
+                pos = pos.saturating_add(bytes);
+                line_cursor = line_cursor.saturating_add(1);
+
+                let Ok(line_text) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                let trimmed = line_text.trim_end_matches(['\r', '\n']).trim();
+                if trimmed.is_empty() || !trimmed.contains("USER_INPUT") {
+                    continue;
+                }
+                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+                    if is_antigravity_explicit_user_input(&obj) {
+                        return Ok((
+                            true,
+                            IncrementalCursor {
+                                byte_offset: pos,
+                                line_cursor,
+                            },
+                            initial_len.max(pos),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((
+        false,
+        IncrementalCursor {
+            byte_offset: pos,
+            line_cursor,
+        },
+        initial_len.max(pos.saturating_add(trailing_bytes)),
+    ))
 }
 
 enum BoundedLineRead {

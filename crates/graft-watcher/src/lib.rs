@@ -9,6 +9,7 @@ use graft_core::ToolKind;
 pub mod distiller;
 pub mod error;
 pub mod parsers;
+pub mod translator;
 pub mod watcher;
 
 /// Supported coding agent transcript sources.
@@ -59,11 +60,12 @@ impl fmt::Display for AgentSource {
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use distiller::{
-    apply_distill_delta, build_gemini_url, build_ollama_url, build_openai_url, build_user_prompt,
-    detect_cli_binary, detect_local_cli_distillers, distill_session_backfill,
-    parse_distill_delta_json, CliDistillerStatus, DebouncedDistiller, DistillAcceptanceOp,
-    DistillApplyStats, DistillBatch, DistillDelta, DistillEdgeOp, DistillNodeOp,
-    DistillRejectionOp, Distiller, DistillerConfig, DistillerProvider,
+    apply_distill_delta, build_gemini_url, build_ollama_url, build_openai_url, build_system_prompt,
+    build_user_prompt, build_user_prompt_with_language, detect_cli_binary,
+    detect_local_cli_distillers, detect_system_language, distill_session_backfill,
+    parse_distill_delta_json, resolve_display_language, CliDistillerStatus, DebouncedDistiller,
+    DistillAcceptanceOp, DistillApplyStats, DistillBatch, DistillDelta, DistillEdgeOp,
+    DistillNodeOp, DistillRejectionOp, Distiller, DistillerConfig, DistillerProvider,
     DEFAULT_CLI_DISTILL_TIMEOUT_MS, DEFAULT_DISTILL_DEBOUNCE_MS, DEFAULT_DISTILL_TIMEOUT_MS,
     DEFAULT_MAX_DELTA_CHARS, DEFAULT_MAX_TURNS_PER_BATCH, INTERNAL_DISTILL_SENTINEL,
     MAX_CLI_DISTILL_TIMEOUT_MS, MAX_HTTP_RESPONSE_BYTES,
@@ -76,6 +78,10 @@ pub use parsers::{
     SessionHealthStatus, TokenTelemetry, TurnRecord, TurnRole, DEFAULT_ANTIGRAVITY_CONTEXT_LIMIT,
     DEFAULT_BLOAT_THRESHOLD, DEFAULT_CLAUDE_CONTEXT_LIMIT, DEFAULT_CODEX_CONTEXT_LIMIT,
     MAX_JSONL_LINE_BYTES,
+};
+pub use translator::{
+    is_text_already_in_language, translate_topic_nodes, TranslateStats, MAX_TRANSLATE_BATCH_CHARS,
+    MAX_TRANSLATE_BATCH_NODES,
 };
 pub use watcher::{
     default_watch_roots, load_session_meta, save_session_meta, DistillCompletedEvent,

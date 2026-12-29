@@ -28,9 +28,10 @@ pub use crate::distiller::distill_session_backfill;
 use crate::distiller::{DebouncedDistiller, DistillApplyStats, DistillBatch, DistillerConfig};
 use crate::error::{Result, WatcherError};
 use crate::parsers::{
-    compute_session_status, infer_context_limit, is_disallowed_workspace_path, is_transcript_file,
-    parse_transcript_incremental, CwdProvenance, IncrementalCursor, SessionHealthStatus,
-    TurnRecord, DEFAULT_BLOAT_THRESHOLD,
+    compute_session_status, infer_context_limit, is_antigravity_subagent_file,
+    is_disallowed_workspace_path, is_transcript_file, parse_transcript_incremental,
+    scan_antigravity_range_for_explicit_user, CwdProvenance, IncrementalCursor,
+    SessionHealthStatus, TurnRecord, DEFAULT_BLOAT_THRESHOLD,
 };
 use crate::AgentSource;
 
@@ -449,6 +450,12 @@ struct SessionRuntimeState {
     last_event_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IgnoredSubagentState {
+    cursor: IncrementalCursor,
+    last_observed_file_len: u64,
+}
+
 struct WatcherRuntime {
     store: Arc<Mutex<GraftStore>>,
     config: WatcherConfig,
@@ -462,6 +469,10 @@ struct WatcherRuntime {
     /// (`INTERNAL_DISTILL_SENTINEL`), mapped to their last observed byte length so
     /// subsequent scans skip them in O(1) unless truncated/recreated.
     ignored_internal_files: HashMap<PathBuf, u64>,
+    /// Antigravity background subagent / Swarm worker transcripts skipped cleanly
+    /// (O(1) when unchanged, O(delta) when growing so a later `USER_EXPLICIT` turn
+    /// can still un-ignore the file).
+    ignored_subagent_files: HashMap<PathBuf, IgnoredSubagentState>,
 }
 
 impl WatcherRuntime {
@@ -484,6 +495,7 @@ impl WatcherRuntime {
             distiller: Some(distiller),
             sessions: HashMap::new(),
             ignored_internal_files: HashMap::new(),
+            ignored_subagent_files: HashMap::new(),
         }
     }
 
@@ -570,22 +582,76 @@ impl WatcherRuntime {
         let store = Arc::clone(&self.store);
         let default_limits = self.config.default_context_limits.clone();
 
-        let loaded = tokio::task::spawn_blocking(move || {
-            let guard = store
-                .lock()
-                .map_err(|e| WatcherError::Sync(format!("store mutex poisoned: {e}")))?;
-            // Load all stored sessions (no arbitrary 1,000-session truncation).
-            let rows = guard.list_sessions(None, false, usize::MAX)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let meta = load_session_meta(&guard, &row.id).ok().flatten();
+        let (loaded, deactivated_subagents) = tokio::task::spawn_blocking(move || {
+            // Phase 1: briefly lock SQLite to snapshot all stored sessions and metadata,
+            // then release the mutex before performing any disk I/O scans.
+            let rows_with_meta = {
+                let guard = store
+                    .lock()
+                    .map_err(|e| WatcherError::Sync(format!("store mutex poisoned: {e}")))?;
+                // Load all stored sessions (no arbitrary 1,000-session truncation).
+                let rows = guard.list_sessions(None, false, usize::MAX)?;
+                let mut pairs = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let meta = load_session_meta(&guard, &row.id).ok().flatten();
+                    pairs.push((row, meta));
+                }
+                pairs
+            };
+
+            // Phase 2: unlocked filesystem check for legacy Antigravity subagent transcripts.
+            let mut out = Vec::with_capacity(rows_with_meta.len());
+            let mut subagents = Vec::new();
+            let mut paths_to_deactivate = Vec::new();
+            for (row, meta) in rows_with_meta {
+                if row.tool == ToolKind::Antigravity {
+                    let path = PathBuf::from(&row.log_path);
+                    if path.is_file() && is_antigravity_subagent_file(&path).unwrap_or(false) {
+                        if row.is_active {
+                            paths_to_deactivate.push(row.log_path.clone());
+                        }
+                        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        let row_off = u64::try_from(row.byte_offset).unwrap_or(0);
+                        let cursor = if row_off <= file_len {
+                            IncrementalCursor {
+                                byte_offset: row_off,
+                                line_cursor: u64::try_from(row.line_cursor).unwrap_or(0),
+                            }
+                        } else {
+                            IncrementalCursor::default()
+                        };
+                        subagents.push((
+                            canonicalize_existing_or_lexical(&path),
+                            IgnoredSubagentState {
+                                cursor,
+                                last_observed_file_len: file_len,
+                            },
+                        ));
+                        continue;
+                    }
+                }
                 out.push((row, meta));
             }
-            Ok::<_, WatcherError>(out)
+
+            // Phase 3: briefly re-acquire SQLite mutex ONLY to deactivate confirmed subagents.
+            if !paths_to_deactivate.is_empty() {
+                let guard = store
+                    .lock()
+                    .map_err(|e| WatcherError::Sync(format!("store mutex poisoned: {e}")))?;
+                for log_path in paths_to_deactivate {
+                    let _ = guard.set_session_active(&log_path, false);
+                }
+            }
+
+            Ok::<_, WatcherError>((out, subagents))
         })
         .await
         .map_err(|e| WatcherError::Sync(format!("hydrate join error: {e}")))??;
 
+        for (canon_path, ignored_state) in deactivated_subagents {
+            self.ignored_subagent_files
+                .insert(canon_path, ignored_state);
+        }
         for (sess, meta) in loaded {
             let state = build_runtime_state_from_db(sess, meta, &default_limits);
             let log_path = state.0;
@@ -766,6 +832,44 @@ impl WatcherRuntime {
             self.ignored_internal_files.remove(&canon_path);
         }
 
+        // Fast skip for Antigravity background subagent / Swarm worker transcripts:
+        // O(1) when unchanged, O(delta) when growing (un-ignoring cleanly if a real
+        // `USER_EXPLICIT` turn ever arrives later or if the file truncates/rotates).
+        if let Some(ignored) = self.ignored_subagent_files.get(&canon_path).copied() {
+            if current_len == ignored.last_observed_file_len {
+                return;
+            }
+            if current_len < ignored.last_observed_file_len
+                || current_len < ignored.cursor.byte_offset
+            {
+                self.ignored_subagent_files.remove(&canon_path);
+            } else {
+                let check_path = canon_path.clone();
+                let check_res = tokio::task::spawn_blocking(move || {
+                    scan_antigravity_range_for_explicit_user(&check_path, ignored.cursor)
+                })
+                .await;
+                match check_res {
+                    Ok(Ok((false, new_cursor, observed_len))) => {
+                        self.ignored_subagent_files.insert(
+                            canon_path,
+                            IgnoredSubagentState {
+                                cursor: new_cursor,
+                                last_observed_file_len: observed_len.max(current_len),
+                            },
+                        );
+                        return;
+                    }
+                    Ok(Ok((true, _, _))) => {
+                        self.ignored_subagent_files.remove(&canon_path);
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        return;
+                    }
+                }
+            }
+        }
+
         // Protect against cold-start historical storms across BOTH initial and fallback scans:
         // Inspect pre-existing state READ-ONLY here; do not mutate `self.preexisting_files`
         // until SQLite persistence succeeds!
@@ -864,6 +968,40 @@ impl WatcherRuntime {
             debug!(
                 path = %canon_path.display(),
                 "ignoring internal Graft distillation transcript"
+            );
+            return;
+        }
+
+        // Subagent / Swarm worker filtering: completely ignore Antigravity background
+        // worker transcripts (0 DB session rows, 0 events, 0 distill calls; deactivate
+        // any pre-existing DB row left over from an earlier version cleanly).
+        if delta.is_subagent {
+            self.ignored_subagent_files.insert(
+                canon_path.clone(),
+                IgnoredSubagentState {
+                    cursor: IncrementalCursor {
+                        byte_offset: delta.new_byte_offset,
+                        line_cursor: delta.new_line_cursor,
+                    },
+                    last_observed_file_len: delta.file_len,
+                },
+            );
+            let _ = self.sessions.remove(&log_path_str);
+            let store_for_cleanup = Arc::clone(&self.store);
+            let path_for_cleanup = log_path_str.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(guard) = store_for_cleanup.lock() {
+                    if let Ok(Some(existing)) = guard.get_session_by_log_path(&path_for_cleanup) {
+                        if existing.is_active {
+                            let _ = guard.set_session_active(&path_for_cleanup, false);
+                        }
+                    }
+                }
+            })
+            .await;
+            debug!(
+                path = %canon_path.display(),
+                "ignoring Antigravity background subagent / Swarm worker transcript"
             );
             return;
         }
