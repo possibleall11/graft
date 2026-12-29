@@ -9,6 +9,7 @@ description = "Local isolated-profile sawtooth anti-compaction proxy for OpenAI 
 anyhow.workspace = true
 axum.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
 graft-core.workspace = true
 http-body-util.workspace = true
