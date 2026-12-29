@@ -6,11 +6,13 @@
 //! 2. `proxy_handle` (`tokio::sync::Mutex`)
 //! 3. `watcher` (`tokio::sync::Mutex`)
 //! 4. Short non-blocking `std::sync::RwLock`s / leaf `Mutex`s (`settings`, `active_workspace_id`,
-//!    `last_workspace_sync_at`, `in_flight_backfills`) — NEVER held across `.await` or nested with `store`
+//!    `last_workspace_sync_at`, `in_flight_backfills`, `in_flight_translations`,
+//!    `in_flight_bg_keys`, `background_tasks`, `manual_translation_gate`) — NEVER held across
+//!    `.await` or nested with `store`
 //! 5. `store` (`std::sync::Mutex<GraftStore>`) — NEVER held across `.await`; always accessed
 //!    via `with_store_blocking` (`tokio::task::spawn_blocking`) from async/UI paths.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -21,8 +23,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use graft_core::config_bridge::{detect_default_codex_upstream, CodexUpstreamInfo};
 use graft_core::{
-    GraftStore, Node, Session, Topic, TopicGraph, TopicStatus, Workspace,
-    DEFAULT_BRIEF_TOKEN_BUDGET,
+    normalize_lang_code, ClearAutoNodesOutcome, GraftStore, Node, NodeTranslation, Session, Topic,
+    TopicGraph, TopicStatus, Workspace, DEFAULT_BRIEF_TOKEN_BUDGET,
 };
 use graft_proxy::{
     build_upstream_url, is_self_loop_url, GraftStoreBriefProvider, ProxyEvent, ProxyHandle,
@@ -31,15 +33,16 @@ use graft_proxy::{
 };
 use graft_watcher::{
     compute_session_status, default_watch_roots, detect_local_cli_distillers,
-    distill_session_backfill, infer_context_limit, load_session_meta, AgentSource,
-    CliDistillerStatus, DistillApplyStats, DistillCompletedEvent, Distiller, DistillerConfig,
-    DistillerProvider, SessionHealthStatus, SessionSnapshot, SessionWatcher, WatcherConfig,
-    WatcherEvent, DEFAULT_BLOAT_THRESHOLD,
+    distill_session_backfill, infer_context_limit, load_session_meta, resolve_display_language,
+    translate_topic_nodes, AgentSource, CliDistillerStatus, DistillApplyStats,
+    DistillCompletedEvent, Distiller, DistillerConfig, DistillerProvider, SessionHealthStatus,
+    SessionSnapshot, SessionWatcher, TranslateStats, WatcherConfig, WatcherEvent,
+    DEFAULT_BLOAT_THRESHOLD,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -74,6 +77,9 @@ pub const DEFAULT_PROXY_PORT: u16 = 7788;
 
 /// Default maximum recent turns distilled by 1-click session backfill (`distill_session_now`).
 pub const DEFAULT_BACKFILL_MAX_TURNS: usize = 24;
+
+/// Maximum concurrent background auto-translation tasks permitted globally across all topics.
+pub const MAX_CONCURRENT_BACKGROUND_TRANSLATIONS: usize = 2;
 
 /// Redacted sentinel returned over IPC & events instead of raw `distiller.api_key`.
 pub const REDACTED_SECRET_SENTINEL: &str = "[REDACTED]";
@@ -113,6 +119,11 @@ pub struct AppSettings {
     /// Optional custom Anthropic upstream base URL overriding `https://api.anthropic.com`.
     #[serde(default)]
     pub custom_anthropic_upstream_url: Option<String>,
+    /// Preferred display language for UI & reasoning graph display translations.
+    /// `None` (or `"auto"` on input) follows the host system locale; explicit codes
+    /// (e.g. `"zh-CN"`, `"zh-TW"`, `"en"`, `"ja-JP"`) are normalized via `normalize_lang_code`.
+    #[serde(default)]
+    pub display_language: Option<String>,
     /// Background debounced incremental graph distiller configuration.
     #[serde(default)]
     pub distiller: DistillerConfig,
@@ -145,6 +156,7 @@ impl Default for AppSettings {
             bloat_threshold: DEFAULT_BLOAT_THRESHOLD,
             custom_openai_upstream_url: None,
             custom_anthropic_upstream_url: None,
+            display_language: None,
             distiller: DistillerConfig::default(),
         }
     }
@@ -170,6 +182,7 @@ impl fmt::Debug for AppSettings {
                 "custom_anthropic_upstream_url",
                 &self.custom_anthropic_upstream_url,
             )
+            .field("display_language", &self.display_language)
             // `DistillerConfig::fmt` strictly redacts `api_key` to `Some("[REDACTED]")`.
             .field("distiller", &self.distiller)
             .finish()
@@ -208,6 +221,9 @@ impl AppSettings {
             normalize_optional_upstream_url(self.custom_openai_upstream_url, self.proxy_port)?;
         self.custom_anthropic_upstream_url =
             normalize_optional_upstream_url(self.custom_anthropic_upstream_url, self.proxy_port)?;
+
+        self.display_language =
+            normalize_optional_display_language("display_language", self.display_language)?;
 
         // Normalize distiller secret, CLI binary path, model, & URL fields cleanly.
         if self.distiller.base_url.contains('\0') {
@@ -249,6 +265,9 @@ impl AppSettings {
             .api_key
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
+        // Always synchronize `distiller.display_language` with `AppSettings.display_language`
+        // so live distillation and UI display language never diverge.
+        self.distiller.display_language = self.display_language.clone();
 
         Ok(self)
     }
@@ -302,6 +321,28 @@ pub struct DashboardState {
     pub settings: AppSettings,
     pub accessibility_granted: bool,
     pub cli_distillers: Vec<CliDistillerStatus>,
+    /// Resolved concrete display language (e.g. `"zh-CN"`, `"zh-TW"`, `"en"`, `"ja-JP"`).
+    pub display_language: String,
+    /// Hash-fresh cached display translations for the active topic + active workspace global redlines.
+    pub translations: HashMap<String, NodeTranslation>,
+}
+
+/// Complete outcome of executing a topic display-translation run, including metadata
+/// needed to emit `graft://graph-updated` when `stats.translated > 0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslateTopicOutcome {
+    pub workspace_id: String,
+    pub topic_id: String,
+    pub topic_revision: Option<i64>,
+    pub stats: TranslateStats,
+}
+
+/// Result of `AppState::update_settings_with_meta`, atomically reporting whether
+/// `display_language` changed under `settings_update_lock`.
+#[derive(Debug, Clone)]
+pub struct SettingsUpdateOutcome {
+    pub settings: AppSettings,
+    pub display_language_changed: bool,
 }
 
 /// Result payload returned by the `distill_session_now` 1-click backfill IPC command.
@@ -350,6 +391,12 @@ pub fn resolve_first_run_settings(detected_clis: &[CliDistillerStatus]) -> AppSe
             .as_deref()
             .and_then(|p| normalize_distiller_cli_path_syntax(p).ok().flatten());
     }
+
+    // Fresh starts default to following the host system locale (`None` = auto),
+    // synchronized into `distiller.display_language` so first-run distillation immediately
+    // resolves to the system language via `resolve_display_language(None)`.
+    settings.display_language = None;
+    settings.distiller.display_language = settings.display_language.clone();
 
     settings
 }
@@ -510,6 +557,66 @@ impl Drop for BackfillFlightGuard {
     }
 }
 
+/// RAII guard tracking an in-flight `(topic_id, normalized_lang)` display translation run
+/// so rapid duplicate clicks or overlapping background triggers never spawn duplicate
+/// concurrent CLI/LLM translation processes for the same topic and target language.
+pub(crate) struct TranslationFlightGuard {
+    in_flight: Arc<Mutex<HashSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl Drop for TranslationFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
+type BgFlightKey = (String, Option<String>);
+type BgFlightKeySet = Arc<Mutex<HashSet<BgFlightKey>>>;
+
+/// Synchronous pre-flight RAII guard tracking an active background translation trigger keyed
+/// by `(topic_id, configured_display_language)` so rapid same-topic bursts are deduplicated
+/// synchronously BEFORE acquiring a semaphore permit, spawning a Tokio task, or probing disk.
+pub(crate) struct BgTopicFlightGuard {
+    in_flight: BgFlightKeySet,
+    key: BgFlightKey,
+}
+
+impl Drop for BgTopicFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
+struct ManualTranslationGate {
+    shutting_down: bool,
+    active_count: usize,
+}
+
+/// RAII guard tracking an in-flight manual `translate_topic_async` execution so
+/// `shutdown_services()` can block until every active manual translation future has
+/// dropped (killing live CLI children via `kill_on_drop`, cleaning sandboxes, and
+/// releasing `TranslationFlightGuard`).
+struct ManualTranslationActivityGuard {
+    gate: Arc<Mutex<ManualTranslationGate>>,
+    drained: Arc<Notify>,
+}
+
+impl Drop for ManualTranslationActivityGuard {
+    fn drop(&mut self) {
+        let now_zero = {
+            let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            g.active_count = g.active_count.saturating_sub(1);
+            g.active_count == 0
+        };
+        if now_zero {
+            self.drained.notify_waiters();
+        }
+    }
+}
+
 /// Shared Tauri-managed application state coordinating SQLite storage, persisted settings,
 /// `SessionWatcher`, `ProxyServer`, and graceful lifecycle shutdown.
 pub struct AppState {
@@ -519,6 +626,13 @@ pub struct AppState {
     active_workspace_id: RwLock<Option<String>>,
     last_workspace_sync_at: RwLock<Option<DateTime<Utc>>>,
     in_flight_backfills: Arc<Mutex<HashSet<(String, String)>>>,
+    in_flight_translations: Arc<Mutex<HashSet<(String, String)>>>,
+    in_flight_bg_keys: BgFlightKeySet,
+    background_translation_semaphore: Arc<Semaphore>,
+    shutdown_tx: watch::Sender<bool>,
+    background_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
+    manual_translation_gate: Arc<Mutex<ManualTranslationGate>>,
+    manual_translation_drained: Arc<Notify>,
     watcher: AsyncMutex<Option<SessionWatcher>>,
     proxy_handle: AsyncMutex<Option<ProxyHandle>>,
     proxy_telemetry: Arc<ProxyTelemetryState>,
@@ -600,6 +714,7 @@ impl AppState {
 
         let bind_addr = loopback_addr(settings.proxy_port).to_string();
         let proxy_telemetry = Arc::new(ProxyTelemetryState::new(bind_addr, sawtooth_cfg));
+        let (shutdown_tx, _) = watch::channel(false);
 
         Self {
             store: Arc::new(Mutex::new(store)),
@@ -608,6 +723,18 @@ impl AppState {
             active_workspace_id: RwLock::new(active_workspace_id),
             last_workspace_sync_at: RwLock::new(None),
             in_flight_backfills: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_translations: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_bg_keys: Arc::new(Mutex::new(HashSet::new())),
+            background_translation_semaphore: Arc::new(Semaphore::new(
+                MAX_CONCURRENT_BACKGROUND_TRANSLATIONS,
+            )),
+            shutdown_tx,
+            background_tasks: Mutex::new(Vec::new()),
+            manual_translation_gate: Arc::new(Mutex::new(ManualTranslationGate {
+                shutting_down: false,
+                active_count: 0,
+            })),
+            manual_translation_drained: Arc::new(Notify::new()),
             watcher: AsyncMutex::new(None),
             proxy_handle: AsyncMutex::new(None),
             proxy_telemetry,
@@ -844,25 +971,50 @@ impl AppState {
         .await
     }
 
-    /// Build the full hydrated `DashboardState` (with redacted `settings` and off-thread
-    /// local CLI distiller detection) without blocking the AppKit main thread or Tokio workers.
+    /// Build the full hydrated `DashboardState` (with redacted `settings`, resolved
+    /// `display_language`, hash-fresh `translations`, and off-thread local CLI distiller
+    /// detection) without blocking the AppKit main thread or Tokio workers.
     pub async fn build_dashboard_state_async(&self) -> Result<DashboardState, String> {
         let settings = self.settings();
         let bloat_threshold = settings.bloat_threshold;
+        let configured_display_language = settings.display_language.clone();
         let redacted_settings = settings.redacted_for_ipc();
         let preferred_ws_id = self.active_workspace_id();
         let proxy_telemetry = self.proxy_telemetry.snapshot();
         let sawtooth_config = self.proxy_telemetry.config();
         let accessibility_granted = is_accessibility_trusted();
 
-        let db_fut = self.with_store_blocking(move |store| {
-            load_dashboard_from_store(store, preferred_ws_id, bloat_threshold)
+        // Resolve display language inside `spawn_blocking` BEFORE acquiring the SQLite
+        // mutex so any one-time OS locale probe never blocks async workers or DB locks.
+        let store_arc = self.store_arc();
+        let db_fut = tokio::task::spawn_blocking(move || {
+            let resolved_display_language =
+                resolve_display_language(configured_display_language.as_deref());
+            let guard = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let snapshot = load_dashboard_from_store(
+                &guard,
+                preferred_ws_id,
+                bloat_threshold,
+                &resolved_display_language,
+            )?;
+            Ok::<_, String>((resolved_display_language, snapshot))
         });
         let cli_fut = tokio::task::spawn_blocking(detect_local_cli_distillers);
         let (db_res, cli_res) = tokio::join!(db_fut, cli_fut);
 
-        let (workspaces, active_workspace_id, topics, active_topic_id, graph, global_redlines, sessions) =
-            db_res?;
+        let (
+            display_language,
+            (
+                workspaces,
+                active_workspace_id,
+                topics,
+                active_topic_id,
+                graph,
+                global_redlines,
+                sessions,
+                translations,
+            ),
+        ) = db_res.map_err(|e| format!("database worker join error: {e}"))??;
         let cli_distillers = cli_res.unwrap_or_default();
 
         Ok(DashboardState {
@@ -878,6 +1030,602 @@ impl AppState {
             settings: redacted_settings,
             accessibility_granted,
             cli_distillers,
+            display_language,
+            translations,
+        })
+    }
+
+    /// Acquire a per-`(topic_id, normalized_lang)` in-flight guard so concurrent rapid
+    /// clicks or overlapping background triggers never spawn duplicate translation runs
+    /// for the exact same topic and target language.
+    pub(crate) fn try_acquire_translation_guard(
+        &self,
+        topic_id: String,
+        normalized_lang: String,
+    ) -> Result<TranslationFlightGuard, String> {
+        let key = (topic_id, normalized_lang);
+        let mut guard = self
+            .in_flight_translations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(key.clone()) {
+            return Err(
+                "a translation is already in progress for this topic and language".to_string(),
+            );
+        }
+        Ok(TranslationFlightGuard {
+            in_flight: Arc::clone(&self.in_flight_translations),
+            key,
+        })
+    }
+
+    fn try_enter_manual_translation(&self) -> Result<ManualTranslationActivityGuard, String> {
+        let mut gate = self
+            .manual_translation_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if gate.shutting_down || self.is_quitting() {
+            return Err("cannot translate topic: Graft is shutting down".to_string());
+        }
+        gate.active_count = gate.active_count.saturating_add(1);
+        Ok(ManualTranslationActivityGuard {
+            gate: Arc::clone(&self.manual_translation_gate),
+            drained: Arc::clone(&self.manual_translation_drained),
+        })
+    }
+
+    /// Translate all untranslated or content-hash-stale nodes visible in `topic_id`
+    /// (falling back to the active workspace's active topic) into `target_lang` (falling
+    /// back to `resolve_display_language(settings.display_language.as_deref())`).
+    ///
+    /// Synchronizes with shutdown teardown (rejecting calls after shutdown and cancelling
+    /// in-flight work cleanly during `shutdown_services()`), rejects archived/nonexistent
+    /// topics BEFORE acquiring the flight guard or building `Distiller`, strictly deduplicates
+    /// concurrent calls via a per-`(topic_id, normalized_lang)` RAII flight guard, and
+    /// offloads locale resolution, CLI binary probing, and SQLite reads to `spawn_blocking`.
+    pub async fn translate_topic_async(
+        &self,
+        topic_id: Option<String>,
+        target_lang: Option<String>,
+    ) -> Result<TranslateTopicOutcome, String> {
+        // 0. Register active manual translation with the shutdown barrier FIRST so dropping
+        //    on return/cancel/panic always drops `translate_topic_nodes` and `_flight_guard`
+        //    BEFORE notifying `shutdown_services()`.
+        let _activity_guard = self.try_enter_manual_translation()?;
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        if self.is_quitting() || *shutdown_rx.borrow() {
+            return Err("translation cancelled: Graft is shutting down".to_string());
+        }
+
+        // 1. Validate caller input arguments before touching SQLite or spawning anything.
+        let explicit_topic = normalize_optional_id_arg("topic_id", topic_id)?;
+        let target_lang_mode = parse_target_lang_mode("target_lang", target_lang)?;
+
+        // 2. Fail fast when distiller is disabled.
+        let settings = self.settings();
+        let distiller_cfg = settings.distiller.clone();
+        if !distiller_cfg.enabled {
+            return Err(
+                "Distiller is disabled. Enable Gemini CLI, Antigravity CLI, or an API provider in Settings first."
+                    .to_string(),
+            );
+        }
+
+        // 3. Resolve target language and validate target topic existence & non-archived status
+        //    inside `spawn_blocking` BEFORE acquiring the flight guard or constructing `Distiller`.
+        let settings_lang = settings.display_language.clone();
+        let current_ws = self.active_workspace_id();
+        let store_arc = self.store_arc();
+        let (workspace_id, resolved_topic_id, resolved_lang) = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                return Err("translation cancelled: Graft is shutting down".to_string());
+            }
+            res = tokio::task::spawn_blocking(move || {
+                let resolved_lang = match target_lang_mode {
+                    TargetLangMode::FromSettings => {
+                        resolve_display_language(settings_lang.as_deref())
+                    }
+                    TargetLangMode::SystemAuto => resolve_display_language(None),
+                    TargetLangMode::Explicit(norm) => norm,
+                };
+                let guard = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let (ws_id, tid) = resolve_workspace_and_topic_in_store(
+                    &guard,
+                    current_ws,
+                    None,
+                    explicit_topic.as_deref(),
+                )?;
+                let topic = guard.get_topic(&tid).map_err(|e| e.to_string())?;
+                if topic.status == TopicStatus::Archived {
+                    return Err(format!(
+                        "cannot translate archived topic `{tid}`; switch to an active topic first"
+                    ));
+                }
+                Ok::<_, String>((ws_id, tid, resolved_lang))
+            }) => {
+                res.map_err(|e| format!("failed to resolve translation target: {e}"))??
+            }
+        };
+
+        if self.is_quitting() || *shutdown_rx.borrow() {
+            return Err("translation cancelled: Graft is shutting down".to_string());
+        }
+
+        // 4. Deduplicate concurrent translation runs targeting `(resolved_topic_id, resolved_lang)`
+        //    BEFORE running disk `is_active()` probes or `Distiller::new()` TLS initialization.
+        let _flight_guard =
+            self.try_acquire_translation_guard(resolved_topic_id.clone(), resolved_lang.clone())?;
+
+        // 5. Validate active distiller/CLI binary and initialize `Distiller` off Tokio workers.
+        let cfg_for_init = distiller_cfg.clone();
+        let distiller = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                return Err("translation cancelled: Graft is shutting down".to_string());
+            }
+            res = tokio::task::spawn_blocking(move || {
+                if !cfg_for_init.is_active() {
+                    return Err(describe_inactive_distiller_error(&cfg_for_init));
+                }
+                Distiller::new(cfg_for_init)
+                    .map_err(|e| format!("failed to initialize distiller client: {e}"))
+            }) => {
+                res.map_err(|e| format!("failed to initialize distiller client: {e}"))??
+            }
+        };
+
+        if self.is_quitting() || *shutdown_rx.borrow() {
+            return Err("translation cancelled: Graft is shutting down".to_string());
+        }
+
+        // 6. Execute batch display-layer translation (writes ONLY to `node_translations`),
+        //    racing against shutdown so dropping the future immediately kills live CLI
+        //    children (`kill_on_drop`) and cleans per-invocation sandbox directories.
+        let stats = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                return Err("translation cancelled: Graft is shutting down".to_string());
+            }
+            res = translate_topic_nodes(
+                self.store_arc(),
+                &distiller,
+                &resolved_topic_id,
+                &resolved_lang,
+            ) => res.map_err(|e| e.to_string())?,
+        };
+
+        if self.is_quitting() || *shutdown_rx.borrow() {
+            return Err("translation cancelled: Graft is shutting down".to_string());
+        }
+
+        let topic_revision = if stats.translated > 0 {
+            let tid_for_rev = resolved_topic_id.clone();
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    return Err("translation cancelled: Graft is shutting down".to_string());
+                }
+                res = self.with_store_blocking(move |store| {
+                    store
+                        .get_topic(&tid_for_rev)
+                        .map(|t| t.revision)
+                        .map_err(|e| e.to_string())
+                }) => res.ok(),
+            }
+        } else {
+            None
+        };
+
+        Ok(TranslateTopicOutcome {
+            workspace_id,
+            topic_id: resolved_topic_id,
+            topic_revision,
+            stats,
+        })
+    }
+
+    /// Read-only lookup of hash-fresh display translations for `topic_id` (plus active
+    /// workspace global redlines) in `target_lang` (falling back to the configured/system
+    /// display language). Offloads locale resolution and SQLite read to `spawn_blocking`.
+    pub async fn list_topic_translations_async(
+        &self,
+        topic_id: String,
+        target_lang: Option<String>,
+    ) -> Result<HashMap<String, NodeTranslation>, String> {
+        let Some(clean_topic_id) = normalize_optional_id_arg("topic_id", Some(topic_id))? else {
+            return Err("topic_id cannot be empty".to_string());
+        };
+        let target_lang_mode = parse_target_lang_mode("target_lang", target_lang)?;
+        let settings_lang = self.settings().display_language;
+        let store_arc = self.store_arc();
+
+        tokio::task::spawn_blocking(move || {
+            let resolved_lang = match target_lang_mode {
+                TargetLangMode::FromSettings => resolve_display_language(settings_lang.as_deref()),
+                TargetLangMode::SystemAuto => resolve_display_language(None),
+                TargetLangMode::Explicit(norm) => norm,
+            };
+            let guard = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .list_translations_for_topic(&clean_topic_id, &resolved_lang)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("failed to list topic translations: {e}"))?
+    }
+
+    /// Safely clear unlocked auto-extracted nodes from `topic_id` (falling back to the
+    /// active workspace's active topic) while strictly preserving ALL `human_locked` nodes
+    /// and ALL workspace global `RedLine` nodes. Rejects archived topics cleanly.
+    pub async fn clear_topic_auto_nodes_async(
+        &self,
+        topic_id: Option<String>,
+    ) -> Result<(String, ClearAutoNodesOutcome), String> {
+        let explicit_topic = normalize_optional_id_arg("topic_id", topic_id)?;
+        let current_ws = self.active_workspace_id();
+        self.with_store_blocking(move |store| {
+            let (ws_id, tid) = resolve_workspace_and_topic_in_store(
+                store,
+                current_ws,
+                None,
+                explicit_topic.as_deref(),
+            )?;
+            let topic = store.get_topic(&tid).map_err(|e| e.to_string())?;
+            if topic.status == TopicStatus::Archived {
+                return Err(format!(
+                    "cannot clear auto nodes in archived topic `{tid}`; switch to an active topic first"
+                ));
+            }
+            let outcome = store
+                .clear_topic_auto_nodes(&tid)
+                .map_err(|e| e.to_string())?;
+            Ok((ws_id, outcome))
+        })
+        .await
+    }
+
+    /// Synchronously validate, deduplicate per `(topic_id, configured_lang)`, and acquire a
+    /// bounded global concurrency permit BEFORE spawning a background translation task.
+    fn try_acquire_bg_translation_slot(
+        &self,
+        topic_id: &str,
+    ) -> Option<(String, AppSettings, BgTopicFlightGuard, OwnedSemaphorePermit)> {
+        if self.is_quitting() {
+            return None;
+        }
+        let clean_topic_id = normalize_optional_id_arg("topic_id", Some(topic_id.to_string()))
+            .ok()
+            .flatten()?;
+        let settings = self.settings();
+        if !settings.distiller.enabled {
+            return None;
+        }
+
+        let bg_guard =
+            self.try_acquire_bg_topic_guard(&clean_topic_id, settings.display_language.clone())?;
+
+        // Enforce a global bounded concurrency cap synchronously so burst storms never spawn
+        // unbounded Tokio tasks or simultaneous CLI subprocesses.
+        let permit = Arc::clone(&self.background_translation_semaphore)
+            .try_acquire_owned()
+            .ok()?;
+
+        Some((clean_topic_id, settings, bg_guard, permit))
+    }
+
+    fn try_acquire_bg_topic_guard(
+        &self,
+        clean_topic_id: &str,
+        configured_display_language: Option<String>,
+    ) -> Option<BgTopicFlightGuard> {
+        let key = (clean_topic_id.to_string(), configured_display_language);
+        let mut guard = self
+            .in_flight_bg_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+        Some(BgTopicFlightGuard {
+            in_flight: Arc::clone(&self.in_flight_bg_keys),
+            key,
+        })
+    }
+
+    /// Atomically prune finished handles, verify `!self.is_quitting()`, spawn `fut` on
+    /// Tauri's async runtime, and push its `JoinHandle` under the `background_tasks` leaf
+    /// mutex so `shutdown_services()` can NEVER miss an in-flight background task.
+    ///
+    /// Preserves lock ordering: `tauri::async_runtime::spawn` is strictly non-blocking and
+    /// acquires no `AppState` locks, while `fut` never locks `background_tasks`.
+    fn spawn_tracked_background_task<F>(&self, fut: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut tasks = self
+            .background_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|h| !h.inner().is_finished());
+        if self.is_quitting() {
+            return false;
+        }
+        let handle = tauri::async_runtime::spawn(fut);
+        tasks.push(handle);
+        true
+    }
+
+    async fn run_background_topic_translation_with_slot(
+        &self,
+        clean_topic_id: String,
+        settings: AppSettings,
+        _bg_guard: BgTopicFlightGuard,
+        _permit: OwnedSemaphorePermit,
+    ) -> Option<TranslateTopicOutcome> {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        if self.is_quitting() || *shutdown_rx.borrow() {
+            return None;
+        }
+
+        // 1. Resolve display language (zero spawn_blocking when explicit; off-thread when None).
+        let resolved_lang = match settings.display_language.clone() {
+            Some(explicit) => explicit,
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => return None,
+                    res = tokio::task::spawn_blocking(|| resolve_display_language(None)) => {
+                        res.ok()?
+                    }
+                }
+            }
+        };
+
+        if self.is_quitting() || *shutdown_rx.borrow() {
+            return None;
+        }
+
+        // 2. Acquire the shared per-`(topic_id, normalized_lang)` RAII flight guard BEFORE
+        //    touching SQLite, probing disk `is_active()`, or calling `Distiller::new()`!
+        let _flight_guard = self
+            .try_acquire_translation_guard(clean_topic_id.clone(), resolved_lang.clone())
+            .ok()?;
+
+        // 3. Check topic existence (non-archived) & untranslated nodes BEFORE probing disk
+        //    `is_active()` or constructing `Distiller` so already-cached topics cost zero TLS/IO.
+        let tid_check = clean_topic_id.clone();
+        let lang_check = resolved_lang.clone();
+        let maybe_ws_id = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => return None,
+            res = self.with_store_blocking(move |store| {
+                let topic = match store.get_topic(&tid_check) {
+                    Ok(t) if t.status != TopicStatus::Archived => t,
+                    _ => return Ok(None),
+                };
+                let untranslated = store
+                    .list_untranslated_nodes_for_topic(&tid_check, &lang_check)
+                    .map_err(|e| e.to_string())?;
+                if untranslated.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(topic.workspace_id))
+            }) => res.ok().flatten(),
+        };
+        let workspace_id = maybe_ws_id?;
+
+        if self.is_quitting() || *shutdown_rx.borrow() {
+            return None;
+        }
+
+        // 4. Only when untranslated nodes exist, verify `is_active()` and initialize `Distiller`
+        //    off Tokio async workers.
+        let distiller_cfg = settings.distiller;
+        let distiller = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => return None,
+            res = tokio::task::spawn_blocking(move || {
+                if !distiller_cfg.is_active() {
+                    return None;
+                }
+                match Distiller::new(distiller_cfg) {
+                    Ok(d) => Some(d),
+                    Err(err) => {
+                        warn!(error = %err, "background topic translation skipped: distiller init failed");
+                        None
+                    }
+                }
+            }) => res.ok().flatten()?,
+        };
+
+        if self.is_quitting() || *shutdown_rx.borrow() {
+            return None;
+        }
+
+        // 5. Run batch translation while listening for shutdown cancellation so dropping the
+        //    future immediately kills any live CLI child (`kill_on_drop`) and cleans sandboxes.
+        let translate_res = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => return None,
+            res = translate_topic_nodes(
+                self.store_arc(),
+                &distiller,
+                &clean_topic_id,
+                &resolved_lang,
+            ) => res,
+        };
+
+        match translate_res {
+            Ok(stats) if stats.translated > 0 => {
+                if self.is_quitting() || *shutdown_rx.borrow() {
+                    return None;
+                }
+                let tid_for_rev = clean_topic_id.clone();
+                let topic_revision = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => return None,
+                    res = self.with_store_blocking(move |store| {
+                        store
+                            .get_topic(&tid_for_rev)
+                            .map(|t| t.revision)
+                            .map_err(|e| e.to_string())
+                    }) => res.ok(),
+                };
+                Some(TranslateTopicOutcome {
+                    workspace_id,
+                    topic_id: clean_topic_id,
+                    topic_revision,
+                    stats,
+                })
+            }
+            Ok(_) => None,
+            Err(err) => {
+                warn!(
+                    topic_id = %clean_topic_id,
+                    lang = %resolved_lang,
+                    error = %err,
+                    "background topic translation failed (best-effort)"
+                );
+                None
+            }
+        }
+    }
+
+    /// Execute one best-effort background topic translation pass without ever failing or
+    /// panicking. Silently returns `None` when quitting, when the distiller is disabled or
+    /// inactive, when `(topic_id, lang)` is already in-flight, when the global background
+    /// concurrency cap is full, when the topic has no untranslated nodes, or on error.
+    #[cfg(test)]
+    pub(crate) async fn run_background_topic_translation_once(
+        &self,
+        topic_id: &str,
+    ) -> Option<TranslateTopicOutcome> {
+        let (clean_topic_id, settings, bg_guard, permit) =
+            self.try_acquire_bg_translation_slot(topic_id)?;
+        self.run_background_topic_translation_with_slot(clean_topic_id, settings, bg_guard, permit)
+            .await
+    }
+
+    /// Spawn a bounded, shutdown-cancellable, non-blocking best-effort background translation
+    /// task for `topic_id`.
+    ///
+    /// Deduplicates synchronously per `(topic_id, configured_lang)` and enforces a global
+    /// concurrency cap (`MAX_CONCURRENT_BACKGROUND_TRANSLATIONS`) BEFORE spawning any task.
+    /// Emits `EVENT_GRAPH_UPDATED` (`reason: "translated"`) to all windows when `translated > 0`.
+    pub fn spawn_background_topic_translation(&self, app: AppHandle, topic_id: String) {
+        let Some((clean_topic_id, settings, bg_guard, permit)) =
+            self.try_acquire_bg_translation_slot(&topic_id)
+        else {
+            return;
+        };
+
+        let _ = self.spawn_tracked_background_task(async move {
+            let state = app.state::<AppState>();
+            if let Some(outcome) = state
+                .run_background_topic_translation_with_slot(
+                    clean_topic_id,
+                    settings,
+                    bg_guard,
+                    permit,
+                )
+                .await
+            {
+                if outcome.stats.translated > 0 && !state.is_quitting() {
+                    state.emit_graph_updated(
+                        &app,
+                        Some(outcome.workspace_id),
+                        Some(outcome.topic_id),
+                        outcome.topic_revision,
+                        "translated",
+                    );
+                }
+            }
+        });
+    }
+
+    /// Spawn a bounded, shutdown-cancellable background translation for the active workspace's
+    /// active topic (used by `update_settings` when the effective `display_language` changes).
+    pub fn spawn_background_active_topic_translation(&self, app: AppHandle) {
+        if self.is_quitting() || !self.settings().distiller.enabled {
+            return;
+        }
+        let Ok(permit) = Arc::clone(&self.background_translation_semaphore).try_acquire_owned()
+        else {
+            return;
+        };
+
+        let _ = self.spawn_tracked_background_task(async move {
+            let state = app.state::<AppState>();
+            let mut shutdown_rx = state.shutdown_tx.subscribe();
+            if state.is_quitting() || *shutdown_rx.borrow() {
+                return;
+            }
+
+            let active_topic_id = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                res = state.resolve_active_workspace_and_topic_async(None, None) => {
+                    match res {
+                        Ok((_, tid)) => tid,
+                        Err(_) => return,
+                    }
+                }
+            };
+
+            let settings = state.settings();
+            if state.is_quitting() || !settings.distiller.enabled {
+                return;
+            }
+            let Some(bg_guard) = state
+                .try_acquire_bg_topic_guard(&active_topic_id, settings.display_language.clone())
+            else {
+                return;
+            };
+
+            if let Some(outcome) = state
+                .run_background_topic_translation_with_slot(
+                    active_topic_id,
+                    settings,
+                    bg_guard,
+                    permit,
+                )
+                .await
+            {
+                if outcome.stats.translated > 0 && !state.is_quitting() {
+                    state.emit_graph_updated(
+                        &app,
+                        Some(outcome.workspace_id),
+                        Some(outcome.topic_id),
+                        outcome.topic_revision,
+                        "translated",
+                    );
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_background_topic_translation_detached(
+        self: &Arc<Self>,
+        topic_id: String,
+    ) -> bool {
+        let Some((clean_topic_id, settings, bg_guard, permit)) =
+            self.try_acquire_bg_translation_slot(&topic_id)
+        else {
+            return false;
+        };
+
+        let state = Arc::clone(self);
+        self.spawn_tracked_background_task(async move {
+            let _ = state
+                .run_background_topic_translation_with_slot(
+                    clean_topic_id,
+                    settings,
+                    bg_guard,
+                    permit,
+                )
+                .await;
         })
     }
 
@@ -1226,7 +1974,18 @@ impl AppState {
     /// - When `proxy_port` changes while stopped, updates `proxy_telemetry`'s `bind_addr`.
     /// - Validates Codex fallback URL via `build_upstream_url` when custom URL is cleared.
     /// - Live-updates `SessionWatcher` distiller config.
-    pub async fn update_settings(&self, mut incoming: AppSettings) -> Result<AppSettings, String> {
+    pub async fn update_settings(&self, incoming: AppSettings) -> Result<AppSettings, String> {
+        self.update_settings_with_meta(incoming)
+            .await
+            .map(|outcome| outcome.settings)
+    }
+
+    /// Atomically validate, persist, and live-apply updated `AppSettings`, returning both
+    /// the saved settings and whether `display_language` changed under `settings_update_lock`.
+    pub async fn update_settings_with_meta(
+        &self,
+        mut incoming: AppSettings,
+    ) -> Result<SettingsUpdateOutcome, String> {
         let _settings_lock = self.settings_update_lock.lock().await;
 
         let prev = self.settings();
@@ -1234,6 +1993,11 @@ impl AppState {
             incoming.distiller.api_key = prev.distiller.api_key.clone();
         }
         let clean = incoming.validate_and_normalize()?;
+        let display_language_changed = effective_display_language_changed(
+            prev.display_language.as_deref(),
+            clean.display_language.as_deref(),
+        )
+        .await;
 
         // Validate newly configured or activated effective CLI path on disk off-thread
         // (checking `effective_cli_path()` as defense-in-depth, following valid symlinks and
@@ -1402,6 +2166,7 @@ impl AppState {
             proxy_auto_start = clean.proxy_auto_start,
             auto_send_enter = clean.auto_send_enter,
             bloat_threshold = clean.bloat_threshold,
+            display_language = clean.display_language.as_deref(),
             distiller_enabled = clean.distiller.enabled,
             distiller_provider = ?clean.distiller.provider,
             distiller_cli_path = clean.distiller.cli_path.as_deref(),
@@ -1417,7 +2182,10 @@ impl AppState {
             }
         }
 
-        Ok(clean)
+        Ok(SettingsUpdateOutcome {
+            settings: clean,
+            display_language_changed,
+        })
     }
 
     /// Emit `graft://graph-updated` to all Tauri windows (`"main"` and `"pill"`).
@@ -1442,7 +2210,18 @@ impl AppState {
 
     /// Begin application shutdown. Returns `true` for the first caller that owns teardown.
     pub fn begin_shutdown(&self) -> bool {
-        !self.quitting.swap(true, Ordering::AcqRel)
+        let first = !self.quitting.swap(true, Ordering::AcqRel);
+        if first {
+            {
+                let mut gate = self
+                    .manual_translation_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                gate.shutting_down = true;
+            }
+            let _ = self.shutdown_tx.send(true);
+        }
+        first
     }
 
     pub fn is_quitting(&self) -> bool {
@@ -1457,15 +2236,35 @@ impl AppState {
         self.shutdown_complete.store(true, Ordering::Release);
     }
 
-    /// Gracefully shut down event forwarders, `SessionWatcher`, and `ProxyServer` within a
-    /// bounded timeout so quitting never hangs or leaks background tasks.
+    /// Gracefully shut down event forwarders, tracked background translation tasks,
+    /// in-flight manual translation runs, `SessionWatcher`, and `ProxyServer` within a
+    /// bounded timeout so quitting never hangs, leaks tasks, or orphans CLI subprocesses.
     pub async fn shutdown_services(&self) {
+        self.quitting.store(true, Ordering::Release);
         {
-            let mut tasks = self.forwarder_tasks.lock().await;
-            for handle in tasks.drain(..) {
-                handle.abort();
-            }
+            let mut gate = self
+                .manual_translation_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            gate.shutting_down = true;
         }
+        let _ = self.shutdown_tx.send(true);
+
+        let forwarders: Vec<JoinHandle<()>> = {
+            let mut tasks = self.forwarder_tasks.lock().await;
+            tasks.drain(..).collect()
+        };
+        for handle in &forwarders {
+            handle.abort();
+        }
+
+        let bg_tasks: Vec<tauri::async_runtime::JoinHandle<()>> = {
+            let mut tasks = self
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tasks.drain(..).collect()
+        };
 
         let watcher = { self.watcher.lock().await.take() };
         let proxy = { self.proxy_handle.lock().await.take() };
@@ -1483,7 +2282,33 @@ impl AppState {
                     }
                 }
             };
-            tokio::join!(watcher_fut, proxy_fut);
+            let bg_fut = async {
+                for handle in bg_tasks {
+                    let _ = handle.await;
+                }
+                for handle in forwarders {
+                    let _ = handle.await;
+                }
+            };
+            let manual_tr_fut = async {
+                loop {
+                    let notified = self.manual_translation_drained.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let active = {
+                        let gate = self
+                            .manual_translation_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        gate.active_count
+                    };
+                    if active == 0 {
+                        break;
+                    }
+                    notified.await;
+                }
+            };
+            tokio::join!(watcher_fut, proxy_fut, bg_fut, manual_tr_fut);
         };
 
         if tokio::time::timeout(SHUTDOWN_TIMEOUT, teardown)
@@ -1640,6 +2465,7 @@ async fn forward_watcher_events(app: AppHandle, mut rx: broadcast::Receiver<Watc
                     })
                     .await
                     .ok();
+                let tid_for_bg = ev.topic_id.clone();
                 state.emit_graph_updated(
                     &app,
                     Some(ev.workspace_id),
@@ -1647,6 +2473,7 @@ async fn forward_watcher_events(app: AppHandle, mut rx: broadcast::Receiver<Watc
                     revision,
                     "distill_completed",
                 );
+                state.spawn_background_topic_translation(app.clone(), tid_for_bg);
             }
             Ok(WatcherEvent::DistillError(ev)) => {
                 if let Err(err) = app.emit(EVENT_DISTILL_ERROR, &ev) {
@@ -1669,12 +2496,14 @@ type DashboardDbSnapshot = (
     Option<TopicGraph>,
     Vec<Node>,
     Vec<SessionView>,
+    HashMap<String, NodeTranslation>,
 );
 
 fn load_dashboard_from_store(
     store: &GraftStore,
     preferred_ws_id: Option<String>,
     bloat_threshold: f64,
+    resolved_display_language: &str,
 ) -> Result<DashboardDbSnapshot, String> {
     let workspaces = store.list_workspaces().map_err(|e| e.to_string())?;
     let resolved_ws_id = preferred_ws_id
@@ -1682,7 +2511,7 @@ fn load_dashboard_from_store(
         .or_else(|| resolve_initial_active_workspace_id(store))
         .or_else(|| workspaces.first().map(|w| w.id.clone()));
 
-    let (topics, active_topic_id, graph, global_redlines) =
+    let (topics, active_topic_id, graph, global_redlines, translations) =
         if let Some(ref ws_id) = resolved_ws_id {
             let topics = store
                 .list_topics(ws_id, false)
@@ -1705,9 +2534,17 @@ fn load_dashboard_from_store(
             let global_redlines = store
                 .list_global_redlines(ws_id)
                 .map_err(|e| e.to_string())?;
-            (topics, active_tid, graph, global_redlines)
+            let translations = active_tid
+                .as_deref()
+                .and_then(|tid| {
+                    store
+                        .list_translations_for_topic(tid, resolved_display_language)
+                        .ok()
+                })
+                .unwrap_or_default();
+            (topics, active_tid, graph, global_redlines, translations)
         } else {
-            (Vec::new(), None, None, Vec::new())
+            (Vec::new(), None, None, Vec::new(), HashMap::new())
         };
 
     let raw_sessions = store
@@ -1726,6 +2563,7 @@ fn load_dashboard_from_store(
         graph,
         global_redlines,
         sessions,
+        translations,
     ))
 }
 
@@ -1857,6 +2695,96 @@ fn validate_explicit_log_path(raw: &str) -> Result<String, String> {
         return Err("log_path must not contain parent directory (`..`) components".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    let _ = shutdown_rx.wait_for(|&quitting| quitting).await;
+}
+
+/// Compare two normalized optional `display_language` settings by their **resolved effective**
+/// language (`resolve_display_language`), resolving the system locale inside `spawn_blocking`
+/// only when exactly one side is `None` (`"auto"`).
+async fn effective_display_language_changed(prev: Option<&str>, clean: Option<&str>) -> bool {
+    match (prev, clean) {
+        (None, None) => false,
+        (Some(a), Some(b)) => a != b,
+        (None, Some(explicit)) | (Some(explicit), None) => {
+            let explicit_owned = explicit.to_string();
+            tokio::task::spawn_blocking(move || resolve_display_language(None) != explicit_owned)
+                .await
+                .unwrap_or(true)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetLangMode {
+    FromSettings,
+    SystemAuto,
+    Explicit(String),
+}
+
+fn validate_no_control_chars(field: &str, raw: &str) -> Result<(), String> {
+    if raw.contains('\0') {
+        return Err(format!("{field} must not contain NUL bytes"));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(format!("{field} must not contain control characters"));
+    }
+    Ok(())
+}
+
+/// Validate and normalize an optional `display_language` setting (`None`, empty/spaces,
+/// or `"auto"` normalize to `None`; explicit tags normalize via `normalize_lang_code`;
+/// NUL/control chars and invalid non-auto codes are rejected).
+fn normalize_optional_display_language(
+    field: &str,
+    raw: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    validate_no_control_chars(field, &val)?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let normalized = normalize_lang_code(trimmed);
+    if normalized.is_empty() {
+        return Err(format!(
+            "invalid {field} `{trimmed}`: use `auto` or a valid BCP-47/locale code (e.g. `zh-CN`, `zh-TW`, `en`, `ja-JP`)"
+        ));
+    }
+    Ok(Some(normalized))
+}
+
+/// Parse an optional `target_lang` IPC argument:
+/// - `None` or whitespace-only -> `FromSettings` (falls back to `settings.display_language`)
+/// - `"auto"` (case-insensitive) -> `SystemAuto` (resolves host system locale)
+/// - valid BCP-47 / POSIX locale -> `Explicit(normalized)`
+/// - NUL/control chars or invalid non-auto tag -> `Err(...)`
+fn parse_target_lang_mode(
+    field: &str,
+    raw: Option<String>,
+) -> Result<TargetLangMode, String> {
+    let Some(val) = raw else {
+        return Ok(TargetLangMode::FromSettings);
+    };
+    validate_no_control_chars(field, &val)?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(TargetLangMode::FromSettings);
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(TargetLangMode::SystemAuto);
+    }
+    let normalized = normalize_lang_code(trimmed);
+    if normalized.is_empty() {
+        return Err(format!(
+            "invalid {field} `{trimmed}`: use `auto` or a valid BCP-47/locale code (e.g. `zh-CN`, `zh-TW`, `en`, `ja-JP`)"
+        ));
+    }
+    Ok(TargetLangMode::Explicit(normalized))
 }
 
 fn normalize_optional_id_arg(field: &str, raw: Option<String>) -> Result<Option<String>, String> {
@@ -2319,8 +3247,8 @@ fn enrich_session(store: &GraftStore, session: Session, bloat_threshold: f64) ->
 #[cfg(test)]
 mod tests {
     use graft_core::{
-        AutoNodeInput, CreateNodeInput, NodeKind, NodeStatus, ToolKind, UpsertSessionInput,
-        VerdictBy,
+        AutoNodeInput, CreateNodeInput, EdgeKind, NodeKind, NodeStatus, ToolKind, UpdateNodeInput,
+        UpsertNodeTranslationInput, UpsertSessionInput, VerdictBy,
     };
     use graft_watcher::{save_session_meta, PersistedSessionMeta, INTERNAL_DISTILL_SENTINEL};
 
@@ -4487,5 +5415,1483 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn display_language_validation_normalization_and_distiller_sync() {
+        // 1. None, empty/spaces, and "auto" (any case) normalize to None and sync into distiller.
+        for auto_input in [
+            None,
+            Some("".to_string()),
+            Some("   ".to_string()),
+            Some("auto".to_string()),
+            Some("AUTO".to_string()),
+            Some("  Auto  ".to_string()),
+        ] {
+            let mut settings = AppSettings {
+                display_language: auto_input.clone(),
+                ..Default::default()
+            };
+            // Even if distiller had a stale value, validate_and_normalize syncs it to None.
+            settings.distiller.display_language = Some("en".to_string());
+            let clean = settings.validate_and_normalize().unwrap();
+            assert_eq!(
+                clean.display_language, None,
+                "expected None for `{auto_input:?}`"
+            );
+            assert_eq!(
+                clean.distiller.display_language, None,
+                "distiller.display_language must sync to None for `{auto_input:?}`"
+            );
+        }
+
+        // 2. Valid BCP-47 / POSIX locale inputs normalize via `normalize_lang_code` and sync.
+        for (raw, expected) in [
+            ("zh-CN", "zh-CN"),
+            ("  zh_CN.UTF-8  ", "zh-CN"),
+            ("zh-Hans-CN", "zh-CN"),
+            ("zh-TW", "zh-TW"),
+            ("zh-Hant", "zh-TW"),
+            ("zh_TW.UTF-8", "zh-TW"),
+            ("en", "en"),
+            ("en_US.UTF-8", "en"),
+            ("ja_JP.UTF-8", "ja-JP"),
+        ] {
+            let mut settings = AppSettings {
+                display_language: Some(raw.to_string()),
+                ..Default::default()
+            };
+            settings.distiller.display_language = None;
+            let clean = settings.validate_and_normalize().unwrap();
+            assert_eq!(clean.display_language.as_deref(), Some(expected));
+            assert_eq!(clean.distiller.display_language.as_deref(), Some(expected));
+        }
+
+        // 3. Reject invalid non-auto codes, NUL bytes, and control chars (before trim).
+        for bad in [
+            "UTF-8",
+            "ja-1",
+            "C",
+            "POSIX",
+            "invalid!!locale",
+            "123",
+            "a",
+            "zh-CN\0",
+            " \0 ",
+            "zh-CN\n",
+            "\nzh-CN",
+            "zh-CN\r",
+            "   \t ",
+        ] {
+            let settings = AppSettings {
+                display_language: Some(bad.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                settings.validate_and_normalize().is_err(),
+                "expected rejection for invalid display_language `{bad:?}`"
+            );
+        }
+
+        // 4. First-run default settings leave display_language synchronized as None (auto/system).
+        let first_run = resolve_first_run_settings(&[CliDistillerStatus {
+            provider: DistillerProvider::GeminiCli,
+            installed: true,
+            binary_path: Some("/opt/homebrew/bin/gemini".to_string()),
+            install_hint: "npm i -g @google/gemini-cli",
+        }]);
+        assert_eq!(first_run.display_language, None);
+        assert_eq!(first_run.distiller.display_language, None);
+
+        // 5. `update_settings_with_meta` persists, syncs, reports exact resolved
+        //    `display_language_changed` across `None`/`auto`/explicit transitions on ANY host
+        //    OS locale, and preserves redacted `distiller.api_key`.
+        let sys_lang = resolve_display_language(None);
+        let (other_lang, other_raw, third_lang) = if sys_lang == "zh-CN" {
+            ("en", "en_US.UTF-8", "zh-TW")
+        } else {
+            ("zh-CN", "zh_CN.UTF-8", "zh-TW")
+        };
+
+        let tmp = std::env::temp_dir().join(format!("graft-i18n-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("settings.db");
+
+        {
+            let store = GraftStore::open(&db_path).unwrap();
+            let state = AppState::from_store(store);
+
+            // (a) `None` (auto -> sys_lang) -> `Some(sys_lang)`: resolved effective language is
+            //     UNCHANGED -> `display_language_changed == false`!
+            let mut to_sys = state.settings_for_ipc();
+            to_sys.distiller.api_key = Some("sk-i18n-secret-42".to_string());
+            to_sys.display_language = Some(sys_lang.clone());
+            let out_sys = state.update_settings_with_meta(to_sys).await.unwrap();
+            assert!(
+                !out_sys.display_language_changed,
+                "None -> Some({sys_lang}) has same resolved language and must report false"
+            );
+            assert_eq!(
+                out_sys.settings.display_language.as_deref(),
+                Some(sys_lang.as_str())
+            );
+            assert_eq!(
+                out_sys.settings.distiller.display_language.as_deref(),
+                Some(sys_lang.as_str())
+            );
+
+            // (b) `Some(sys_lang)` -> `Some("auto")` (`None`): resolved effective language is
+            //     still `sys_lang` -> `display_language_changed == false`!
+            let mut sys_to_auto = state.settings_for_ipc();
+            sys_to_auto.display_language = Some("auto".to_string());
+            let out_sys_auto = state.update_settings_with_meta(sys_to_auto).await.unwrap();
+            assert!(
+                !out_sys_auto.display_language_changed,
+                "Some({sys_lang}) -> auto has same resolved language and must report false"
+            );
+            assert_eq!(out_sys_auto.settings.display_language, None);
+            assert_eq!(out_sys_auto.settings.distiller.display_language, None);
+
+            // (c) `None` (auto -> sys_lang) -> `Some(other_raw)` (`other_lang != sys_lang`):
+            //     resolved effective language CHANGED -> `display_language_changed == true`!
+            let mut to_other = state.settings_for_ipc();
+            to_other.display_language = Some(other_raw.to_string());
+            let out_other = state.update_settings_with_meta(to_other).await.unwrap();
+            assert!(
+                out_other.display_language_changed,
+                "None ({sys_lang}) -> Some({other_lang}) must report true"
+            );
+            assert_eq!(
+                out_other.settings.display_language.as_deref(),
+                Some(other_lang)
+            );
+            assert_eq!(
+                out_other.settings.distiller.display_language.as_deref(),
+                Some(other_lang)
+            );
+
+            // (d) Saving another representation of the same normalized language reports unchanged
+            //     and preserves the redacted API key!
+            let mut same_lang = state.settings_for_ipc();
+            same_lang.display_language = Some(other_lang.to_string());
+            same_lang.auto_send_enter = true;
+            let out_same = state.update_settings_with_meta(same_lang).await.unwrap();
+            assert!(
+                !out_same.display_language_changed,
+                "equivalent normalized language must not trigger display_language_changed"
+            );
+            assert_eq!(
+                state.settings().distiller.api_key.as_deref(),
+                Some("sk-i18n-secret-42"),
+                "redacted API key must remain intact across display_language saves"
+            );
+
+            // (e) `Some(other_lang)` -> `Some("auto")` (`None`): resolved language changes back
+            //     from `other_lang` to `sys_lang` -> `display_language_changed == true`!
+            let mut back_auto = state.settings_for_ipc();
+            back_auto.display_language = Some("auto".to_string());
+            let out_back = state.update_settings_with_meta(back_auto).await.unwrap();
+            assert!(
+                out_back.display_language_changed,
+                "Some({other_lang}) -> auto ({sys_lang}) must report true"
+            );
+            assert_eq!(out_back.settings.display_language, None);
+            assert_eq!(out_back.settings.distiller.display_language, None);
+
+            // (f) Switch to explicit third_lang ("zh-TW" via "zh-Hant") and verify SQLite reload.
+            let mut tw = state.settings_for_ipc();
+            tw.display_language = Some("zh-Hant".to_string());
+            let out_tw = state.update_settings_with_meta(tw).await.unwrap();
+            assert_eq!(out_tw.display_language_changed, sys_lang != third_lang);
+            assert_eq!(out_tw.settings.display_language.as_deref(), Some(third_lang));
+        }
+
+        let reopened = AppState::from_store(GraftStore::open(&db_path).unwrap());
+        assert_eq!(
+            reopened.settings().display_language.as_deref(),
+            Some(third_lang)
+        );
+        assert_eq!(
+            reopened.settings().distiller.display_language.as_deref(),
+            Some(third_lang)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dashboard_state_exposes_resolved_display_language_and_hash_fresh_translations() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-dash-i18n", Some("dash-i18n"))
+            .unwrap();
+        let topic_1 = store.create_topic(&ws.id, "Topic 1", "", true).unwrap();
+        let topic_2 = store.create_topic(&ws.id, "Topic 2", "", false).unwrap();
+
+        let fresh_node = store
+            .create_node(CreateNodeInput::new(
+                &ws.id,
+                &topic_1.id,
+                NodeKind::Goal,
+                "Ship display translation layer",
+            ))
+            .unwrap();
+        let stale_node = store
+            .create_node(CreateNodeInput::new(
+                &ws.id,
+                &topic_1.id,
+                NodeKind::Proposal,
+                "Initial proposal text",
+            ))
+            .unwrap();
+        let mut global_rl_input = CreateNodeInput::new(
+            &ws.id,
+            &topic_2.id,
+            NodeKind::RedLine,
+            "Never mutate canonical node text during translation",
+        );
+        global_rl_input.is_global_redline = true;
+        global_rl_input.status = NodeStatus::Accepted;
+        let global_rl = store.create_node(global_rl_input).unwrap();
+
+        // Persist zh-CN translations for fresh_node, stale_node, and cross-topic global_rl,
+        // plus a ja-JP translation for fresh_node.
+        store
+            .upsert_node_translations_batch(vec![
+                UpsertNodeTranslationInput {
+                    node_id: fresh_node.id.clone(),
+                    lang: "zh-CN".to_string(),
+                    source_hash: fresh_node.translation_source_hash(),
+                    title: "上线展示翻译层".to_string(),
+                    detail: String::new(),
+                    verdict_reason: None,
+                },
+                UpsertNodeTranslationInput {
+                    node_id: stale_node.id.clone(),
+                    lang: "zh-CN".to_string(),
+                    source_hash: stale_node.translation_source_hash(),
+                    title: "旧版方案翻译".to_string(),
+                    detail: String::new(),
+                    verdict_reason: None,
+                },
+                UpsertNodeTranslationInput {
+                    node_id: global_rl.id.clone(),
+                    lang: "zh-CN".to_string(),
+                    source_hash: global_rl.translation_source_hash(),
+                    title: "翻译阶段绝不修改规范节点原文".to_string(),
+                    detail: String::new(),
+                    verdict_reason: None,
+                },
+                UpsertNodeTranslationInput {
+                    node_id: fresh_node.id.clone(),
+                    lang: "ja-JP".to_string(),
+                    source_hash: fresh_node.translation_source_hash(),
+                    title: "表示翻訳レイヤーをリリース".to_string(),
+                    detail: String::new(),
+                    verdict_reason: None,
+                },
+            ])
+            .unwrap();
+
+        // Mutate stale_node's canonical title so its cached translation hash becomes stale.
+        store
+            .update_node(
+                &stale_node.id,
+                UpdateNodeInput {
+                    title: Some("Updated proposal text invalidating hash".to_string()),
+                    actor: Some(VerdictBy::Human),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws.id.clone()).await.unwrap();
+
+        let mut cfg = state.settings_for_ipc();
+        cfg.display_language = Some("zh_CN.UTF-8".to_string());
+        state.update_settings(cfg).await.unwrap();
+
+        let dash = state.build_dashboard_state_async().await.unwrap();
+        assert_eq!(dash.display_language, "zh-CN");
+        assert_eq!(dash.translations.len(), 2);
+        assert_eq!(
+            dash.translations
+                .get(&fresh_node.id)
+                .map(|t| t.title.as_str()),
+            Some("上线展示翻译层")
+        );
+        assert_eq!(
+            dash.translations
+                .get(&global_rl.id)
+                .map(|t| t.title.as_str()),
+            Some("翻译阶段绝不修改规范节点原文")
+        );
+        assert!(
+            !dash.translations.contains_key(&stale_node.id),
+            "hash-stale translation must be automatically excluded from DashboardState"
+        );
+
+        // `list_topic_translations_async` supports default settings lang, explicit target_lang,
+        // and rejects empty topic_id or invalid target_lang.
+        let zh_map = state
+            .list_topic_translations_async(topic_1.id.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(zh_map, dash.translations);
+
+        let ja_map = state
+            .list_topic_translations_async(topic_1.id.clone(), Some("ja_JP.UTF-8".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(ja_map.len(), 1);
+        assert_eq!(
+            ja_map.get(&fresh_node.id).map(|t| t.title.as_str()),
+            Some("表示翻訳レイヤーをリリース")
+        );
+
+        assert!(state
+            .list_topic_translations_async("   ".to_string(), None)
+            .await
+            .is_err());
+        assert!(state
+            .list_topic_translations_async(topic_1.id.clone(), Some("UTF-8".to_string()))
+            .await
+            .is_err());
+        assert!(state
+            .list_topic_translations_async(topic_1.id.clone(), Some("ja-1".to_string()))
+            .await
+            .is_err());
+
+        // Switching display_language back to None resolves to system locale cleanly.
+        let mut auto_cfg = state.settings_for_ipc();
+        auto_cfg.display_language = None;
+        state.update_settings(auto_cfg).await.unwrap();
+        let auto_dash = state.build_dashboard_state_async().await.unwrap();
+        assert_eq!(auto_dash.display_language, resolve_display_language(None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn translate_topic_end_to_end_with_mock_cli_and_concurrent_raii_dedup_guard() {
+        let tmp = std::env::temp_dir().join(format!("graft-i18n-tr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_1 = store
+            .get_or_create_workspace("/tmp/graft-tr-ws-1", Some("tr-ws-1"))
+            .unwrap();
+        let topic_1 = store.create_topic(&ws_1.id, "Topic 1", "", true).unwrap();
+        let topic_1_aux = store.create_topic(&ws_1.id, "Topic 1 Aux", "", false).unwrap();
+
+        let ws_2 = store
+            .get_or_create_workspace("/tmp/graft-tr-ws-2", Some("tr-ws-2"))
+            .unwrap();
+        let topic_2 = store.create_topic(&ws_2.id, "Topic 2", "", true).unwrap();
+
+        // Topic 1 has:
+        // - an unlocked English proposal
+        // - a human-locked English node with verdict_reason (canonical text must remain untouched!)
+        // - an already-Chinese node (should be recorded as identity without LLM translation)
+        // Plus a workspace global RedLine in topic_1_aux (visible in topic_1!).
+        let mut en_prop_in = AutoNodeInput::new(
+            &ws_1.id,
+            &topic_1.id,
+            NodeKind::Proposal,
+            "Use SQLite WAL mode for concurrent reads",
+            "Avoids reader/writer contention across Tauri commands.",
+        );
+        en_prop_in.source_tool = Some(ToolKind::Antigravity);
+        let en_prop = match store.upsert_auto_node(en_prop_in).unwrap() {
+            graft_core::AutoUpsertResult::Created { node, .. } => node,
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        let mut locked_in = CreateNodeInput::new(
+            &ws_1.id,
+            &topic_1.id,
+            NodeKind::Premise,
+            "Human Authority Lock overrides automated agents",
+        );
+        locked_in.detail = "Locked nodes are immutable to background distillers.".to_string();
+        locked_in.status = NodeStatus::Accepted;
+        locked_in.verdict_by = Some(VerdictBy::Human);
+        locked_in.verdict_reason = Some("Confirmed by architecture review".to_string());
+        locked_in.human_locked = true;
+        let locked_node = store.create_node(locked_in).unwrap();
+
+        let zh_node = store
+            .create_node(CreateNodeInput::new(
+                &ws_1.id,
+                &topic_1.id,
+                NodeKind::Goal,
+                "构建低延迟本地推理图谱底座",
+            ))
+            .unwrap();
+
+        let mut global_rl_in = CreateNodeInput::new(
+            &ws_1.id,
+            &topic_1_aux.id,
+            NodeKind::RedLine,
+            "Never leak raw API keys over IPC",
+        );
+        global_rl_in.detail = "Always replace secrets with [REDACTED].".to_string();
+        global_rl_in.status = NodeStatus::Accepted;
+        global_rl_in.is_global_redline = true;
+        global_rl_in.human_locked = true;
+        let global_rl = store.create_node(global_rl_in).unwrap();
+
+        // Topic 2 (separate workspace) has 1 English node for concurrent non-overlapping run.
+        let ws2_node = store
+            .create_node(CreateNodeInput::new(
+                &ws_2.id,
+                &topic_2.id,
+                NodeKind::Goal,
+                "Add dual window synchronization",
+            ))
+            .unwrap();
+
+        let state = Arc::new(AppState::from_store(store));
+        state.set_active_workspace_async(ws_1.id.clone()).await.unwrap();
+
+        // 1. Disabled distiller & invalid target_lang fail fast cleanly.
+        assert!(state
+            .translate_topic_async(None, Some("zh-CN".to_string()))
+            .await
+            .unwrap_err()
+            .to_ascii_lowercase()
+            .contains("disabled"));
+        for bad_lang in ["UTF-8", "ja-1", "zh-CN\0", "\nzh-CN"] {
+            assert!(
+                state
+                    .translate_topic_async(None, Some(bad_lang.to_string()))
+                    .await
+                    .is_err(),
+                "expected invalid target_lang `{bad_lang:?}` to be rejected"
+            );
+        }
+
+        // 2. Direct RAII guard checks (dedup, non-overlapping concurrency, drop, & panic unwind).
+        {
+            let _g1 = state
+                .try_acquire_translation_guard("t-a".to_string(), "zh-CN".to_string())
+                .unwrap();
+            assert!(state
+                .try_acquire_translation_guard("t-a".to_string(), "zh-CN".to_string())
+                .is_err());
+            let _g2 = state
+                .try_acquire_translation_guard("t-a".to_string(), "ja-JP".to_string())
+                .unwrap();
+            let _g3 = state
+                .try_acquire_translation_guard("t-b".to_string(), "zh-CN".to_string())
+                .unwrap();
+        }
+        // Panic unwind releases guard cleanly!
+        let state_for_panic = Arc::clone(&state);
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = state_for_panic
+                .try_acquire_translation_guard("t-panic".to_string(), "zh-CN".to_string())
+                .unwrap();
+            panic!("simulated panic while holding TranslationFlightGuard");
+        }));
+        assert!(unwind_res.is_err());
+        drop(
+            state
+                .try_acquire_translation_guard("t-panic".to_string(), "zh-CN".to_string())
+                .unwrap(),
+        );
+
+        // 3. Configure a hermetic slow mock CLI script that records invocations to `hits.log`
+        //    and returns strict JSON translations matching our exact node IDs.
+        let hits_file = tmp.join("translate-hits.log");
+        let resp_t1_file = tmp.join("resp-t1.json");
+        let resp_t2_file = tmp.join("resp-t2.json");
+
+        let t1_payload = serde_json::json!({
+            "translations": [
+                {
+                    "id": en_prop.id,
+                    "title": "使用 SQLite WAL 模式支持并发读取",
+                    "detail": "避免 Tauri 命令之间的读写锁竞争。",
+                    "verdict_reason": null
+                },
+                {
+                    "id": locked_node.id,
+                    "title": "人类权威锁优先于自动 Agent",
+                    "detail": "锁定节点对后台提炼器不可变。",
+                    "verdict_reason": "经架构评审确认"
+                },
+                {
+                    "id": global_rl.id,
+                    "title": "绝不通过 IPC 泄露原始 API 密钥",
+                    "detail": "始终将密钥替换为 [REDACTED]。",
+                    "verdict_reason": null
+                }
+            ]
+        });
+        let t2_payload = serde_json::json!({
+            "translations": [
+                {
+                    "id": ws2_node.id,
+                    "title": "新增双窗口状态同步",
+                    "detail": "",
+                    "verdict_reason": null
+                }
+            ]
+        });
+        std::fs::write(
+            &resp_t1_file,
+            serde_json::json!({
+                "status": "SUCCESS",
+                "response": t1_payload.to_string()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &resp_t2_file,
+            serde_json::json!({
+                "status": "SUCCESS",
+                "response": t2_payload.to_string()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mock_cli = write_mock_cli_script(
+            &tmp,
+            "mock-translate-gemini",
+            &format!(
+                "#!/bin/sh\nINPUT=$(cat)\necho hit >> \"{}\"\nsleep 0.30\ncase \"$INPUT\" in\n  *\"{}\"*)\n    cat \"{}\"\n    ;;\n  *)\n    cat \"{}\"\n    ;;\nesac\n",
+                hits_file.display(),
+                ws2_node.id,
+                resp_t2_file.display(),
+                resp_t1_file.display()
+            ),
+        );
+
+        let mut cfg = state.settings_for_ipc();
+        cfg.display_language = Some("zh-CN".to_string());
+        cfg.distiller.enabled = true;
+        cfg.distiller.provider = DistillerProvider::GeminiCli;
+        cfg.distiller.model.clear();
+        cfg.distiller.cli_path = Some(mock_cli.to_string_lossy().to_string());
+        state.update_settings(cfg).await.unwrap();
+
+        // 4. Fire 3 concurrent calls:
+        //    - f1: active topic_1 with target_lang=None (resolves to "zh-CN")
+        //    - f2 (60ms later): explicit topic_1 with "zh_CN.UTF-8" (normalizes to SAME "zh-CN" -> deduped!)
+        //    - f3 (60ms later): explicit topic_2 with "zh-CN" (different topic -> runs concurrently!)
+        let s1 = Arc::clone(&state);
+        let s2 = Arc::clone(&state);
+        let s3 = Arc::clone(&state);
+        let t1_id = topic_1.id.clone();
+        let t2_id = topic_2.id.clone();
+
+        let f1 = tokio::spawn(async move { s1.translate_topic_async(None, None).await });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let f2 = tokio::spawn(async move {
+            s2.translate_topic_async(Some(t1_id), Some("zh_CN.UTF-8".to_string()))
+                .await
+        });
+        let f3 = tokio::spawn(async move {
+            s3.translate_topic_async(Some(t2_id), Some("zh-CN".to_string()))
+                .await
+        });
+
+        let (r1, r2, r3) = tokio::join!(f1, f2, f3);
+        let out1 = r1.unwrap().expect("first translate_topic call should succeed");
+        let err2 = r2
+            .unwrap()
+            .expect_err("duplicate concurrent call on same (topic_1, zh-CN) must be rejected");
+        assert!(
+            err2.contains("already in progress"),
+            "unexpected dedup error: {err2}"
+        );
+        let out3 = r3
+            .unwrap()
+            .expect("concurrent translate_topic on distinct topic_2 should succeed");
+
+        assert_eq!(out1.workspace_id, ws_1.id);
+        assert_eq!(out1.topic_id, topic_1.id);
+        assert_eq!(out1.stats.target_lang, "zh-CN");
+        assert_eq!(out1.stats.translated, 3);
+        assert_eq!(out1.stats.skipped_already_localized, 1);
+        assert_eq!(out1.stats.skipped_errors, 0);
+        assert!(out1.topic_revision.is_some());
+
+        assert_eq!(out3.workspace_id, ws_2.id);
+        assert_eq!(out3.topic_id, topic_2.id);
+        assert_eq!(out3.stats.translated, 1);
+
+        let hit_count = std::fs::read_to_string(&hits_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            hit_count, 2,
+            "expected exactly 2 CLI calls (topic_1 + topic_2, never duplicate topic_1)"
+        );
+
+        // Verify canonical nodes remain 100% immutable while DashboardState serves fresh translations!
+        let dash = state.build_dashboard_state_async().await.unwrap();
+        assert_eq!(dash.display_language, "zh-CN");
+        let graph = dash.graph.as_ref().unwrap();
+        let canonical_locked = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == locked_node.id)
+            .unwrap();
+        assert_eq!(
+            canonical_locked.title,
+            "Human Authority Lock overrides automated agents"
+        );
+        assert_eq!(
+            canonical_locked.verdict_reason.as_deref(),
+            Some("Confirmed by architecture review")
+        );
+
+        assert_eq!(
+            dash.translations
+                .get(&en_prop.id)
+                .map(|t| t.title.as_str()),
+            Some("使用 SQLite WAL 模式支持并发读取")
+        );
+        assert_eq!(
+            dash.translations
+                .get(&locked_node.id)
+                .and_then(|t| t.verdict_reason.as_deref()),
+            Some("经架构评审确认")
+        );
+        assert_eq!(
+            dash.translations
+                .get(&global_rl.id)
+                .map(|t| t.title.as_str()),
+            Some("绝不通过 IPC 泄露原始 API 密钥")
+        );
+        assert_eq!(
+            dash.translations
+                .get(&zh_node.id)
+                .map(|t| t.title.as_str()),
+            Some("构建低延迟本地推理图谱底座")
+        );
+
+        // 5. Re-running translate_topic_async OR background auto-translation when all nodes are
+        //    already cached MUST perform 0 additional CLI invocations!
+        let rerun = state.translate_topic_async(None, None).await.unwrap();
+        assert_eq!(rerun.stats.translated, 0);
+        assert_eq!(rerun.stats.skipped_already_localized, 0);
+        assert!(state
+            .run_background_topic_translation_once(&topic_1.id)
+            .await
+            .is_none());
+        let hit_count_after_cached = std::fs::read_to_string(&hits_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(hit_count_after_cached, 2);
+
+        // 6. Add one new English node to topic_1 and verify background auto-translation:
+        //    - silently no-ops when the shared flight guard is held;
+        //    - translates cleanly once guard is released;
+        //    - silently no-ops when distiller is disabled.
+        let late_node = state
+            .with_store_blocking({
+                let wid = ws_1.id.clone();
+                let tid = topic_1.id.clone();
+                move |s| {
+                    s.create_node(CreateNodeInput::new(
+                        &wid,
+                        &tid,
+                        NodeKind::Gap,
+                        "Pending benchmark on cold start",
+                    ))
+                    .map_err(|e| e.to_string())
+                }
+            })
+            .await
+            .unwrap();
+
+        let late_payload = serde_json::json!({
+            "translations": [
+                {
+                    "id": late_node.id,
+                    "title": "待补充冷启动性能基准测试",
+                    "detail": "",
+                    "verdict_reason": null
+                }
+            ]
+        });
+        std::fs::write(
+            &resp_t1_file,
+            serde_json::json!({
+                "status": "SUCCESS",
+                "response": late_payload.to_string()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        {
+            let _held = state
+                .try_acquire_translation_guard(topic_1.id.clone(), "zh-CN".to_string())
+                .unwrap();
+            assert!(
+                state
+                    .run_background_topic_translation_once(&topic_1.id)
+                    .await
+                    .is_none(),
+                "background auto-translation must silently no-op while flight guard is held"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&hits_file).unwrap().lines().count(),
+            2
+        );
+
+        let bg_outcome = state
+            .run_background_topic_translation_once(&topic_1.id)
+            .await
+            .expect("background auto-translation should translate new untranslated node");
+        assert_eq!(bg_outcome.stats.translated, 1);
+        assert_eq!(bg_outcome.workspace_id, ws_1.id);
+        assert_eq!(bg_outcome.topic_id, topic_1.id);
+        assert_eq!(
+            std::fs::read_to_string(&hits_file).unwrap().lines().count(),
+            3
+        );
+
+        let translations_after_bg = state
+            .list_topic_translations_async(topic_1.id.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            translations_after_bg
+                .get(&late_node.id)
+                .map(|t| t.title.as_str()),
+            Some("待补充冷启动性能基准测试")
+        );
+
+        // Disabled distiller makes background auto-translation silently return None.
+        let mut disabled_cfg = state.settings_for_ipc();
+        disabled_cfg.distiller.enabled = false;
+        state.update_settings(disabled_cfg).await.unwrap();
+        assert!(state
+            .run_background_topic_translation_once(&topic_1.id)
+            .await
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn clear_topic_auto_nodes_preserves_human_locked_and_global_redlines_while_deleting_auto_nodes() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-clear-auto-ws", Some("clear-auto"))
+            .unwrap();
+        let topic_1 = store.create_topic(&ws.id, "Topic 1", "", true).unwrap();
+        let topic_2 = store.create_topic(&ws.id, "Topic 2", "", false).unwrap();
+
+        // 2 unlocked auto nodes in topic_1 + edge + translation (should all be deleted).
+        let auto_1 = match store
+            .upsert_auto_node(AutoNodeInput::new(
+                &ws.id,
+                &topic_1.id,
+                NodeKind::Proposal,
+                "Auto proposal 1",
+                "Generated by distiller",
+            ))
+            .unwrap()
+        {
+            graft_core::AutoUpsertResult::Created { node, .. } => node,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        let auto_2 = match store
+            .upsert_auto_node(AutoNodeInput::new(
+                &ws.id,
+                &topic_1.id,
+                NodeKind::Premise,
+                "Auto premise 2",
+                "Generated by distiller",
+            ))
+            .unwrap()
+        {
+            graft_core::AutoUpsertResult::Created { node, .. } => node,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        store
+            .create_edge(&topic_1.id, &auto_1.id, &auto_2.id, EdgeKind::BasedOn)
+            .unwrap();
+        store
+            .upsert_node_translation(UpsertNodeTranslationInput {
+                node_id: auto_1.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: auto_1.translation_source_hash(),
+                title: "自动方案 1".to_string(),
+                detail: String::new(),
+                verdict_reason: None,
+            })
+            .unwrap();
+
+        // 1 human-locked regular node in topic_1 (MUST be preserved!).
+        let mut human_node_in = CreateNodeInput::new(
+            &ws.id,
+            &topic_1.id,
+            NodeKind::Goal,
+            "Human-authored primary goal",
+        );
+        human_node_in.human_locked = true;
+        human_node_in.verdict_by = Some(VerdictBy::Human);
+        let human_node = store.create_node(human_node_in).unwrap();
+
+        // 1 human-locked global redline in topic_1 (MUST be preserved!).
+        let mut locked_rl_in = CreateNodeInput::new(
+            &ws.id,
+            &topic_1.id,
+            NodeKind::RedLine,
+            "Locked global redline",
+        );
+        locked_rl_in.human_locked = true;
+        locked_rl_in.is_global_redline = true;
+        let locked_rl = store.create_node(locked_rl_in).unwrap();
+
+        // 1 unlocked global redline in topic_1 (MUST ALSO be preserved!).
+        let mut unlocked_rl_in = CreateNodeInput::new(
+            &ws.id,
+            &topic_1.id,
+            NodeKind::RedLine,
+            "Unlocked global redline",
+        );
+        unlocked_rl_in.human_locked = false;
+        unlocked_rl_in.is_global_redline = true;
+        let unlocked_rl = store.create_node(unlocked_rl_in).unwrap();
+
+        // 1 unlocked auto node in topic_2 (different topic -> MUST remain untouched!).
+        let topic_2_auto = match store
+            .upsert_auto_node(AutoNodeInput::new(
+                &ws.id,
+                &topic_2.id,
+                NodeKind::Proposal,
+                "Topic 2 auto proposal",
+                "Belongs to topic 2",
+            ))
+            .unwrap()
+        {
+            graft_core::AutoUpsertResult::Created { node, .. } => node,
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        let rev_before = store.get_topic(&topic_1.id).unwrap().revision;
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws.id.clone()).await.unwrap();
+
+        // Invalid topic_id inputs rejected cleanly.
+        assert!(state
+            .clear_topic_auto_nodes_async(Some("bad\0id".to_string()))
+            .await
+            .is_err());
+        assert!(state
+            .clear_topic_auto_nodes_async(Some("nonexistent-topic".to_string()))
+            .await
+            .is_err());
+
+        // Calling with `None` resolves active workspace's active topic (`topic_1`).
+        let (resolved_ws_id, outcome) = state.clear_topic_auto_nodes_async(None).await.unwrap();
+        assert_eq!(resolved_ws_id, ws.id);
+        assert_eq!(outcome.topic_id, topic_1.id);
+        assert_eq!(outcome.deleted_count, 2);
+        assert_eq!(outcome.preserved_human_locked_count, 2);
+        assert!(outcome.new_revision > rev_before);
+
+        // Verify surviving nodes, cascade-deleted edges/translations, and untouched topic_2.
+        let (t1_nodes, t1_edges, t1_translations, t2_nodes) = state
+            .with_store_blocking({
+                let t1 = topic_1.id.clone();
+                let t2 = topic_2.id.clone();
+                move |s| {
+                    Ok((
+                        s.list_nodes(&t1).map_err(|e| e.to_string())?,
+                        s.list_edges(&t1).map_err(|e| e.to_string())?,
+                        s.list_translations_for_topic(&t1, "zh-CN")
+                            .map_err(|e| e.to_string())?,
+                        s.list_nodes(&t2).map_err(|e| e.to_string())?,
+                    ))
+                }
+            })
+            .await
+            .unwrap();
+
+        let surviving_ids: HashSet<String> = t1_nodes.iter().map(|n| n.id.clone()).collect();
+        assert_eq!(surviving_ids.len(), 3);
+        assert!(surviving_ids.contains(&human_node.id));
+        assert!(surviving_ids.contains(&locked_rl.id));
+        assert!(surviving_ids.contains(&unlocked_rl.id));
+        assert!(!surviving_ids.contains(&auto_1.id));
+        assert!(!surviving_ids.contains(&auto_2.id));
+        assert!(t1_edges.is_empty(), "edges of deleted auto nodes must cascade-delete");
+        assert!(
+            !t1_translations.contains_key(&auto_1.id),
+            "translations of deleted auto nodes must cascade-delete"
+        );
+        assert_eq!(t2_nodes.len(), 1);
+        assert_eq!(t2_nodes[0].id, topic_2_auto.id);
+
+        // Second clear is a safe no-op with deleted_count == 0 and unchanged revision.
+        let (_, second) = state
+            .clear_topic_auto_nodes_async(Some(topic_1.id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(second.deleted_count, 0);
+        assert_eq!(second.preserved_human_locked_count, 2);
+        assert_eq!(second.new_revision, outcome.new_revision);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn translate_topic_r1_rejects_archived_nonexistent_missing_active_and_inactive_distiller() {
+        let tmp = std::env::temp_dir().join(format!("graft-r1-tr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let hits_file = tmp.join("should-never-run.log");
+        let mock_cli = write_mock_cli_script(
+            &tmp,
+            "mock-r1-cli",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\necho hit >> \"{}\"\necho '{{\"status\":\"SUCCESS\",\"response\":\"{{\\\"translations\\\":[]}}\"}}'\n",
+                hits_file.display()
+            ),
+        );
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-r1-tr-ws", Some("r1-tr"))
+            .unwrap();
+        let archived_topic = store
+            .create_topic(&ws.id, "Archived Topic", "", true)
+            .unwrap();
+        store
+            .create_node(CreateNodeInput::new(
+                &ws.id,
+                &archived_topic.id,
+                NodeKind::Goal,
+                "Untranslated archived goal",
+            ))
+            .unwrap();
+        store.archive_topic(&archived_topic.id).unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws.id.clone()).await.unwrap();
+
+        let mut cfg = state.settings_for_ipc();
+        cfg.display_language = Some("zh-CN".to_string());
+        cfg.distiller.enabled = true;
+        cfg.distiller.provider = DistillerProvider::GeminiCli;
+        cfg.distiller.model.clear();
+        cfg.distiller.cli_path = Some(mock_cli.to_string_lossy().to_string());
+        state.update_settings(cfg).await.unwrap();
+
+        // 1. Explicit archived topic MUST be rejected with 0 CLI invocations.
+        let err_archived = state
+            .translate_topic_async(Some(archived_topic.id.clone()), Some("zh-CN".to_string()))
+            .await
+            .unwrap_err();
+        assert!(
+            err_archived.to_ascii_lowercase().contains("archived"),
+            "expected archived error, got: {err_archived}"
+        );
+
+        // 2. Nonexistent topic ID MUST be rejected cleanly with 0 CLI invocations.
+        let err_missing = state
+            .translate_topic_async(Some("does-not-exist".to_string()), Some("zh-CN".to_string()))
+            .await
+            .unwrap_err();
+        assert!(
+            err_missing.to_ascii_lowercase().contains("not found"),
+            "expected not found error, got: {err_missing}"
+        );
+
+        // 3. Workspace with NO active topic (`topic_id: None`) MUST fail cleanly with 0 CLI calls.
+        let err_no_active = state
+            .translate_topic_async(None, Some("zh-CN".to_string()))
+            .await
+            .unwrap_err();
+        assert!(
+            err_no_active.to_ascii_lowercase().contains("no active topic"),
+            "expected no active topic error, got: {err_no_active}"
+        );
+
+        assert!(
+            !hits_file.exists(),
+            "rejected archived/nonexistent/missing-active calls must invoke CLI 0 times"
+        );
+
+        // Now create an active topic so we can verify inactive distiller error paths.
+        let active_topic = state
+            .with_store_blocking({
+                let wid = ws.id.clone();
+                move |s| {
+                    let t = s
+                        .create_topic(&wid, "Active Topic", "", true)
+                        .map_err(|e| e.to_string())?;
+                    s.create_node(CreateNodeInput::new(
+                        &wid,
+                        &t.id,
+                        NodeKind::Goal,
+                        "Active English goal",
+                    ))
+                    .map_err(|e| e.to_string())?;
+                    Ok(t)
+                }
+            })
+            .await
+            .unwrap();
+
+        // 4a. Inactive CLI distiller (binary removed on disk after saving settings).
+        std::fs::remove_file(&mock_cli).unwrap();
+        let err_deleted_bin = state
+            .translate_topic_async(Some(active_topic.id.clone()), Some("zh-CN".to_string()))
+            .await
+            .unwrap_err();
+        assert!(
+            err_deleted_bin.contains("not found") || err_deleted_bin.contains("executable"),
+            "expected inactive CLI error, got: {err_deleted_bin}"
+        );
+
+        // 4b. Inactive cloud distiller (OpenAiCompatible enabled with missing api_key).
+        let mut cloud_no_key = state.settings_for_ipc();
+        cloud_no_key.distiller.enabled = true;
+        cloud_no_key.distiller.provider = DistillerProvider::OpenAiCompatible;
+        cloud_no_key.distiller.cli_path = None;
+        cloud_no_key.distiller.api_key = None;
+        cloud_no_key.distiller.model = "gpt-4o-mini".to_string();
+        state.update_settings(cloud_no_key).await.unwrap();
+
+        let err_no_key = state
+            .translate_topic_async(Some(active_topic.id.clone()), Some("zh-CN".to_string()))
+            .await
+            .unwrap_err();
+        assert!(
+            err_no_key.contains("api_key") || err_no_key.contains("incomplete"),
+            "expected inactive cloud distiller error, got: {err_no_key}"
+        );
+
+        // Verify flight guard was released cleanly after all rejected runs.
+        drop(
+            state
+                .try_acquire_translation_guard(active_topic.id, "zh-CN".to_string())
+                .unwrap(),
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_translation_r1_burst_concurrency_cap_and_shutdown_cancellation() {
+        let tmp = std::env::temp_dir().join(format!("graft-r1-bg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let hits_file = tmp.join("burst-hits.log");
+        let slow_burst_cli = write_mock_cli_script(
+            &tmp,
+            "mock-bg-burst",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\necho hit >> \"{}\"\nsleep 0.35\necho '{{\"status\":\"SUCCESS\",\"response\":\"{{\\\"translations\\\":[]}}\"}}'\n",
+                hits_file.display()
+            ),
+        );
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-r1-bg-ws", Some("r1-bg"))
+            .unwrap();
+        let mut topic_ids = Vec::new();
+        for i in 0..20_usize {
+            let t = store
+                .create_topic(&ws.id, &format!("Topic {i}"), "", i == 0)
+                .unwrap();
+            store
+                .create_node(CreateNodeInput::new(
+                    &ws.id,
+                    &t.id,
+                    NodeKind::Goal,
+                    format!("Untranslated English goal #{i}"),
+                ))
+                .unwrap();
+            topic_ids.push(t.id);
+        }
+
+        let state = Arc::new(AppState::from_store(store));
+        state.set_active_workspace_async(ws.id.clone()).await.unwrap();
+
+        let mut cfg = state.settings_for_ipc();
+        cfg.display_language = Some("zh-CN".to_string());
+        cfg.distiller.enabled = true;
+        cfg.distiller.provider = DistillerProvider::GeminiCli;
+        cfg.distiller.model.clear();
+        cfg.distiller.cli_path = Some(slow_burst_cli.to_string_lossy().to_string());
+        state.update_settings(cfg).await.unwrap();
+
+        // (a) 20 rapid same-topic triggers (`T0` x 20) MUST synchronously dedup to EXACTLY 1
+        //     spawned task (19 rejected in-memory with zero Tokio/blocking tasks spawned)
+        //     and leave the 2nd semaphore permit free for `T1`!
+        let mut same_topic_spawned = 0_usize;
+        for _ in 0..20 {
+            if state.spawn_background_topic_translation_detached(topic_ids[0].clone()) {
+                same_topic_spawned += 1;
+            }
+        }
+        assert_eq!(
+            same_topic_spawned, 1,
+            "20 rapid same-topic triggers must synchronously coalesce to 1 task"
+        );
+
+        // (b) 19 rapid distinct-topic triggers (`T1..T19`) while `T0` holds 1 permit MUST cap
+        //     total concurrent tasks at `MAX_CONCURRENT_BACKGROUND_TRANSLATIONS` (2), allowing
+        //     only `T1` and synchronously rejecting `T2..T19` without blocking!
+        let mut distinct_spawned = 0_usize;
+        for tid in &topic_ids[1..] {
+            if state.spawn_background_topic_translation_detached(tid.clone()) {
+                distinct_spawned += 1;
+            }
+        }
+        assert_eq!(
+            distinct_spawned,
+            MAX_CONCURRENT_BACKGROUND_TRANSLATIONS - 1,
+            "global concurrency cap must strictly bound concurrent background translations to {MAX_CONCURRENT_BACKGROUND_TRANSLATIONS}"
+        );
+
+        // Wait for the 2 in-flight burst tasks to complete naturally and verify at most 2 CLI calls ran.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while state.background_translation_semaphore.available_permits()
+            < MAX_CONCURRENT_BACKGROUND_TRANSLATIONS
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for bounded burst tasks to finish"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let burst_hits = std::fs::read_to_string(&hits_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            burst_hits, MAX_CONCURRENT_BACKGROUND_TRANSLATIONS,
+            "expected exactly {MAX_CONCURRENT_BACKGROUND_TRANSLATIONS} CLI invocations for 20-topic burst, got {burst_hits}"
+        );
+
+        // (c) Shutdown cancellation test: launch a long-running background translation (`sleep 30`),
+        //     wait until the CLI subprocess has started and holds `in_flight_translations`, then
+        //     invoke `shutdown_services().await` and assert prompt cancellation + RAII guard release!
+        let started_marker = tmp.join("long-cli.started");
+        let long_cli = write_mock_cli_script(
+            &tmp,
+            "mock-bg-long-sleep",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\ntouch \"{}\"\nsleep 30\necho '{{\"status\":\"SUCCESS\",\"response\":\"{{\\\"translations\\\":[]}}\"}}'\n",
+                started_marker.display()
+            ),
+        );
+        let mut long_cfg = state.settings_for_ipc();
+        long_cfg.distiller.cli_path = Some(long_cli.to_string_lossy().to_string());
+        state.update_settings(long_cfg).await.unwrap();
+
+        let target_tid = topic_ids[2].clone();
+        assert!(state.spawn_background_topic_translation_detached(target_tid.clone()));
+
+        // Wait until the mock CLI subprocess is actually executing (and holding the flight guard).
+        let start_wait = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !started_marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < start_wait,
+                "long mock CLI did not start in time"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            state
+                .try_acquire_translation_guard(target_tid.clone(), "zh-CN".to_string())
+                .is_err(),
+            "in-flight background translation must hold TranslationFlightGuard while CLI is running"
+        );
+
+        let shutdown_start = tokio::time::Instant::now();
+        state.shutdown_services().await;
+        let shutdown_elapsed = shutdown_start.elapsed();
+        assert!(
+            shutdown_elapsed < Duration::from_secs(2),
+            "shutdown_services must promptly cancel in-flight 30s background translation, took {shutdown_elapsed:?}"
+        );
+
+        // Flight guard, bg key guard, semaphore permits, and tracked task handles MUST all be released!
+        drop(
+            state
+                .try_acquire_translation_guard(target_tid.clone(), "zh-CN".to_string())
+                .unwrap(),
+        );
+        assert_eq!(
+            state.background_translation_semaphore.available_permits(),
+            MAX_CONCURRENT_BACKGROUND_TRANSLATIONS
+        );
+        assert!(
+            state
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        // No new background tasks can spawn after shutdown.
+        assert!(!state.spawn_background_topic_translation_detached(topic_ids[3].clone()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_translate_topic_r2_shutdown_cancels_kills_cli_child_releases_guard_and_rejects_after_shutdown() {
+        let tmp = std::env::temp_dir().join(format!("graft-r2-manual-sd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let pid_file = tmp.join("manual-cli.pid");
+        let started_marker = tmp.join("manual-cli.started");
+        let mock_cli = write_mock_cli_script(
+            &tmp,
+            "mock-manual-long-cli",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\necho $$ > \"{}\"\ntouch \"{}\"\nexec sleep 30\n",
+                pid_file.display(),
+                started_marker.display()
+            ),
+        );
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-r2-manual-sd-ws", Some("r2-manual-sd"))
+            .unwrap();
+        let topic = store.create_topic(&ws.id, "Manual Shutdown Topic", "", true).unwrap();
+        store
+            .create_node(CreateNodeInput::new(
+                &ws.id,
+                &topic.id,
+                NodeKind::Goal,
+                "Translate me before quit",
+            ))
+            .unwrap();
+
+        let state = Arc::new(AppState::from_store(store));
+        state.set_active_workspace_async(ws.id.clone()).await.unwrap();
+
+        let mut cfg = state.settings_for_ipc();
+        cfg.display_language = Some("zh-CN".to_string());
+        cfg.distiller.enabled = true;
+        cfg.distiller.provider = DistillerProvider::GeminiCli;
+        cfg.distiller.model.clear();
+        cfg.distiller.cli_path = Some(mock_cli.to_string_lossy().to_string());
+        state.update_settings(cfg).await.unwrap();
+
+        // 1. Launch manual `translate_topic_async` in a concurrent task.
+        let state_for_manual = Arc::clone(&state);
+        let tid_for_manual = topic.id.clone();
+        let manual_task = tokio::spawn(async move {
+            state_for_manual
+                .translate_topic_async(Some(tid_for_manual), Some("zh-CN".to_string()))
+                .await
+        });
+
+        // Wait until the CLI child has started and written its PID.
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !started_marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "manual mock CLI did not start in time"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let pid_str = std::fs::read_to_string(&pid_file)
+            .expect("PID file must exist")
+            .trim()
+            .to_string();
+        assert!(!pid_str.is_empty());
+
+        // Confirm child process is alive and flight guard is currently held.
+        let alive_before = std::process::Command::new("kill")
+            .args(["-0", &pid_str])
+            .status()
+            .unwrap()
+            .success();
+        assert!(alive_before, "CLI child PID {pid_str} must be alive before shutdown");
+        assert!(
+            state
+                .try_acquire_translation_guard(topic.id.clone(), "zh-CN".to_string())
+                .is_err(),
+            "in-flight manual translation must hold TranslationFlightGuard"
+        );
+
+        // 2. Call `shutdown_services().await`: MUST promptly cancel manual translation,
+        //    kill the CLI child process, and release TranslationFlightGuard before returning!
+        let shutdown_start = tokio::time::Instant::now();
+        state.shutdown_services().await;
+        let shutdown_elapsed = shutdown_start.elapsed();
+        assert!(
+            shutdown_elapsed < Duration::from_secs(2),
+            "shutdown_services must promptly cancel 30s manual translation, took {shutdown_elapsed:?}"
+        );
+
+        let manual_err = manual_task
+            .await
+            .unwrap()
+            .expect_err("manual translate_topic_async must return cancellation error on shutdown");
+        assert!(
+            manual_err.to_ascii_lowercase().contains("shutting down"),
+            "expected shutdown error, got: {manual_err}"
+        );
+
+        // Flight guard MUST already be released the moment `shutdown_services()` returns.
+        drop(
+            state
+                .try_acquire_translation_guard(topic.id.clone(), "zh-CN".to_string())
+                .unwrap(),
+        );
+
+        // CLI child PID MUST be dead (reaped after `kill_on_drop(true)`).
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let still_alive = std::process::Command::new("kill")
+                .args(["-0", &pid_str])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !still_alive {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < kill_deadline,
+                "CLI child PID {pid_str} remained alive after shutdown_services!"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 3. New manual `translate_topic_async` calls AFTER shutdown MUST fail fast without spawning CLI!
+        let _ = std::fs::remove_file(&started_marker);
+        let post_err = state
+            .translate_topic_async(Some(topic.id.clone()), Some("zh-CN".to_string()))
+            .await
+            .unwrap_err();
+        assert!(
+            post_err.to_ascii_lowercase().contains("shutting down"),
+            "expected post-shutdown rejection, got: {post_err}"
+        );
+        assert!(
+            !started_marker.exists(),
+            "post-shutdown translate_topic_async must never spawn CLI"
+        );
+
+        // 4. Also verify `begin_shutdown()` alone immediately rejects new manual translations.
+        let store2 = GraftStore::open_in_memory().unwrap();
+        let state2 = AppState::from_store(store2);
+        assert!(state2.begin_shutdown());
+        let after_begin_err = state2
+            .translate_topic_async(Some("any-topic".to_string()), Some("zh-CN".to_string()))
+            .await
+            .unwrap_err();
+        assert!(after_begin_err.to_ascii_lowercase().contains("shutting down"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn clear_topic_auto_nodes_r2_rejects_archived_topic_without_mutating_graph_or_revision() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-r2-clear-arch", Some("r2-clear-arch"))
+            .unwrap();
+        let topic = store.create_topic(&ws.id, "To Archive", "", true).unwrap();
+
+        let auto_1 = match store
+            .upsert_auto_node(AutoNodeInput::new(
+                &ws.id,
+                &topic.id,
+                NodeKind::Proposal,
+                "Archived auto proposal",
+                "Should stay untouched",
+            ))
+            .unwrap()
+        {
+            graft_core::AutoUpsertResult::Created { node, .. } => node,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        let auto_2 = match store
+            .upsert_auto_node(AutoNodeInput::new(
+                &ws.id,
+                &topic.id,
+                NodeKind::Premise,
+                "Archived auto premise",
+                "Should stay untouched",
+            ))
+            .unwrap()
+        {
+            graft_core::AutoUpsertResult::Created { node, .. } => node,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        store
+            .create_edge(&topic.id, &auto_1.id, &auto_2.id, EdgeKind::BasedOn)
+            .unwrap();
+        store
+            .upsert_node_translation(UpsertNodeTranslationInput {
+                node_id: auto_1.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: auto_1.translation_source_hash(),
+                title: "已归档自动方案".to_string(),
+                detail: String::new(),
+                verdict_reason: None,
+            })
+            .unwrap();
+
+        let archived = store.archive_topic(&topic.id).unwrap();
+        let rev_archived = archived.revision;
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws.id.clone()).await.unwrap();
+
+        let err = state
+            .clear_topic_auto_nodes_async(Some(topic.id.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("archived"),
+            "expected archived topic rejection, got: {err}"
+        );
+
+        let (nodes, edges, translations, topic_after) = state
+            .with_store_blocking({
+                let tid = topic.id.clone();
+                move |s| {
+                    Ok((
+                        s.list_nodes(&tid).map_err(|e| e.to_string())?,
+                        s.list_edges(&tid).map_err(|e| e.to_string())?,
+                        s.list_translations_for_topic(&tid, "zh-CN")
+                            .map_err(|e| e.to_string())?,
+                        s.get_topic(&tid).map_err(|e| e.to_string())?,
+                    ))
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(nodes.len(), 2, "archived topic nodes must remain untouched");
+        assert_eq!(edges.len(), 1, "archived topic edges must remain untouched");
+        assert_eq!(
+            translations.len(),
+            1,
+            "archived topic translations must remain untouched"
+        );
+        assert_eq!(
+            topic_after.revision, rev_archived,
+            "archived topic revision must remain unchanged"
+        );
     }
 }

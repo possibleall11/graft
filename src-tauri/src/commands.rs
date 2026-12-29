@@ -5,14 +5,16 @@
 //! I/O to `tokio::task::spawn_blocking` so neither the macOS AppKit main thread nor
 //! Tokio async worker threads ever stall.
 
+use std::collections::HashMap;
+
 use graft_core::config_bridge::ConfigWriteResult;
 use graft_core::{
-    AcceptOutcome, CausalChain, CompiledBrief, CreateNodeInput, Edge, EdgeKind, ExportResult,
-    Node, NodeKind, NodeStatus, RedlineMatch, RejectionOutcome, ToolKind, Topic, TopicGraph,
-    UpdateNodeInput, VerdictBy, Workspace,
+    AcceptOutcome, CausalChain, ClearAutoNodesOutcome, CompiledBrief, CreateNodeInput, Edge,
+    EdgeKind, ExportResult, Node, NodeKind, NodeStatus, NodeTranslation, RedlineMatch,
+    RejectionOutcome, ToolKind, Topic, TopicGraph, UpdateNodeInput, VerdictBy, Workspace,
 };
 use graft_proxy::SawtoothConfig;
-use graft_watcher::CliDistillerStatus;
+use graft_watcher::{CliDistillerStatus, TranslateStats};
 use serde::{Deserialize, Deserializer, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tracing::warn;
@@ -830,10 +832,69 @@ pub async fn update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let saved = state.update_settings(settings).await?;
-    let redacted = saved.redacted_for_ipc();
+    let outcome = state.update_settings_with_meta(settings).await?;
+    let redacted = outcome.settings.redacted_for_ipc();
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &redacted);
+
+    if outcome.display_language_changed && outcome.settings.distiller.enabled {
+        state.spawn_background_active_topic_translation(app.clone());
+    }
+
     Ok(redacted)
+}
+
+// =============================================================================
+// Display Translation Layer & Safe Auto-Node Cleanup
+// =============================================================================
+
+#[tauri::command]
+pub async fn translate_topic_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    topic_id: Option<String>,
+    target_lang: Option<String>,
+) -> Result<TranslateStats, String> {
+    let outcome = state.translate_topic_async(topic_id, target_lang).await?;
+    if outcome.stats.translated > 0 && !state.is_quitting() {
+        state.emit_graph_updated(
+            &app,
+            Some(outcome.workspace_id),
+            Some(outcome.topic_id),
+            outcome.topic_revision,
+            "translated",
+        );
+    }
+    Ok(outcome.stats)
+}
+
+#[tauri::command]
+pub async fn clear_topic_auto_nodes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    topic_id: Option<String>,
+) -> Result<ClearAutoNodesOutcome, String> {
+    let (workspace_id, outcome) = state.clear_topic_auto_nodes_async(topic_id).await?;
+    if outcome.deleted_count > 0 && !state.is_quitting() {
+        state.emit_graph_updated(
+            &app,
+            Some(workspace_id),
+            Some(outcome.topic_id.clone()),
+            Some(outcome.new_revision),
+            "cleared_auto_nodes",
+        );
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+pub async fn list_topic_translations(
+    state: State<'_, AppState>,
+    topic_id: String,
+    target_lang: Option<String>,
+) -> Result<HashMap<String, NodeTranslation>, String> {
+    state
+        .list_topic_translations_async(topic_id, target_lang)
+        .await
 }
 
 // =============================================================================
@@ -864,6 +925,7 @@ pub async fn distill_session_now(
         if let Err(err) = app.emit(EVENT_DISTILL_COMPLETED, &ev) {
             warn!(error = %err, "failed to emit graft://distill-completed");
         }
+        let topic_id_for_bg = ev.topic_id.clone();
         state.emit_graph_updated(
             &app,
             Some(ev.workspace_id),
@@ -871,6 +933,7 @@ pub async fn distill_session_now(
             outcome.topic_revision,
             "backfill_distill",
         );
+        state.spawn_background_topic_translation(app.clone(), topic_id_for_bg);
     }
 
     Ok(outcome.result)
@@ -1009,6 +1072,38 @@ mod tests {
         assert_eq!(dashboard.topics.len(), 1);
         assert_eq!(dashboard.graph.as_ref().unwrap().nodes.len(), 1);
         assert_eq!(dashboard.cli_distillers.len(), 2);
+        assert!(!dashboard.display_language.is_empty());
+        assert!(dashboard.translations.is_empty());
+
+        let dash_json = serde_json::to_value(&dashboard).unwrap();
+        assert!(dash_json["display_language"].is_string());
+        assert!(dash_json["translations"].is_object());
+        assert!(dash_json["settings"]["display_language"].is_null());
+
+        // Verify TranslateStats and ClearAutoNodesOutcome IPC serialization matches snake_case.
+        let sample_translate = TranslateStats {
+            translated: 3,
+            skipped_already_localized: 1,
+            skipped_errors: 0,
+            target_lang: "zh-CN".to_string(),
+        };
+        let tr_json = serde_json::to_value(&sample_translate).unwrap();
+        assert_eq!(tr_json["translated"], 3);
+        assert_eq!(tr_json["skipped_already_localized"], 1);
+        assert_eq!(tr_json["skipped_errors"], 0);
+        assert_eq!(tr_json["target_lang"], "zh-CN");
+
+        let sample_clear = ClearAutoNodesOutcome {
+            topic_id: resolved_topic.clone(),
+            deleted_count: 2,
+            preserved_human_locked_count: 1,
+            new_revision: 5,
+        };
+        let clear_json = serde_json::to_value(&sample_clear).unwrap();
+        assert_eq!(clear_json["topic_id"], resolved_topic);
+        assert_eq!(clear_json["deleted_count"], 2);
+        assert_eq!(clear_json["preserved_human_locked_count"], 1);
+        assert_eq!(clear_json["new_revision"], 5);
 
         // Verify DistillBackfillResult IPC serialization matches snake_case contract.
         let sample_result = DistillBackfillResult {
