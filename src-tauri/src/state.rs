@@ -5,13 +5,15 @@
 //! 1. `settings_update_lock` (`tokio::sync::Mutex`)
 //! 2. `proxy_handle` (`tokio::sync::Mutex`)
 //! 3. `watcher` (`tokio::sync::Mutex`)
-//! 4. Short non-blocking `std::sync::RwLock`s (`settings`, `active_workspace_id`, `last_workspace_sync_at`)
+//! 4. Short non-blocking `std::sync::RwLock`s / leaf `Mutex`s (`settings`, `active_workspace_id`,
+//!    `last_workspace_sync_at`, `in_flight_backfills`) — NEVER held across `.await` or nested with `store`
 //! 5. `store` (`std::sync::Mutex<GraftStore>`) — NEVER held across `.await`; always accessed
 //!    via `with_store_blocking` (`tokio::task::spawn_blocking`) from async/UI paths.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -28,9 +30,11 @@ use graft_proxy::{
     DEFAULT_ANTHROPIC_UPSTREAM_BASE_URL, DEFAULT_OPENAI_UPSTREAM_BASE_URL, MAX_REQUEST_BODY_BYTES,
 };
 use graft_watcher::{
-    compute_session_status, default_watch_roots, infer_context_limit, load_session_meta,
-    AgentSource, DistillerConfig, SessionHealthStatus, SessionSnapshot, SessionWatcher,
-    WatcherConfig, WatcherEvent, DEFAULT_BLOAT_THRESHOLD,
+    compute_session_status, default_watch_roots, detect_local_cli_distillers,
+    distill_session_backfill, infer_context_limit, load_session_meta, AgentSource,
+    CliDistillerStatus, DistillApplyStats, DistillCompletedEvent, Distiller, DistillerConfig,
+    DistillerProvider, SessionHealthStatus, SessionSnapshot, SessionWatcher, WatcherConfig,
+    WatcherEvent, DEFAULT_BLOAT_THRESHOLD,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -67,6 +71,9 @@ pub const EVENT_SETTINGS_UPDATED: &str = "graft://settings-updated";
 
 /// Default local loopback port for `graft-proxy`.
 pub const DEFAULT_PROXY_PORT: u16 = 7788;
+
+/// Default maximum recent turns distilled by 1-click session backfill (`distill_session_now`).
+pub const DEFAULT_BACKFILL_MAX_TURNS: usize = 24;
 
 /// Redacted sentinel returned over IPC & events instead of raw `distiller.api_key`.
 pub const REDACTED_SECRET_SENTINEL: &str = "[REDACTED]";
@@ -202,9 +209,41 @@ impl AppSettings {
         self.custom_anthropic_upstream_url =
             normalize_optional_upstream_url(self.custom_anthropic_upstream_url, self.proxy_port)?;
 
-        // Normalize distiller secret & URL fields cleanly.
+        // Normalize distiller secret, CLI binary path, model, & URL fields cleanly.
+        if self.distiller.base_url.contains('\0') {
+            return Err("distiller.base_url must not contain NUL bytes".to_string());
+        }
+        if self.distiller.base_url.chars().any(|c| c.is_control()) {
+            return Err("distiller.base_url must not contain control characters".to_string());
+        }
         self.distiller.base_url = self.distiller.base_url.trim().to_string();
+        if !self.distiller.base_url.is_empty() && !is_http_or_https_url(&self.distiller.base_url) {
+            return Err(
+                "distiller.base_url must be empty or start with `http://` or `https://`"
+                    .to_string(),
+            );
+        }
+        if self.distiller.model.contains('\0') {
+            return Err("distiller.model must not contain NUL bytes".to_string());
+        }
+        if self.distiller.model.chars().any(|c| c.is_control()) {
+            return Err("distiller.model must not contain control characters".to_string());
+        }
         self.distiller.model = self.distiller.model.trim().to_string();
+        if self.distiller.provider.is_cli()
+            && !self.distiller.model.is_empty()
+            && (self.distiller.model.starts_with('-')
+                || self.distiller.model.chars().any(|c| c.is_whitespace()))
+        {
+            return Err(
+                "distiller.model for CLI providers must not start with '-' or contain whitespace"
+                    .to_string(),
+            );
+        }
+        self.distiller.cli_path = match self.distiller.cli_path {
+            Some(raw) => normalize_distiller_cli_path_syntax(&raw)?,
+            None => None,
+        };
         self.distiller.api_key = self
             .distiller
             .api_key
@@ -249,7 +288,7 @@ pub struct SessionView {
 }
 
 /// Unified dashboard hydration payload returned by `get_dashboard_state()`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DashboardState {
     pub workspaces: Vec<Workspace>,
     pub active_workspace_id: Option<String>,
@@ -262,6 +301,57 @@ pub struct DashboardState {
     pub sawtooth_config: SawtoothConfig,
     pub settings: AppSettings,
     pub accessibility_granted: bool,
+    pub cli_distillers: Vec<CliDistillerStatus>,
+}
+
+/// Result payload returned by the `distill_session_now` 1-click backfill IPC command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistillBackfillResult {
+    pub workspace_id: String,
+    pub topic_id: String,
+    pub log_path: String,
+    pub applied: bool,
+    pub stats: DistillApplyStats,
+    pub message: String,
+}
+
+/// Complete outcome of executing a 1-click session backfill, including event payloads
+/// ready for Tauri broadcast to both `"main"` and `"pill"` windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillExecutionOutcome {
+    pub result: DistillBackfillResult,
+    pub completed_event: Option<DistillCompletedEvent>,
+    pub topic_revision: Option<i64>,
+}
+
+/// Construct smart first-run default `AppSettings` when no settings exist yet in SQLite.
+///
+/// Selection priority:
+/// 1. `DistillerProvider::GeminiCli` when installed (`enabled = true`, `model = ""`, `cli_path = binary_path`)
+/// 2. `DistillerProvider::AgyCli` when installed (`enabled = true`, `model = ""`, `cli_path = binary_path`)
+/// 3. Safe zero-error fallback (`enabled = false`) when neither CLI is installed.
+pub fn resolve_first_run_settings(detected_clis: &[CliDistillerStatus]) -> AppSettings {
+    let mut settings = AppSettings::default();
+    let preferred = detected_clis
+        .iter()
+        .find(|cli| cli.provider == DistillerProvider::GeminiCli && cli.installed)
+        .or_else(|| {
+            detected_clis
+                .iter()
+                .find(|cli| cli.provider == DistillerProvider::AgyCli && cli.installed)
+        });
+
+    if let Some(cli) = preferred {
+        settings.distiller.enabled = true;
+        settings.distiller.provider = cli.provider;
+        settings.distiller.model.clear();
+        settings.distiller.cli_path = cli
+            .binary_path
+            .as_deref()
+            .and_then(|p| normalize_distiller_cli_path_syntax(p).ok().flatten());
+    }
+
+    settings
 }
 
 /// Payload emitted over `graft://graph-updated` so both `"main"` and `"pill"` refresh cleanly.
@@ -406,6 +496,20 @@ pub fn resolve_initial_sawtooth_config(
     cfg.sanitized()
 }
 
+/// RAII guard tracking an in-flight `(canonical_log_path, topic_id)` backfill distillation
+/// so rapid double-clicks never spawn duplicate CLI processes for the same session/topic.
+pub(crate) struct BackfillFlightGuard {
+    in_flight: Arc<Mutex<HashSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl Drop for BackfillFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
 /// Shared Tauri-managed application state coordinating SQLite storage, persisted settings,
 /// `SessionWatcher`, `ProxyServer`, and graceful lifecycle shutdown.
 pub struct AppState {
@@ -414,6 +518,7 @@ pub struct AppState {
     settings: RwLock<AppSettings>,
     active_workspace_id: RwLock<Option<String>>,
     last_workspace_sync_at: RwLock<Option<DateTime<Utc>>>,
+    in_flight_backfills: Arc<Mutex<HashSet<(String, String)>>>,
     watcher: AsyncMutex<Option<SessionWatcher>>,
     proxy_handle: AsyncMutex<Option<ProxyHandle>>,
     proxy_telemetry: Arc<ProxyTelemetryState>,
@@ -423,28 +528,57 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Initialize `AppState` using `open_store_from_env()` and real Codex upstream detection.
+    /// Initialize `AppState` using `open_store_from_env()`, real Codex upstream detection,
+    /// and smart first-run local CLI distiller detection when no saved settings exist yet.
     pub fn new() -> anyhow::Result<Self> {
         let store = open_store_from_env()?;
         let detected_codex = detect_default_codex_upstream().ok();
-        Ok(Self::from_store_with_codex(store, detected_codex))
+        Ok(Self::from_store_with_detectors(
+            store,
+            detected_codex,
+            detect_local_cli_distillers,
+        ))
     }
 
-    /// Initialize `AppState` over a caller-supplied `GraftStore` (ideal for in-memory tests).
+    /// Initialize `AppState` over a caller-supplied `GraftStore` (hermetic for in-memory tests).
     pub fn from_store(store: GraftStore) -> Self {
-        Self::from_store_with_codex(store, None)
+        Self::from_store_with_detectors(store, None, Vec::new)
     }
 
-    fn from_store_with_codex(
+    /// Initialize `AppState` over a caller-supplied `GraftStore` with a custom CLI detector
+    /// closure (invoked ONLY on first run when `KV_SETTINGS_KEY` is absent in SQLite).
+    pub fn from_store_with_cli_detector<F>(store: GraftStore, detect_clis: F) -> Self
+    where
+        F: FnOnce() -> Vec<CliDistillerStatus>,
+    {
+        Self::from_store_with_detectors(store, None, detect_clis)
+    }
+
+    fn from_store_with_detectors<F>(
         store: GraftStore,
         detected_codex: Option<CodexUpstreamInfo>,
-    ) -> Self {
-        let settings = store
-            .get_setting_json::<AppSettings>(KV_SETTINGS_KEY)
-            .ok()
-            .flatten()
-            .and_then(|s| s.validate_and_normalize().ok())
-            .unwrap_or_default();
+        detect_clis: F,
+    ) -> Self
+    where
+        F: FnOnce() -> Vec<CliDistillerStatus>,
+    {
+        let settings = match store.get_setting(KV_SETTINGS_KEY) {
+            Ok(None) => {
+                let detected_clis = detect_clis();
+                resolve_first_run_settings(&detected_clis)
+            }
+            Ok(Some(raw)) => serde_json::from_str::<AppSettings>(&raw)
+                .ok()
+                .and_then(|s| s.validate_and_normalize().ok())
+                .unwrap_or_default(),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to read persisted AppSettings from SQLite; falling back to defaults"
+                );
+                AppSettings::default()
+            }
+        };
 
         let saved_sawtooth = store
             .get_setting_json::<SawtoothConfig>(KV_SAWTOOTH_KEY)
@@ -473,6 +607,7 @@ impl AppState {
             settings: RwLock::new(settings),
             active_workspace_id: RwLock::new(active_workspace_id),
             last_workspace_sync_at: RwLock::new(None),
+            in_flight_backfills: Arc::new(Mutex::new(HashSet::new())),
             watcher: AsyncMutex::new(None),
             proxy_handle: AsyncMutex::new(None),
             proxy_telemetry,
@@ -709,7 +844,8 @@ impl AppState {
         .await
     }
 
-    /// Build the full hydrated `DashboardState` (with redacted `settings`) off the main thread.
+    /// Build the full hydrated `DashboardState` (with redacted `settings` and off-thread
+    /// local CLI distiller detection) without blocking the AppKit main thread or Tokio workers.
     pub async fn build_dashboard_state_async(&self) -> Result<DashboardState, String> {
         let settings = self.settings();
         let bloat_threshold = settings.bloat_threshold;
@@ -719,11 +855,15 @@ impl AppState {
         let sawtooth_config = self.proxy_telemetry.config();
         let accessibility_granted = is_accessibility_trusted();
 
+        let db_fut = self.with_store_blocking(move |store| {
+            load_dashboard_from_store(store, preferred_ws_id, bloat_threshold)
+        });
+        let cli_fut = tokio::task::spawn_blocking(detect_local_cli_distillers);
+        let (db_res, cli_res) = tokio::join!(db_fut, cli_fut);
+
         let (workspaces, active_workspace_id, topics, active_topic_id, graph, global_redlines, sessions) =
-            self.with_store_blocking(move |store| {
-                load_dashboard_from_store(store, preferred_ws_id, bloat_threshold)
-            })
-            .await?;
+            db_res?;
+        let cli_distillers = cli_res.unwrap_or_default();
 
         Ok(DashboardState {
             workspaces,
@@ -737,7 +877,181 @@ impl AppState {
             sawtooth_config,
             settings: redacted_settings,
             accessibility_granted,
+            cli_distillers,
         })
+    }
+
+    /// Acquire a per-`(canonical_log_path, topic_id)` in-flight guard so concurrent rapid
+    /// clicks cannot spawn duplicate CLI processes for the exact same session and topic.
+    pub(crate) fn try_acquire_backfill_guard(
+        &self,
+        canonical_log_path: String,
+        topic_id: String,
+    ) -> Result<BackfillFlightGuard, String> {
+        let key = (canonical_log_path, topic_id);
+        let mut guard = self
+            .in_flight_backfills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(key.clone()) {
+            return Err(
+                "a distillation backfill is already in progress for this session and topic"
+                    .to_string(),
+            );
+        }
+        Ok(BackfillFlightGuard {
+            in_flight: Arc::clone(&self.in_flight_backfills),
+            key,
+        })
+    }
+
+    /// Execute a 1-click session backfill distillation against the active distiller backend
+    /// (headless CLI or configured HTTP provider), with per-`(log_path, topic_id)` in-flight
+    /// deduplication and strict workspace/topic/Human-Authority-Lock enforcement.
+    pub async fn distill_session_backfill_async(
+        &self,
+        log_path: Option<String>,
+        workspace_id: Option<String>,
+        topic_id: Option<String>,
+        max_turns: Option<usize>,
+    ) -> Result<BackfillExecutionOutcome, String> {
+        // 1. Validate distiller configuration BEFORE touching SQLite or spawning anything.
+        let distiller_cfg = self.settings().distiller;
+        if !distiller_cfg.enabled {
+            return Err(
+                "Distiller is disabled. Enable Gemini CLI, Antigravity CLI, or an API provider in Settings first."
+                    .to_string(),
+            );
+        }
+
+        let cfg_for_init = distiller_cfg.clone();
+        let (is_active, maybe_distiller) = tokio::task::spawn_blocking(move || {
+            if !cfg_for_init.is_active() {
+                return (false, None);
+            }
+            (true, Some(Distiller::new(cfg_for_init)))
+        })
+        .await
+        .map_err(|e| format!("failed to validate distiller configuration: {e}"))?;
+        if !is_active {
+            return Err(describe_inactive_distiller_error(&distiller_cfg));
+        }
+        let distiller = maybe_distiller
+            .ok_or_else(|| "distiller client was not initialized".to_string())?
+            .map_err(|e| format!("failed to initialize distiller client: {e}"))?;
+
+        // 2. Validate caller input strings before hitting SQLite or filesystem.
+        let validated_log_path = match log_path {
+            Some(raw) => Some(validate_explicit_log_path(&raw)?),
+            None => None,
+        };
+        let explicit_ws = normalize_optional_id_arg("workspace_id", workspace_id)?;
+        let explicit_topic = normalize_optional_id_arg("topic_id", topic_id)?;
+
+        // 3. Resolve target session, AgentSource, canonical transcript path, and (workspace_id, topic_id).
+        let current_active_ws = self.active_workspace_id();
+        let target = self
+            .with_store_blocking(move |store| {
+                resolve_backfill_target_in_store(
+                    store,
+                    current_active_ws,
+                    validated_log_path.as_deref(),
+                    explicit_ws.as_deref(),
+                    explicit_topic.as_deref(),
+                )
+            })
+            .await?;
+
+        // 4. Deduplicate concurrent calls targeting the exact same `(canonical_log_path, topic_id)`.
+        let _flight_guard = self.try_acquire_backfill_guard(
+            target.canonical_log_path.clone(),
+            target.topic_id.clone(),
+        )?;
+
+        // 5. Run backfill distillation using `graft_watcher::distill_session_backfill`.
+        let turns_limit = max_turns.unwrap_or(DEFAULT_BACKFILL_MAX_TURNS);
+
+        let maybe_stats = distill_session_backfill(
+            self.store_arc(),
+            &distiller,
+            Path::new(&target.canonical_log_path),
+            target.source,
+            &target.workspace_id,
+            &target.topic_id,
+            turns_limit,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        match maybe_stats {
+            Some(stats) => {
+                let tid_for_rev = target.topic_id.clone();
+                let topic_revision = self
+                    .with_store_blocking(move |store| {
+                        store
+                            .get_topic(&tid_for_rev)
+                            .map(|t| t.revision)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .ok();
+
+                let message = format_backfill_success_message(&stats);
+                let completed_event = DistillCompletedEvent {
+                    workspace_id: target.workspace_id.clone(),
+                    topic_id: target.topic_id.clone(),
+                    source: target.source,
+                    log_path: target.display_log_path.clone(),
+                    external_session_id: target.external_session_id,
+                    stats: stats.clone(),
+                };
+                Ok(BackfillExecutionOutcome {
+                    result: DistillBackfillResult {
+                        workspace_id: target.workspace_id,
+                        topic_id: target.topic_id,
+                        log_path: target.display_log_path,
+                        applied: true,
+                        stats,
+                        message,
+                    },
+                    completed_event: Some(completed_event),
+                    topic_revision,
+                })
+            }
+            None => {
+                let tid_for_status = target.topic_id.clone();
+                let is_archived = self
+                    .with_store_blocking(move |store| {
+                        Ok(store
+                            .get_topic(&tid_for_status)
+                            .ok()
+                            .is_some_and(|t| t.status == TopicStatus::Archived))
+                    })
+                    .await
+                    .unwrap_or(false);
+
+                let message = if is_archived {
+                    "Target topic is archived; switch to an active topic before distilling."
+                        .to_string()
+                } else {
+                    "Skipped backfill: transcript is an internal Graft distillation log or its target topic is no longer active."
+                        .to_string()
+                };
+
+                Ok(BackfillExecutionOutcome {
+                    result: DistillBackfillResult {
+                        workspace_id: target.workspace_id,
+                        topic_id: target.topic_id,
+                        log_path: target.display_log_path,
+                        applied: false,
+                        stats: DistillApplyStats::default(),
+                        message,
+                    },
+                    completed_event: None,
+                    topic_revision: None,
+                })
+            }
+        }
     }
 
     /// Snapshot live proxy status off-thread (detecting Codex upstream via `spawn_blocking`).
@@ -921,6 +1235,24 @@ impl AppState {
         }
         let clean = incoming.validate_and_normalize()?;
 
+        // Validate newly configured or activated effective CLI path on disk off-thread
+        // (checking `effective_cli_path()` as defense-in-depth, following valid symlinks and
+        // verifying regular executable file), while keeping unrelated setting saves graceful
+        // if a previously saved binary was later removed.
+        if let Some(effective_cli) = clean.distiller.effective_cli_path() {
+            let cli_path_changed =
+                clean.distiller.effective_cli_path() != prev.distiller.effective_cli_path();
+            let activating_cli_provider = clean.distiller.enabled
+                && clean.distiller.provider.is_cli()
+                && (!prev.distiller.enabled || prev.distiller.provider != clean.distiller.provider);
+            if cli_path_changed || activating_cli_provider {
+                let path_to_check = effective_cli.to_string();
+                tokio::task::spawn_blocking(move || validate_cli_binary_on_disk(&path_to_check))
+                    .await
+                    .map_err(|e| format!("failed to validate distiller.cli_path: {e}"))??;
+            }
+        }
+
         // Compute effective SawtoothConfig before mutating anything on disk or in memory.
         let mut next_sawtooth = self.proxy_telemetry.config();
         let mut sawtooth_changed = false;
@@ -1072,6 +1404,7 @@ impl AppState {
             bloat_threshold = clean.bloat_threshold,
             distiller_enabled = clean.distiller.enabled,
             distiller_provider = ?clean.distiller.provider,
+            distiller_cli_path = clean.distiller.cli_path.as_deref(),
             has_distiller_api_key = clean.has_distiller_api_key(),
             "updated Graft AppSettings"
         );
@@ -1396,6 +1729,489 @@ fn load_dashboard_from_store(
     ))
 }
 
+struct ResolvedBackfillTarget {
+    workspace_id: String,
+    topic_id: String,
+    display_log_path: String,
+    canonical_log_path: String,
+    source: AgentSource,
+    external_session_id: Option<String>,
+}
+
+fn is_http_or_https_url(raw: &str) -> bool {
+    raw.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || raw
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+/// Purely syntactic validation & normalization for `distiller.cli_path` (no disk I/O so
+/// startup never wipes persisted settings if a previously valid binary is later moved/deleted).
+fn normalize_distiller_cli_path_syntax(raw: &str) -> Result<Option<String>, String> {
+    if raw.contains('\0') {
+        return Err("distiller.cli_path must not contain NUL bytes".to_string());
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("distiller.cli_path must not contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if is_http_or_https_url(trimmed) {
+        return Err(
+            "distiller.cli_path must be a local executable path, not an HTTP(S) URL".to_string(),
+        );
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let rest_path = Path::new(rest);
+        if rest.is_empty()
+            || rest_path.is_absolute()
+            || rest_path.components().next().is_none()
+            || rest_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::RootDir | Component::Prefix(_) | Component::ParentDir
+                )
+            })
+        {
+            return Err(
+                "distiller.cli_path must be an absolute path or clean `~/` home-relative path without `..`"
+                    .to_string(),
+            );
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(
+            "distiller.cli_path must be an absolute path or `~/` home-relative path".to_string(),
+        );
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(
+            "distiller.cli_path must not contain parent directory (`..`) components".to_string(),
+        );
+    }
+
+    Ok(Some(trimmed.to_string()))
+}
+
+fn expand_home_relative_cli_path(path_str: &str) -> Result<PathBuf, String> {
+    if let Some(rest) = path_str.strip_prefix("~/") {
+        let home = dirs::home_dir().ok_or_else(|| {
+            "cannot expand `~/` in distiller.cli_path: home directory unavailable".to_string()
+        })?;
+        Ok(home.join(rest))
+    } else {
+        Ok(PathBuf::from(path_str))
+    }
+}
+
+/// On-disk validation for a newly set or activated `distiller.cli_path`:
+/// follows valid symlinks (Homebrew / npm / pnpm), rejects missing files, broken symlinks,
+/// directories, and non-executable files on Unix.
+fn validate_cli_binary_on_disk(path_str: &str) -> Result<(), String> {
+    let expanded = expand_home_relative_cli_path(path_str)?;
+    let meta = std::fs::metadata(&expanded).map_err(|err| {
+        format!("distiller.cli_path `{path_str}` does not exist or cannot be accessed: {err}")
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "distiller.cli_path `{path_str}` must point to a regular executable file, not a directory"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "distiller.cli_path `{path_str}` is not executable (missing execute permission)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate an explicit `log_path` argument before hitting SQLite or filesystem:
+/// rejects NUL/control characters on raw input, empty strings, relative paths, and `..` traversal.
+fn validate_explicit_log_path(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("log_path must not contain NUL bytes".to_string());
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("log_path must not contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("log_path cannot be empty".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("log_path must be an absolute path".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("log_path must not contain parent directory (`..`) components".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_optional_id_arg(field: &str, raw: Option<String>) -> Result<Option<String>, String> {
+    match raw {
+        Some(val) => {
+            if val.contains('\0') {
+                return Err(format!("{field} must not contain NUL bytes"));
+            }
+            if val.chars().any(|c| c.is_control()) {
+                return Err(format!("{field} must not contain control characters"));
+            }
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+fn describe_inactive_distiller_error(cfg: &DistillerConfig) -> String {
+    match cfg.provider {
+        DistillerProvider::GeminiCli => {
+            if let Some(path) = cfg.effective_cli_path() {
+                format!(
+                    "Gemini CLI binary at `{path}` was not found or is not executable. Verify cli_path or clear it to auto-detect."
+                )
+            } else {
+                "Gemini CLI binary (`gemini`) was not found on PATH. Install via `npm i -g @google/gemini-cli` or configure another distiller provider."
+                    .to_string()
+            }
+        }
+        DistillerProvider::AgyCli => {
+            if let Some(path) = cfg.effective_cli_path() {
+                format!(
+                    "Antigravity CLI binary at `{path}` was not found or is not executable. Verify cli_path or clear it to auto-detect."
+                )
+            } else {
+                "Antigravity CLI binary (`agy`) was not found. Install `~/.gemini/bin/agy` or configure another distiller provider."
+                    .to_string()
+            }
+        }
+        DistillerProvider::Ollama => {
+            "Ollama distiller is incomplete: configure both base_url and model in Settings."
+                .to_string()
+        }
+        DistillerProvider::OpenAiCompatible | DistillerProvider::Gemini => format!(
+            "Distiller ({:?}) is incomplete: configure base_url, model, and api_key in Settings.",
+            cfg.provider
+        ),
+    }
+}
+
+fn verify_regular_transcript_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|err| {
+        format!(
+            "session transcript file `{}` does not exist or cannot be read: {err}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "session transcript path `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok(canon.to_string_lossy().to_string())
+}
+
+fn pick_first_usable_session(
+    sessions: Vec<Session>,
+    unassigned_only: bool,
+    first_missing_path: &mut Option<String>,
+) -> Option<(Session, AgentSource, String)> {
+    for sess in sessions {
+        if unassigned_only && sess.workspace_id.is_some() {
+            continue;
+        }
+        let Some(source) = AgentSource::from_tool_kind(sess.tool) else {
+            continue;
+        };
+        match verify_regular_transcript_file(Path::new(&sess.log_path)) {
+            Ok(canon) => return Some((sess, source, canon)),
+            Err(_) => {
+                if first_missing_path.is_none() {
+                    *first_missing_path = Some(sess.log_path.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_backfill_target_in_store(
+    store: &GraftStore,
+    current_active_ws: Option<String>,
+    explicit_log_path: Option<&str>,
+    explicit_ws: Option<&str>,
+    explicit_topic: Option<&str>,
+) -> Result<ResolvedBackfillTarget, String> {
+    // Pre-validate explicit `(workspace_id, topic_id)` ownership before resolving session.
+    let validated_explicit_topic = if let Some(tid) = explicit_topic {
+        let topic = store.get_topic(tid).map_err(|e| e.to_string())?;
+        if let Some(wid) = explicit_ws {
+            if topic.workspace_id != wid {
+                return Err(format!(
+                    "topic `{tid}` does not belong to workspace `{wid}`"
+                ));
+            }
+        }
+        Some(topic)
+    } else {
+        if let Some(wid) = explicit_ws {
+            store.get_workspace(wid).map_err(|e| e.to_string())?;
+        }
+        None
+    };
+
+    // Resolve target session + AgentSource + canonical transcript path.
+    let (session, source, canonical_log_path) = if let Some(raw_path) = explicit_log_path {
+        let mut found = store
+            .get_session_by_log_path(raw_path)
+            .map_err(|e| e.to_string())?;
+        if found.is_none() {
+            if let Ok(canon) = std::fs::canonicalize(raw_path) {
+                let canon_str = canon.to_string_lossy().to_string();
+                if canon_str != raw_path {
+                    found = store
+                        .get_session_by_log_path(&canon_str)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        let Some(sess) = found else {
+            // Uniform error without probing filesystem existence on untracked paths
+            // (prevents local file existence oracle over IPC).
+            return Err(format!(
+                "no tracked coding agent session found for log_path `{raw_path}`"
+            ));
+        };
+
+        let source = AgentSource::from_tool_kind(sess.tool).ok_or_else(|| {
+            format!(
+                "session `{}` uses unsupported tool `{}` for transcript distillation",
+                sess.id, sess.tool
+            )
+        })?;
+        let canon_path = verify_regular_transcript_file(Path::new(&sess.log_path))?;
+        (sess, source, canon_path)
+    } else {
+        let candidate_ws = validated_explicit_topic
+            .as_ref()
+            .map(|t| t.workspace_id.clone())
+            .or_else(|| explicit_ws.map(String::from))
+            .or_else(|| {
+                current_active_ws
+                    .as_deref()
+                    .filter(|id| store.get_workspace(id).is_ok())
+                    .map(String::from)
+            })
+            .or_else(|| resolve_initial_active_workspace_id(store));
+
+        let mut first_missing: Option<String> = None;
+        let picked = if let Some(ref ws_id) = candidate_ws {
+            let active_rows = store
+                .list_sessions(Some(ws_id), true, usize::MAX)
+                .map_err(|e| e.to_string())?;
+            let found_active = pick_first_usable_session(active_rows, false, &mut first_missing);
+            if found_active.is_some() {
+                found_active
+            } else {
+                let recent_rows = store
+                    .list_sessions(Some(ws_id), false, usize::MAX)
+                    .map_err(|e| e.to_string())?;
+                let found_recent =
+                    pick_first_usable_session(recent_rows, false, &mut first_missing);
+                if found_recent.is_some() {
+                    found_recent
+                } else {
+                    // Preserve strict workspace isolation while still allowing unmapped
+                    // Antigravity sessions (`workspace_id == None`) to bind to the target
+                    // workspace, scanning without `LIMIT 10` occlusion by other workspaces.
+                    let unassigned_active = store
+                        .list_sessions(None, true, usize::MAX)
+                        .map_err(|e| e.to_string())?;
+                    pick_first_usable_session(unassigned_active, true, &mut first_missing).or_else(
+                        || {
+                            store
+                                .list_sessions(None, false, usize::MAX)
+                                .ok()
+                                .and_then(|rows| {
+                                    pick_first_usable_session(rows, true, &mut first_missing)
+                                })
+                        },
+                    )
+                }
+            }
+        } else {
+            let active_rows = store
+                .list_sessions(None, true, usize::MAX)
+                .map_err(|e| e.to_string())?;
+            pick_first_usable_session(active_rows, false, &mut first_missing).or_else(|| {
+                store
+                    .list_sessions(None, false, usize::MAX)
+                    .ok()
+                    .and_then(|rows| pick_first_usable_session(rows, false, &mut first_missing))
+            })
+        };
+
+        picked.ok_or_else(|| {
+            if let Some(missing_path) = first_missing {
+                format!(
+                    "most recent session transcript file no longer exists on disk: `{missing_path}`"
+                )
+            } else {
+                "no tracked coding agent session found for the active workspace; send a turn in Antigravity, Codex, or Claude Code first"
+                    .to_string()
+            }
+        })?
+    };
+
+    // Resolve target `workspace_id` first and enforce strict cross-workspace isolation
+    // BEFORE calling `ensure_active_topic` (so rejected calls never mutate SQLite):
+    // 1. Explicit args (ownership already validated above)
+    // 2. Session's `workspace_id` (if valid)
+    // 3. Current active workspace / initial workspace fallback
+    let workspace_id = if let Some(ref topic) = validated_explicit_topic {
+        topic.workspace_id.clone()
+    } else if let Some(wid) = explicit_ws {
+        wid.to_string()
+    } else {
+        session
+            .workspace_id
+            .as_deref()
+            .filter(|id| store.get_workspace(id).is_ok())
+            .map(String::from)
+            .or_else(|| {
+                current_active_ws
+                    .as_deref()
+                    .filter(|id| store.get_workspace(id).is_ok())
+                    .map(String::from)
+            })
+            .or_else(|| resolve_initial_active_workspace_id(store))
+            .ok_or_else(|| {
+                "no active workspace found; create or select a workspace first".to_string()
+            })?
+    };
+
+    // Enforce cross-workspace isolation: reject distilling a session bound to another
+    // existing workspace into `workspace_id` (while permitting unmapped `workspace_id == None`
+    // or orphaned sessions whose prior workspace was deleted).
+    if let Some(ref sess_ws) = session.workspace_id {
+        if sess_ws != &workspace_id && store.get_workspace(sess_ws).is_ok() {
+            return Err(format!(
+                "session `{}` belongs to workspace `{sess_ws}` and cannot be distilled into workspace `{workspace_id}`",
+                session.id
+            ));
+        }
+    }
+
+    let topic_id = if let Some(topic) = validated_explicit_topic {
+        topic.id
+    } else {
+        resolve_topic_for_workspace(store, &workspace_id, &session)?
+    };
+
+    Ok(ResolvedBackfillTarget {
+        workspace_id,
+        topic_id,
+        display_log_path: session.log_path,
+        canonical_log_path,
+        source,
+        external_session_id: session.external_session_id,
+    })
+}
+
+fn resolve_topic_for_workspace(
+    store: &GraftStore,
+    workspace_id: &str,
+    session: &Session,
+) -> Result<String, String> {
+    // 1. Prefer the workspace's current non-archived active topic (consistent with
+    //    `SessionWatcher` and `resolve_workspace_and_topic_in_store`) so switching active
+    //    topics or completing an older topic never routes backfill into a stale session topic.
+    if let Some(active) = store
+        .get_active_topic(workspace_id)
+        .map_err(|e| e.to_string())?
+    {
+        if active.status != TopicStatus::Archived {
+            return Ok(active.id);
+        }
+    }
+
+    // 2. Fallback to `session.topic_id` only when the workspace has no non-archived active
+    //    topic AND the session's topic belongs to `workspace_id` and is still `Active`.
+    if session.workspace_id.as_deref() == Some(workspace_id) {
+        if let Some(ref sess_tid) = session.topic_id {
+            if let Ok(topic) = store.get_topic(sess_tid) {
+                if topic.workspace_id == workspace_id && topic.status == TopicStatus::Active {
+                    return Ok(topic.id);
+                }
+            }
+        }
+    }
+
+    // 3. Otherwise ensure an active topic exists for the workspace.
+    let active = store
+        .ensure_active_topic(workspace_id, "Active Session")
+        .map_err(|e| e.to_string())?;
+    Ok(active.id)
+}
+
+fn format_backfill_success_message(stats: &DistillApplyStats) -> String {
+    let mut parts = Vec::new();
+    if stats.nodes_created > 0 {
+        parts.push(format!("+{} created", stats.nodes_created));
+    }
+    if stats.nodes_updated > 0 {
+        parts.push(format!("~{} updated", stats.nodes_updated));
+    }
+    if stats.nodes_accepted > 0 {
+        parts.push(format!("{} accepted", stats.nodes_accepted));
+    }
+    if stats.nodes_rejected > 0 {
+        parts.push(format!("{} rejected", stats.nodes_rejected));
+    }
+    if stats.edges_created > 0 {
+        parts.push(format!("+{} edges", stats.edges_created));
+    }
+
+    if parts.is_empty() {
+        if stats.skipped_human_locked > 0 {
+            format!(
+                "Distillation completed; {} human-locked node(s) preserved unchanged.",
+                stats.skipped_human_locked
+            )
+        } else {
+            "Distillation completed; no new reasoning nodes extracted from recent turns."
+                .to_string()
+        }
+    } else if stats.skipped_human_locked > 0 {
+        format!(
+            "Distilled session ({}; {} human-locked preserved).",
+            parts.join(", "),
+            stats.skipped_human_locked
+        )
+    } else {
+        format!("Distilled session ({}).", parts.join(", "))
+    }
+}
+
 fn resolve_workspace_and_topic_in_store(
     store: &GraftStore,
     current_ws: Option<String>,
@@ -1502,8 +2318,11 @@ fn enrich_session(store: &GraftStore, session: Session, bloat_threshold: f64) ->
 
 #[cfg(test)]
 mod tests {
-    use graft_core::{ToolKind, UpsertSessionInput};
-    use graft_watcher::{save_session_meta, PersistedSessionMeta};
+    use graft_core::{
+        AutoNodeInput, CreateNodeInput, NodeKind, NodeStatus, ToolKind, UpsertSessionInput,
+        VerdictBy,
+    };
+    use graft_watcher::{save_session_meta, PersistedSessionMeta, INTERNAL_DISTILL_SENTINEL};
 
     use super::*;
 
@@ -2290,5 +3109,1383 @@ mod tests {
             state.settings().distiller.api_key.as_deref(),
             Some("sk-keep-secret-777")
         );
+    }
+
+    #[test]
+    fn first_run_cli_auto_enable_prefers_gemini_then_agy_and_never_overrides_saved_settings() {
+        let agy_installed = CliDistillerStatus {
+            provider: DistillerProvider::AgyCli,
+            installed: true,
+            binary_path: Some("/Users/dev/.gemini/bin/agy".to_string()),
+            install_hint: "Install Antigravity CLI",
+        };
+        let gemini_installed = CliDistillerStatus {
+            provider: DistillerProvider::GeminiCli,
+            installed: true,
+            binary_path: Some("/opt/homebrew/bin/gemini".to_string()),
+            install_hint: "npm i -g @google/gemini-cli",
+        };
+        let gemini_missing = CliDistillerStatus {
+            provider: DistillerProvider::GeminiCli,
+            installed: false,
+            binary_path: None,
+            install_hint: "npm i -g @google/gemini-cli",
+        };
+        let agy_missing = CliDistillerStatus {
+            provider: DistillerProvider::AgyCli,
+            installed: false,
+            binary_path: None,
+            install_hint: "Install Antigravity CLI",
+        };
+
+        // 1. Both installed (even when AgyCli appears first) -> GeminiCli preferred!
+        let store1 = GraftStore::open_in_memory().unwrap();
+        let state1 = AppState::from_store_with_cli_detector(store1, || {
+            vec![agy_installed.clone(), gemini_installed.clone()]
+        });
+        let s1 = state1.settings();
+        assert!(s1.distiller.enabled);
+        assert_eq!(s1.distiller.provider, DistillerProvider::GeminiCli);
+        assert_eq!(s1.distiller.model, "");
+        assert_eq!(
+            s1.distiller.cli_path.as_deref(),
+            Some("/opt/homebrew/bin/gemini")
+        );
+
+        // 2. Only AgyCli installed -> AgyCli fallback!
+        let store2 = GraftStore::open_in_memory().unwrap();
+        let state2 = AppState::from_store_with_cli_detector(store2, || {
+            vec![gemini_missing.clone(), agy_installed.clone()]
+        });
+        let s2 = state2.settings();
+        assert!(s2.distiller.enabled);
+        assert_eq!(s2.distiller.provider, DistillerProvider::AgyCli);
+        assert_eq!(s2.distiller.model, "");
+        assert_eq!(
+            s2.distiller.cli_path.as_deref(),
+            Some("/Users/dev/.gemini/bin/agy")
+        );
+
+        // 3. Neither installed -> safe zero-error fallback (`enabled = false`).
+        let store3 = GraftStore::open_in_memory().unwrap();
+        let state3 = AppState::from_store_with_cli_detector(store3, || {
+            vec![gemini_missing.clone(), agy_missing.clone()]
+        });
+        let s3 = state3.settings();
+        assert!(!s3.distiller.enabled);
+        assert_eq!(s3.distiller.cli_path, None);
+
+        // 4. Saved user preference (`enabled: false`) in KV_SETTINGS_KEY MUST NEVER be overridden
+        //    and detector MUST NOT even run!
+        let store4 = GraftStore::open_in_memory().unwrap();
+        let mut user_saved = AppSettings::default();
+        user_saved.distiller.enabled = false;
+        user_saved.distiller.provider = DistillerProvider::OpenAiCompatible;
+        store4.set_setting_json(KV_SETTINGS_KEY, &user_saved).unwrap();
+
+        let detector_called = Arc::new(AtomicBool::new(false));
+        let called_flag = Arc::clone(&detector_called);
+        let gemini_for_state4 = gemini_installed.clone();
+        let agy_for_state4 = agy_installed.clone();
+        let state4 = AppState::from_store_with_cli_detector(store4, move || {
+            called_flag.store(true, Ordering::SeqCst);
+            vec![gemini_for_state4, agy_for_state4]
+        });
+        assert!(
+            !detector_called.load(Ordering::SeqCst),
+            "CLI detector should not run when KV_SETTINGS_KEY already exists"
+        );
+        let s4 = state4.settings();
+        assert!(
+            !s4.distiller.enabled,
+            "user-saved distiller.enabled=false must never be overridden"
+        );
+        assert_eq!(s4.distiller.provider, DistillerProvider::OpenAiCompatible);
+
+        // 5. Legacy saved settings JSON (pre-cli_path field) with `enabled: false` stays respected.
+        let store5 = GraftStore::open_in_memory().unwrap();
+        store5
+            .set_setting(
+                KV_SETTINGS_KEY,
+                r#"{"distiller":{"enabled":false,"provider":"open_ai_compatible","base_url":"https://api.openai.com/v1","api_key":null,"model":"gpt-4o-mini"}}"#,
+            )
+            .unwrap();
+        let state5 = AppState::from_store_with_cli_detector(store5, || {
+            vec![gemini_installed.clone()]
+        });
+        assert!(!state5.settings().distiller.enabled);
+        assert_eq!(state5.settings().distiller.cli_path, None);
+
+        // 6. Existing users with `app.active_workspace_id` / `app.sawtooth_config` already in
+        //    `kv_settings` (but NO `app.settings` yet) STILL receive smart first-run auto-enable!
+        let store6 = GraftStore::open_in_memory().unwrap();
+        let existing_ws = store6
+            .get_or_create_workspace("/tmp/graft-existing-user-ws", Some("existing"))
+            .unwrap();
+        store6
+            .set_setting(KV_ACTIVE_WORKSPACE_KEY, &existing_ws.id)
+            .unwrap();
+        store6
+            .set_setting_json(KV_SAWTOOTH_KEY, &SawtoothConfig::default())
+            .unwrap();
+        let state6 = AppState::from_store_with_cli_detector(store6, || {
+            vec![gemini_installed.clone(), agy_installed.clone()]
+        });
+        let s6 = state6.settings();
+        assert!(s6.distiller.enabled);
+        assert_eq!(s6.distiller.provider, DistillerProvider::GeminiCli);
+        assert_eq!(
+            s6.distiller.cli_path.as_deref(),
+            Some("/opt/homebrew/bin/gemini")
+        );
+    }
+
+    #[test]
+    fn app_settings_normalizes_distiller_cli_path_rejects_nul_and_preserves_in_ipc_redaction() {
+        // Trims surrounding spaces and preserves provider + cli_path through redacted_for_ipc.
+        let mut settings = AppSettings::default();
+        settings.distiller.enabled = true;
+        settings.distiller.provider = DistillerProvider::GeminiCli;
+        settings.distiller.model = "  gemini-2.5-flash  ".to_string();
+        settings.distiller.cli_path = Some("  /opt/homebrew/bin/gemini  ".to_string());
+        settings.distiller.api_key = Some("sk-leftover-key".to_string());
+
+        let clean = settings.validate_and_normalize().unwrap();
+        assert_eq!(clean.distiller.model, "gemini-2.5-flash");
+        assert_eq!(
+            clean.distiller.cli_path.as_deref(),
+            Some("/opt/homebrew/bin/gemini")
+        );
+
+        let ipc = clean.redacted_for_ipc();
+        assert_eq!(ipc.distiller.provider, DistillerProvider::GeminiCli);
+        assert_eq!(
+            ipc.distiller.cli_path.as_deref(),
+            Some("/opt/homebrew/bin/gemini")
+        );
+        assert_eq!(
+            ipc.distiller.api_key.as_deref(),
+            Some(REDACTED_SECRET_SENTINEL)
+        );
+
+        // Spaces-only cli_path normalizes to None; clean `~/` home-relative paths are accepted.
+        let mut empty_cli = AppSettings::default();
+        empty_cli.distiller.provider = DistillerProvider::AgyCli;
+        empty_cli.distiller.model = "".to_string();
+        empty_cli.distiller.cli_path = Some("    ".to_string());
+        let clean_empty = empty_cli.validate_and_normalize().unwrap();
+        assert_eq!(clean_empty.distiller.cli_path, None);
+        assert_eq!(
+            clean_empty.redacted_for_ipc().distiller.provider,
+            DistillerProvider::AgyCli
+        );
+
+        let mut tilde_cli = AppSettings::default();
+        tilde_cli.distiller.provider = DistillerProvider::AgyCli;
+        tilde_cli.distiller.cli_path = Some("  ~/.gemini/bin/agy  ".to_string());
+        assert_eq!(
+            tilde_cli
+                .validate_and_normalize()
+                .unwrap()
+                .distiller
+                .cli_path
+                .as_deref(),
+            Some("~/.gemini/bin/agy")
+        );
+
+        // Rejects NUL bytes anywhere in cli_path (including bare "\0").
+        for bad_nul in ["/opt/bin/gemini\0bad", " \0 "] {
+            let mut s = AppSettings::default();
+            s.distiller.cli_path = Some(bad_nul.to_string());
+            assert!(
+                s.validate_and_normalize().unwrap_err().contains("NUL"),
+                "expected NUL error for `{bad_nul:?}`"
+            );
+        }
+
+        // Rejects leading, trailing, and embedded control characters BEFORE trim().
+        for bad_ctrl in [
+            "/opt/bin/gemini\n--evil",
+            "\n/opt/bin/gemini",
+            "/opt/bin/gemini\r",
+            "   \t ",
+        ] {
+            let mut s = AppSettings::default();
+            s.distiller.cli_path = Some(bad_ctrl.to_string());
+            assert!(
+                s.validate_and_normalize().unwrap_err().contains("control"),
+                "expected control char error for `{bad_ctrl:?}`"
+            );
+        }
+
+        // Rejects HTTP(S) URLs, relative paths, bare `~`, `~user/`, and `..` traversal.
+        for bad_path in [
+            "http://127.0.0.1:8080/gemini",
+            "HTTPS://example.com/gemini",
+            "gemini",
+            "./gemini",
+            "../bin/gemini",
+            "bin/gemini",
+            "~",
+            "~/",
+            "~root/bin/gemini",
+            "~//etc/passwd",
+            "~/../bin/gemini",
+            "/opt/bin/../../bin/sh",
+            "/opt/bin/..",
+        ] {
+            let mut s = AppSettings::default();
+            s.distiller.cli_path = Some(bad_path.to_string());
+            assert!(
+                s.validate_and_normalize().is_err(),
+                "expected syntax rejection for `{bad_path}`"
+            );
+        }
+
+        // Rejects flag-like, control-char, or whitespace-containing CLI model identifiers.
+        for bad_model in ["--yolo", "gemini 2.5", "\ngemini", "gemini\0x"] {
+            let mut s = AppSettings::default();
+            s.distiller.provider = DistillerProvider::GeminiCli;
+            s.distiller.model = bad_model.to_string();
+            assert!(
+                s.validate_and_normalize().is_err(),
+                "expected CLI model rejection for `{bad_model:?}`"
+            );
+        }
+
+        // Rejects non-HTTP(S) paths/schemeless hosts and NUL/control chars in `distiller.base_url`
+        // so `base_url` can NEVER shadow `cli_path` via `effective_cli_path()`.
+        for bad_base_url in [
+            "/opt/bin/../../bin/sh",
+            "/bin/sh",
+            "127.0.0.1:11434",
+            "localhost:11434",
+            "file:///bin/sh",
+            "https://api.openai.com/v1\n",
+            "\rhttp://127.0.0.1:11434",
+            "https://api.openai.com\0/v1",
+        ] {
+            let mut s = AppSettings::default();
+            s.distiller.provider = DistillerProvider::GeminiCli;
+            s.distiller.cli_path = None;
+            s.distiller.base_url = bad_base_url.to_string();
+            assert!(
+                s.validate_and_normalize().is_err(),
+                "expected distiller.base_url rejection for `{bad_base_url:?}`"
+            );
+        }
+
+        // Empty (or spaces-only) and valid http(s):// base_url values are accepted.
+        for ok_base_url in [
+            "",
+            "   ",
+            "http://127.0.0.1:11434",
+            "  HTTPS://api.openai.com/v1  ",
+        ] {
+            let mut s = AppSettings::default();
+            s.distiller.base_url = ok_base_url.to_string();
+            let clean_url = s.validate_and_normalize().unwrap();
+            assert_eq!(clean_url.distiller.base_url, ok_base_url.trim());
+            assert_eq!(clean_url.distiller.effective_cli_path(), None);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_mock_cli_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    fn write_antigravity_transcript(path: &Path, turns: usize, include_sentinel: bool) {
+        let mut out = String::new();
+        for i in 1..=turns {
+            let user_text = if include_sentinel && i == 1 {
+                format!("{INTERNAL_DISTILL_SENTINEL}\nInternal distill prompt")
+            } else {
+                format!("<USER_REQUEST>Design turn #{i}: evaluate SQLite WAL strategy</USER_REQUEST>")
+            };
+            out.push_str(
+                &serde_json::json!({
+                    "type": "USER_INPUT",
+                    "created_at": format!("2026-12-29T20:0{i}:00Z"),
+                    "content": user_text
+                })
+                .to_string(),
+            );
+            out.push('\n');
+            out.push_str(
+                &serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": format!("2026-12-29T20:0{i}:10Z"),
+                    "model": "gemini-2.5-pro",
+                    "input_tokens": 1200 * i,
+                    "cache_read_tokens": 400 * i,
+                    "output_tokens": 180,
+                    "content": format!("Assistant analysis #{i}: WAL mode is required for concurrent readers.")
+                })
+                .to_string(),
+            );
+            out.push('\n');
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn distill_session_backfill_validation_and_inflight_dedup_guard() {
+        let tmp = std::env::temp_dir().join(format!("graft-bf-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_a = store
+            .get_or_create_workspace("/tmp/graft-bf-ws-a", Some("ws-a"))
+            .unwrap();
+        let topic_a = store.create_topic(&ws_a.id, "Topic A", "", true).unwrap();
+        let archived_a = store
+            .create_topic(&ws_a.id, "Archived A", "", false)
+            .unwrap();
+        store.archive_topic(&archived_a.id).unwrap();
+
+        let ws_b = store
+            .get_or_create_workspace("/tmp/graft-bf-ws-b", Some("ws-b"))
+            .unwrap();
+        let topic_b = store.create_topic(&ws_b.id, "Topic B", "", true).unwrap();
+
+        let log_a = tmp.join("session-a.jsonl");
+        let log_b = tmp.join("session-b.jsonl");
+        let log_internal = tmp.join("session-internal.jsonl");
+        let untracked_file = tmp.join("untracked.jsonl");
+        write_antigravity_transcript(&log_a, 2, false);
+        write_antigravity_transcript(&log_b, 2, false);
+        write_antigravity_transcript(&log_internal, 1, true);
+        write_antigravity_transcript(&untracked_file, 1, false);
+
+        for (ws_id, tid, path, sid) in [
+            (&ws_a.id, Some(topic_a.id.clone()), &log_a, "conv-a"),
+            (&ws_b.id, Some(topic_b.id.clone()), &log_b, "conv-b"),
+            (
+                &ws_a.id,
+                Some(topic_a.id.clone()),
+                &log_internal,
+                "conv-internal",
+            ),
+        ] {
+            store
+                .upsert_session(UpsertSessionInput {
+                    workspace_id: Some(ws_id.clone()),
+                    topic_id: tid,
+                    tool: ToolKind::Antigravity,
+                    external_session_id: Some(sid.to_string()),
+                    log_path: path.to_string_lossy().to_string(),
+                    cwd: Some(ws_a.root_path.clone()),
+                    input_tokens: 2_000,
+                    output_tokens: 200,
+                    cached_tokens: 0,
+                    total_tokens: 2_200,
+                    byte_offset: 100,
+                    line_cursor: 2,
+                    epoch: 0,
+                    is_active: true,
+                    last_event_at: None,
+                })
+                .unwrap();
+        }
+
+        let state = Arc::new(AppState::from_store(store));
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+
+        // 1. Disabled distiller fails fast with actionable error.
+        let err_disabled = state
+            .distill_session_backfill_async(
+                Some(log_a.to_string_lossy().to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_disabled.to_ascii_lowercase().contains("disabled"));
+
+        // 2. Setting a missing cli_path is rejected immediately by `update_settings`;
+        //    if a previously valid binary is later deleted on disk, backfill fails cleanly.
+        let mut bad_cfg = state.settings_for_ipc();
+        bad_cfg.distiller.enabled = true;
+        bad_cfg.distiller.provider = DistillerProvider::GeminiCli;
+        bad_cfg.distiller.model.clear();
+        bad_cfg.distiller.cli_path =
+            Some(tmp.join("does-not-exist").to_string_lossy().to_string());
+        assert!(state.update_settings(bad_cfg).await.is_err());
+
+        let transient_cli = write_mock_cli_script(&tmp, "transient-gemini", "#!/bin/sh\nexit 0\n");
+        let mut transient_cfg = state.settings_for_ipc();
+        transient_cfg.distiller.enabled = true;
+        transient_cfg.distiller.provider = DistillerProvider::GeminiCli;
+        transient_cfg.distiller.model.clear();
+        transient_cfg.distiller.cli_path = Some(transient_cli.to_string_lossy().to_string());
+        state.update_settings(transient_cfg).await.unwrap();
+        std::fs::remove_file(&transient_cli).unwrap();
+        let err_missing_bin = state
+            .distill_session_backfill_async(
+                Some(log_a.to_string_lossy().to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_missing_bin.contains("not found") || err_missing_bin.contains("executable"));
+
+        // Configure a slow executable mock CLI script that logs every invocation to `hits.log`.
+        let hits_file = tmp.join("hits.log");
+        let slow_cli = write_mock_cli_script(
+            &tmp,
+            "mock-slow-gemini",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\necho hit >> \"{}\"\nsleep 0.35\necho '{{\"status\":\"SUCCESS\",\"response\":\"{{\\\"nodes_to_upsert\\\":[{{\\\"kind\\\":\\\"premise\\\",\\\"title\\\":\\\"Concurrent check ok\\\",\\\"detail\\\":\\\"Dedup worked\\\"}}]}}\"}}'\n",
+                hits_file.display()
+            ),
+        );
+        let mut live_cfg = state.settings_for_ipc();
+        live_cfg.distiller.enabled = true;
+        live_cfg.distiller.provider = DistillerProvider::GeminiCli;
+        live_cfg.distiller.model.clear();
+        live_cfg.distiller.cli_path = Some(slow_cli.to_string_lossy().to_string());
+        state.update_settings(live_cfg).await.unwrap();
+
+        // 3. Reject empty, NUL, control chars, relative/traversal log_path, uniform untracked error,
+        //    and cross-workspace topic mismatch.
+        assert!(state
+            .distill_session_backfill_async(Some("   ".to_string()), None, None, None)
+            .await
+            .unwrap_err()
+            .contains("empty"));
+        assert!(state
+            .distill_session_backfill_async(Some("/tmp/a\0b.jsonl".to_string()), None, None, None)
+            .await
+            .unwrap_err()
+            .contains("NUL"));
+        assert!(state
+            .distill_session_backfill_async(
+                Some("\n/tmp/leading-newline.jsonl".to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .contains("control"));
+        assert!(state
+            .distill_session_backfill_async(Some("relative.jsonl".to_string()), None, None, None)
+            .await
+            .unwrap_err()
+            .contains("absolute"));
+        assert!(state
+            .distill_session_backfill_async(
+                Some("/tmp/dir/../escape.jsonl".to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .contains(".."));
+
+        // Nonexistent path AND existing untracked file MUST produce the exact same uniform error
+        // (no local filesystem existence oracle).
+        let missing_path = tmp.join("missing.jsonl").to_string_lossy().to_string();
+        let err_missing = state
+            .distill_session_backfill_async(Some(missing_path.clone()), None, None, None)
+            .await
+            .unwrap_err();
+        let untracked_path_str = untracked_file.to_string_lossy().to_string();
+        let err_untracked = state
+            .distill_session_backfill_async(Some(untracked_path_str.clone()), None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_missing,
+            format!("no tracked coding agent session found for log_path `{missing_path}`")
+        );
+        assert_eq!(
+            err_untracked,
+            format!("no tracked coding agent session found for log_path `{untracked_path_str}`")
+        );
+
+        assert!(state
+            .distill_session_backfill_async(
+                Some(log_a.to_string_lossy().to_string()),
+                Some(ws_a.id.clone()),
+                Some(topic_b.id.clone()),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .contains("does not belong"));
+
+        // 4. Archived explicit topic & internal sentinel return applied=false without spawning CLI!
+        let archived_res = state
+            .distill_session_backfill_async(
+                Some(log_a.to_string_lossy().to_string()),
+                Some(ws_a.id.clone()),
+                Some(archived_a.id.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!archived_res.result.applied);
+        assert!(archived_res.completed_event.is_none());
+        assert!(archived_res.result.message.to_ascii_lowercase().contains("archived"));
+
+        let internal_res = state
+            .distill_session_backfill_async(
+                Some(log_internal.to_string_lossy().to_string()),
+                Some(ws_a.id.clone()),
+                Some(topic_a.id.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!internal_res.result.applied);
+        assert!(internal_res.completed_event.is_none());
+        assert!(
+            !hits_file.exists(),
+            "archived topic and internal sentinel must not spawn CLI"
+        );
+
+        // 5. Direct RAII guard verification + concurrent double-click dedup vs non-overlapping concurrency.
+        {
+            let _g1 = state
+                .try_acquire_backfill_guard("/tmp/k.jsonl".to_string(), "t1".to_string())
+                .unwrap();
+            assert!(state
+                .try_acquire_backfill_guard("/tmp/k.jsonl".to_string(), "t1".to_string())
+                .is_err());
+            // Distinct topic or path succeeds concurrently.
+            let _g2 = state
+                .try_acquire_backfill_guard("/tmp/k.jsonl".to_string(), "t2".to_string())
+                .unwrap();
+        }
+        // Re-acquiring succeeds immediately after drop.
+        drop(
+            state
+                .try_acquire_backfill_guard("/tmp/k.jsonl".to_string(), "t1".to_string())
+                .unwrap(),
+        );
+
+        // Fire two concurrent calls for the EXACT same `(log_a, topic_a)` plus one for `(log_b, topic_b)`.
+        let s1 = Arc::clone(&state);
+        let s2 = Arc::clone(&state);
+        let s3 = Arc::clone(&state);
+        let p_a1 = log_a.to_string_lossy().to_string();
+        let p_a2 = log_a.to_string_lossy().to_string();
+        let p_b = log_b.to_string_lossy().to_string();
+        let t_a1 = topic_a.id.clone();
+        let t_a2 = topic_a.id.clone();
+        let t_b = topic_b.id.clone();
+
+        let f1 = tokio::spawn(async move {
+            s1.distill_session_backfill_async(Some(p_a1), None, Some(t_a1), Some(10))
+                .await
+        });
+        // Give f1 a brief moment to enter the flight guard, then fire duplicate f2 + independent f3.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let f2 = tokio::spawn(async move {
+            s2.distill_session_backfill_async(Some(p_a2), None, Some(t_a2), Some(10))
+                .await
+        });
+        let f3 = tokio::spawn(async move {
+            s3.distill_session_backfill_async(Some(p_b), None, Some(t_b), Some(10))
+                .await
+        });
+
+        let (r1, r2, r3) = tokio::join!(f1, f2, f3);
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        let r3 = r3.unwrap();
+
+        assert!(r1.is_ok(), "first backfill call should succeed: {r1:?}");
+        assert!(
+            r2.as_ref()
+                .unwrap_err()
+                .contains("already in progress"),
+            "duplicate concurrent call must be rejected by in-flight guard: {r2:?}"
+        );
+        assert!(
+            r3.is_ok(),
+            "non-overlapping session backfill should proceed concurrently: {r3:?}"
+        );
+
+        // CLI was invoked exactly twice (once for log_a, once for log_b — never twice for log_a).
+        let hit_lines = std::fs::read_to_string(&hits_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(hit_lines, 2, "expected exactly 2 CLI invocations, got {hit_lines}");
+
+        // After completion, a subsequent call for `(log_a, topic_a)` succeeds cleanly again.
+        let retry = state
+            .distill_session_backfill_async(
+                Some(log_a.to_string_lossy().to_string()),
+                None,
+                Some(topic_a.id.clone()),
+                Some(10),
+            )
+            .await
+            .unwrap();
+        assert!(retry.result.applied);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn distill_session_backfill_end_to_end_with_mock_cli_preserves_human_locked_nodes() {
+        let tmp = std::env::temp_dir().join(format!("graft-bf-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-bf-e2e-ws", Some("e2e-ws"))
+            .unwrap();
+        let topic = store.create_topic(&ws.id, "SQLite Hardening", "", true).unwrap();
+
+        // Create a human-locked RedLine node that auto-distillation MUST NEVER overwrite or reject.
+        let mut locked_input = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::RedLine,
+            "Never disable SQLite WAL mode",
+        );
+        locked_input.detail = "Verified human architectural constraint".to_string();
+        locked_input.status = NodeStatus::Accepted;
+        locked_input.verdict_by = Some(VerdictBy::Human);
+        locked_input.human_locked = true;
+        let locked_node = store.create_node(locked_input).unwrap();
+
+        // Create an unlocked auto Proposal node that backfill CAN legitimately update.
+        let mut unlocked_auto = AutoNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "Initial draft proposal",
+            "Pending verification",
+        );
+        unlocked_auto.source_tool = Some(ToolKind::Antigravity);
+        let unlocked_id = match store.upsert_auto_node(unlocked_auto).unwrap() {
+            graft_core::AutoUpsertResult::Created { node, .. } => node.id,
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        // Write a real Antigravity transcript on disk and register it as the workspace's recent
+        // session (with `is_active: false` and `topic_id: None` to also test fallback session &
+        // `ensure_active_topic` resolution when `log_path` / `workspace_id` / `topic_id` are None!).
+        let transcript_path = tmp.join("antigravity-e2e.jsonl");
+        write_antigravity_transcript(&transcript_path, 3, false);
+
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id.clone()),
+                topic_id: None,
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("conv-e2e-1".to_string()),
+                log_path: transcript_path.to_string_lossy().to_string(),
+                cwd: Some(ws.root_path.clone()),
+                input_tokens: 4_500,
+                output_tokens: 540,
+                cached_tokens: 1_200,
+                total_tokens: 5_040,
+                byte_offset: 600,
+                line_cursor: 6,
+                epoch: 0,
+                is_active: false,
+                last_event_at: None,
+            })
+            .unwrap();
+
+        let delta_payload = serde_json::json!({
+            "nodes_to_upsert": [
+                {
+                    "id": locked_node.id,
+                    "kind": "red_line",
+                    "title": "HACKED BY AUTO DISTILLER",
+                    "detail": "Should never land!",
+                    "status": "rejected"
+                },
+                {
+                    "id": unlocked_id,
+                    "kind": "proposal",
+                    "title": "Refined WAL pool proposal",
+                    "detail": "Updated from backfilled conversation turns",
+                    "status": "proposed"
+                },
+                {
+                    "temp_id": "new_goal",
+                    "kind": "goal",
+                    "title": "Backfill reasoning graph via headless Gemini CLI",
+                    "detail": "Extracted end-to-end from existing session transcript",
+                    "file_anchors": ["src-tauri/src/state.rs"]
+                }
+            ],
+            "rejections": [
+                {
+                    "node_id": locked_node.id,
+                    "reason": "Model wrongly tried to reject human lock"
+                }
+            ],
+            "edges": [
+                {
+                    "from_id": unlocked_id,
+                    "to_id": "new_goal",
+                    "kind": "based_on"
+                }
+            ]
+        });
+        let envelope_json = serde_json::json!({
+            "status": "SUCCESS",
+            "response": delta_payload.to_string()
+        });
+        let envelope_file = tmp.join("mock-response.json");
+        std::fs::write(&envelope_file, envelope_json.to_string()).unwrap();
+
+        let mock_cli = write_mock_cli_script(
+            &tmp,
+            "mock-gemini-e2e",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\ncat \"{}\"\n",
+                envelope_file.display()
+            ),
+        );
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws.id.clone()).await.unwrap();
+
+        let mut cfg = state.settings_for_ipc();
+        cfg.distiller.enabled = true;
+        cfg.distiller.provider = DistillerProvider::GeminiCli;
+        cfg.distiller.model.clear();
+        cfg.distiller.cli_path = Some(mock_cli.to_string_lossy().to_string());
+        state.update_settings(cfg).await.unwrap();
+
+        // Invoke with all-None args -> auto-resolves active workspace's recent session & topic!
+        let outcome = state
+            .distill_session_backfill_async(None, None, None, None)
+            .await
+            .unwrap();
+
+        assert!(outcome.result.applied);
+        assert_eq!(outcome.result.workspace_id, ws.id);
+        assert_eq!(outcome.result.topic_id, topic.id);
+        assert_eq!(
+            outcome.result.log_path,
+            transcript_path.to_string_lossy().to_string()
+        );
+        assert_eq!(outcome.result.stats.nodes_created, 1);
+        assert_eq!(outcome.result.stats.nodes_updated, 1);
+        assert_eq!(outcome.result.stats.edges_created, 1);
+        assert!(
+            outcome.result.stats.skipped_human_locked >= 1,
+            "expected human_locked node skips >= 1, got {:?}",
+            outcome.result.stats
+        );
+        assert!(outcome.result.message.contains("human-locked"));
+        assert!(outcome.topic_revision.is_some());
+
+        let completed_ev = outcome
+            .completed_event
+            .expect("completed_event must be populated when applied=true");
+        assert_eq!(completed_ev.workspace_id, ws.id);
+        assert_eq!(completed_ev.topic_id, topic.id);
+        assert_eq!(completed_ev.source, AgentSource::Antigravity);
+        assert_eq!(
+            completed_ev.external_session_id.as_deref(),
+            Some("conv-e2e-1")
+        );
+        assert_eq!(completed_ev.stats, outcome.result.stats);
+
+        // Verify GraftStore state directly: human_locked node is 100% intact, new node & edge landed!
+        let graph = state
+            .with_store_blocking({
+                let ws_id = ws.id.clone();
+                let tid = topic.id.clone();
+                move |s| s.get_topic_graph(&ws_id, &tid).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+
+        let stored_locked = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == locked_node.id)
+            .expect("locked node must still exist");
+        assert_eq!(stored_locked.title, "Never disable SQLite WAL mode");
+        assert_eq!(
+            stored_locked.detail,
+            "Verified human architectural constraint"
+        );
+        assert_eq!(stored_locked.status, NodeStatus::Accepted);
+        assert!(stored_locked.human_locked);
+
+        let stored_updated = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == unlocked_id)
+            .expect("unlocked auto node must exist");
+        assert_eq!(stored_updated.title, "Initial draft proposal");
+        assert_eq!(
+            stored_updated.detail,
+            "Updated from backfilled conversation turns"
+        );
+
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|n| n.title == "Backfill reasoning graph via headless Gemini CLI"));
+        assert_eq!(graph.edges.len(), 1);
+
+        // Verify DashboardState exposes cli_distillers cleanly via spawn_blocking.
+        let dashboard = state.build_dashboard_state_async().await.unwrap();
+        assert_eq!(dashboard.cli_distillers.len(), 2);
+        assert!(dashboard
+            .cli_distillers
+            .iter()
+            .any(|c| c.provider == DistillerProvider::GeminiCli));
+        assert!(dashboard
+            .cli_distillers
+            .iter()
+            .any(|c| c.provider == DistillerProvider::AgyCli));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cross_workspace_session_isolation_unmapped_antigravity_binding_and_past_limit_10() {
+        let tmp = std::env::temp_dir().join(format!("graft-bf-iso-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mock_cli = write_mock_cli_script(
+            &tmp,
+            "mock-iso-cli",
+            r#"#!/bin/sh
+cat >/dev/null
+echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\",\"title\":\"Isolated backfill ok\",\"detail\":\"Verified workspace isolation\"}]}"}'
+"#,
+        );
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_a = store
+            .get_or_create_workspace("/tmp/graft-iso-ws-a", Some("ws-a"))
+            .unwrap();
+        let topic_a = store.create_topic(&ws_a.id, "Topic A", "", true).unwrap();
+        let ws_a_no_topics = store
+            .get_or_create_workspace("/tmp/graft-iso-ws-empty", Some("ws-empty"))
+            .unwrap();
+
+        let ws_b = store
+            .get_or_create_workspace("/tmp/graft-iso-ws-b", Some("ws-b"))
+            .unwrap();
+        let topic_b = store.create_topic(&ws_b.id, "Topic B", "", true).unwrap();
+
+        let ws_deleted = store
+            .get_or_create_workspace("/tmp/graft-iso-ws-del", Some("ws-del"))
+            .unwrap();
+
+        let log_b = tmp.join("ws-b-session.jsonl");
+        let log_unmapped = tmp.join("unmapped-ag.jsonl");
+        let log_orphaned = tmp.join("orphaned-ag.jsonl");
+        write_antigravity_transcript(&log_b, 2, false);
+        write_antigravity_transcript(&log_unmapped, 2, false);
+        write_antigravity_transcript(&log_orphaned, 2, false);
+
+        // Insert ws_b session (explicitly owned by ws_b).
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_b.id.clone()),
+                topic_id: Some(topic_b.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("conv-b".to_string()),
+                log_path: log_b.to_string_lossy().to_string(),
+                cwd: Some(ws_b.root_path.clone()),
+                input_tokens: 1_500,
+                output_tokens: 100,
+                cached_tokens: 0,
+                total_tokens: 1_600,
+                byte_offset: 100,
+                line_cursor: 2,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some("2026-12-29T21:00:00.000000Z".to_string()),
+            })
+            .unwrap();
+
+        // Insert 12 newer active sessions in ws_b so `LIMIT 10` would occlude older unmapped sessions.
+        for i in 1..=12_usize {
+            let extra_log = tmp.join(format!("ws-b-extra-{i:02}.jsonl"));
+            write_antigravity_transcript(&extra_log, 1, false);
+            store
+                .upsert_session(UpsertSessionInput {
+                    workspace_id: Some(ws_b.id.clone()),
+                    topic_id: Some(topic_b.id.clone()),
+                    tool: ToolKind::Codex,
+                    external_session_id: Some(format!("conv-b-extra-{i}")),
+                    log_path: extra_log.to_string_lossy().to_string(),
+                    cwd: Some(ws_b.root_path.clone()),
+                    input_tokens: 1_000,
+                    output_tokens: 100,
+                    cached_tokens: 0,
+                    total_tokens: 1_100,
+                    byte_offset: 50,
+                    line_cursor: 1,
+                    epoch: 0,
+                    is_active: true,
+                    last_event_at: Some(format!("2026-12-29T22:{i:02}:00.000000Z")),
+                })
+                .unwrap();
+        }
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+
+        let mut cfg = state.settings_for_ipc();
+        cfg.distiller.enabled = true;
+        cfg.distiller.provider = DistillerProvider::GeminiCli;
+        cfg.distiller.model.clear();
+        cfg.distiller.cli_path = Some(mock_cli.to_string_lossy().to_string());
+        state.update_settings(cfg).await.unwrap();
+
+        // 1. Cross-workspace leak prevention (ALL 3 call shapes MUST reject without mutating DB!).
+        let log_b_str = log_b.to_string_lossy().to_string();
+        for (ws_arg, topic_arg) in [
+            (Some(ws_a.id.clone()), Some(topic_a.id.clone())),
+            (Some(ws_a_no_topics.id.clone()), None),
+            (None, Some(topic_a.id.clone())),
+        ] {
+            let err = state
+                .distill_session_backfill_async(Some(log_b_str.clone()), ws_arg, topic_arg, None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("belongs to workspace"),
+                "expected cross-workspace rejection, got: {err}"
+            );
+        }
+        // Verify rejected `(Some(log_b), Some(ws_a_no_topics), None)` did NOT create a stray topic!
+        let ws_empty_topics = state
+            .with_store_blocking({
+                let wid = ws_a_no_topics.id.clone();
+                move |s| s.list_topics(&wid, true).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert!(
+            ws_empty_topics.is_empty(),
+            "rejected cross-workspace backfill must not create a topic"
+        );
+
+        // 2. When ws_a has NO sessions and NO unmapped sessions exist (only ws_b's 13 sessions),
+        //    calling with explicit `(None, Some(ws_a), Some(topic_a))` MUST NOT steal ws_b's sessions!
+        let no_steal_err = state
+            .distill_session_backfill_async(None, Some(ws_a.id.clone()), Some(topic_a.id.clone()), None)
+            .await
+            .unwrap_err();
+        assert!(
+            no_steal_err.contains("no tracked coding agent session"),
+            "must never fall back to another workspace's sessions: {no_steal_err}"
+        );
+
+        // 3. Insert an orphaned session whose workspace is deleted (`ON DELETE SET NULL`),
+        //    and verify it CAN bind explicitly into ws_a/topic_a.
+        let deleted_ws_id = ws_deleted.id.clone();
+        let log_orphaned_str = log_orphaned.to_string_lossy().to_string();
+        state
+            .with_store_blocking({
+                let dws = deleted_ws_id.clone();
+                let p = log_orphaned_str.clone();
+                move |s| {
+                    s.upsert_session(UpsertSessionInput {
+                        workspace_id: Some(dws.clone()),
+                        topic_id: None,
+                        tool: ToolKind::Antigravity,
+                        external_session_id: Some("conv-orphan".to_string()),
+                        log_path: p,
+                        cwd: None,
+                        input_tokens: 1_000,
+                        output_tokens: 100,
+                        cached_tokens: 0,
+                        total_tokens: 1_100,
+                        byte_offset: 50,
+                        line_cursor: 1,
+                        epoch: 0,
+                        is_active: false,
+                        last_event_at: Some("2026-12-29T19:00:00.000000Z".to_string()),
+                    })
+                    .map_err(|e| e.to_string())?;
+                    s.delete_workspace(&dws).map_err(|e| e.to_string())?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        let orphan_ok = state
+            .distill_session_backfill_async(
+                Some(log_orphaned_str),
+                Some(ws_a.id.clone()),
+                Some(topic_a.id.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(orphan_ok.result.applied);
+        assert_eq!(orphan_ok.result.workspace_id, ws_a.id);
+        assert_eq!(orphan_ok.result.topic_id, topic_a.id);
+
+        // 4. Insert an older unmapped Antigravity session (`workspace_id == None`) occluded behind
+        //    12+ newer ws_b sessions: calling with EXPLICIT `(None, Some(ws_a), Some(topic_a))`
+        //    MUST find and distill it into `(ws_a, topic_a)`!
+        let log_unmapped_str = log_unmapped.to_string_lossy().to_string();
+        state
+            .with_store_blocking({
+                let p = log_unmapped_str.clone();
+                move |s| {
+                    s.upsert_session(UpsertSessionInput {
+                        workspace_id: None,
+                        topic_id: None,
+                        tool: ToolKind::Antigravity,
+                        external_session_id: Some("conv-unmapped".to_string()),
+                        log_path: p,
+                        cwd: None,
+                        input_tokens: 2_000,
+                        output_tokens: 150,
+                        cached_tokens: 0,
+                        total_tokens: 2_150,
+                        byte_offset: 120,
+                        line_cursor: 2,
+                        epoch: 0,
+                        is_active: true,
+                        last_event_at: Some("2026-12-29T20:00:00.000000Z".to_string()),
+                    })
+                    .map_err(|e| e.to_string())?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        let unmapped_auto = state
+            .distill_session_backfill_async(None, Some(ws_a.id.clone()), Some(topic_a.id.clone()), None)
+            .await
+            .unwrap();
+        assert!(unmapped_auto.result.applied);
+        assert_eq!(unmapped_auto.result.workspace_id, ws_a.id);
+        assert_eq!(unmapped_auto.result.topic_id, topic_a.id);
+        assert_eq!(unmapped_auto.result.log_path, log_unmapped_str);
+
+        // Explicit `log_path` for unmapped session also binds cleanly into ws_a/topic_a.
+        let unmapped_explicit = state
+            .distill_session_backfill_async(
+                Some(log_unmapped_str),
+                Some(ws_a.id.clone()),
+                Some(topic_a.id.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(unmapped_explicit.result.applied);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_settings_validates_cli_path_on_disk_handles_symlinks_deleted_binary_and_http_cli_secret_roundtrip() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = std::env::temp_dir().join(format!("graft-cli-disk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("settings.db");
+
+        // Prepare test filesystem fixtures: directory, non-executable file, valid executable,
+        // valid symlink to executable, and broken symlink.
+        let sub_dir = tmp.join("a-directory");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let non_exec = tmp.join("not-executable");
+        std::fs::write(&non_exec, "#!/bin/sh\necho hi\n").unwrap();
+        let mut non_exec_perms = std::fs::metadata(&non_exec).unwrap().permissions();
+        non_exec_perms.set_mode(0o644);
+        std::fs::set_permissions(&non_exec, non_exec_perms).unwrap();
+
+        let real_exec = write_mock_cli_script(&tmp, "real-gemini", "#!/bin/sh\nexit 0\n");
+        let valid_link = tmp.join("homebrew-gemini-link");
+        symlink(&real_exec, &valid_link).unwrap();
+
+        let broken_link = tmp.join("broken-gemini-link");
+        symlink(tmp.join("missing-target"), &broken_link).unwrap();
+
+        {
+            let store = GraftStore::open(&db_path).unwrap();
+            let state = AppState::from_store(store);
+
+            // 1. Save OpenAI-compatible provider with a real API key first.
+            let mut http_cfg = state.settings_for_ipc();
+            http_cfg.distiller.enabled = true;
+            http_cfg.distiller.provider = DistillerProvider::OpenAiCompatible;
+            http_cfg.distiller.api_key = Some("sk-keep-across-cli-switch".to_string());
+            state.update_settings(http_cfg).await.unwrap();
+
+            // 2. Reject directory, non-executable file, broken symlink, and missing file on save.
+            for invalid_path in [
+                sub_dir.to_string_lossy().to_string(),
+                non_exec.to_string_lossy().to_string(),
+                broken_link.to_string_lossy().to_string(),
+                tmp.join("nonexistent-cli").to_string_lossy().to_string(),
+            ] {
+                let mut bad = state.settings_for_ipc();
+                bad.distiller.provider = DistillerProvider::GeminiCli;
+                bad.distiller.model.clear();
+                bad.distiller.cli_path = Some(invalid_path.clone());
+                assert!(
+                    state.update_settings(bad).await.is_err(),
+                    "expected update_settings to reject `{invalid_path}`"
+                );
+            }
+
+            // 3. Valid symlink pointing to an executable succeeds, AND preserves `[REDACTED]`
+            //    API key across HTTP -> CLI -> HTTP provider switches without ever leaking it!
+            let mut cli_cfg = state.settings_for_ipc();
+            assert_eq!(
+                cli_cfg.distiller.api_key.as_deref(),
+                Some(REDACTED_SECRET_SENTINEL)
+            );
+            cli_cfg.distiller.provider = DistillerProvider::GeminiCli;
+            cli_cfg.distiller.model.clear();
+            cli_cfg.distiller.cli_path = Some(valid_link.to_string_lossy().to_string());
+            state.update_settings(cli_cfg).await.unwrap();
+
+            assert_eq!(
+                state.settings().distiller.api_key.as_deref(),
+                Some("sk-keep-across-cli-switch")
+            );
+            assert_eq!(
+                state.settings_for_ipc().distiller.api_key.as_deref(),
+                Some(REDACTED_SECRET_SENTINEL)
+            );
+            assert!(!format!("{:?}", state.settings()).contains("sk-keep-across-cli-switch"));
+
+            // Switch back to OpenAiCompatible carrying `[REDACTED]` -> real key stays intact!
+            let mut back_to_http = state.settings_for_ipc();
+            back_to_http.distiller.provider = DistillerProvider::OpenAiCompatible;
+            back_to_http.distiller.model = "gpt-4o-mini".to_string();
+            state.update_settings(back_to_http).await.unwrap();
+            assert_eq!(
+                state.settings().distiller.api_key.as_deref(),
+                Some("sk-keep-across-cli-switch")
+            );
+
+            // Switch to GeminiCli with real_exec, then delete `real_exec` on disk.
+            let mut active_cli = state.settings_for_ipc();
+            active_cli.distiller.enabled = true;
+            active_cli.distiller.provider = DistillerProvider::GeminiCli;
+            active_cli.distiller.model.clear();
+            active_cli.distiller.cli_path = Some(real_exec.to_string_lossy().to_string());
+            state.update_settings(active_cli).await.unwrap();
+
+            std::fs::remove_file(&real_exec).unwrap();
+
+            // Unrelated setting save (auto_send_enter) MUST STILL SUCCEED gracefully even though
+            // the previously saved `cli_path` was later deleted on disk!
+            let mut unrelated = state.settings_for_ipc();
+            unrelated.auto_send_enter = true;
+            state.update_settings(unrelated).await.unwrap();
+            assert!(state.settings().auto_send_enter);
+
+            // Switching to AgyCli (activating another CLI provider) with the now-deleted cli_path
+            // MUST be rejected cleanly!
+            let mut switch_broken = state.settings_for_ipc();
+            switch_broken.distiller.provider = DistillerProvider::AgyCli;
+            assert!(state.update_settings(switch_broken).await.is_err());
+        }
+
+        // 4. Reopening AppState from SQLite after binary deletion loads persisted settings cleanly
+        //    (does NOT wipe settings or crash startup) and reports `is_active() == false` safely!
+        let reopened_store = GraftStore::open(&db_path).unwrap();
+        let reopened = AppState::from_store(reopened_store);
+        assert!(reopened.settings().auto_send_enter);
+        assert!(reopened.settings().distiller.enabled);
+        assert_eq!(
+            reopened.settings().distiller.provider,
+            DistillerProvider::GeminiCli
+        );
+        assert_eq!(
+            reopened.settings().distiller.cli_path.as_deref(),
+            Some(real_exec.to_string_lossy().as_ref())
+        );
+        assert!(!reopened.settings().distiller.is_active());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r2_base_url_cannot_bypass_cli_path_validation_and_backfill_follows_active_topic_over_stale_session_topic() {
+        let tmp = std::env::temp_dir().join(format!("graft-r2-reg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mock_cli = write_mock_cli_script(
+            &tmp,
+            "mock-r2-gemini",
+            r#"#!/bin/sh
+cat >/dev/null
+echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\",\"title\":\"Routed to active topic\",\"detail\":\"R2 regression verified\"}]}"}'
+"#,
+        );
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-r2-topic-ws", Some("r2-ws"))
+            .unwrap();
+        let topic_1 = store.create_topic(&ws.id, "Topic 1 (Old)", "", true).unwrap();
+        let topic_2 = store.create_topic(&ws.id, "Topic 2 (New)", "", false).unwrap();
+
+        let log_path = tmp.join("session-switched-topic.jsonl");
+        write_antigravity_transcript(&log_path, 2, false);
+
+        // Session S was originally recorded on `topic_1`.
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id.clone()),
+                topic_id: Some(topic_1.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("conv-r2-switch".to_string()),
+                log_path: log_path.to_string_lossy().to_string(),
+                cwd: Some(ws.root_path.clone()),
+                input_tokens: 2_000,
+                output_tokens: 150,
+                cached_tokens: 0,
+                total_tokens: 2_150,
+                byte_offset: 100,
+                line_cursor: 2,
+                epoch: 0,
+                is_active: true,
+                last_event_at: None,
+            })
+            .unwrap();
+
+        // User marks `topic_1` Completed and switches workspace active topic to `topic_2`.
+        store
+            .set_topic_status(&topic_1.id, TopicStatus::Completed)
+            .unwrap();
+        store.set_active_topic(&ws.id, &topic_2.id).unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws.id.clone()).await.unwrap();
+
+        // 1. Attempting to smuggle a CLI binary path or schemeless host via `distiller.base_url`
+        //    with `cli_path: None` MUST be rejected by `update_settings`!
+        for smuggled_base in ["/opt/bin/../../bin/sh", "127.0.0.1:11434", "/bin/sh"] {
+            let mut smuggle = state.settings_for_ipc();
+            smuggle.distiller.enabled = true;
+            smuggle.distiller.provider = DistillerProvider::GeminiCli;
+            smuggle.distiller.cli_path = None;
+            smuggle.distiller.model.clear();
+            smuggle.distiller.base_url = smuggled_base.to_string();
+            assert!(
+                state.update_settings(smuggle).await.is_err(),
+                "update_settings must reject smuggled base_url `{smuggled_base}`"
+            );
+        }
+
+        // Configure valid mock CLI distiller with empty base_url (clean CLI config).
+        let mut valid_cfg = state.settings_for_ipc();
+        valid_cfg.distiller.enabled = true;
+        valid_cfg.distiller.provider = DistillerProvider::GeminiCli;
+        valid_cfg.distiller.model.clear();
+        valid_cfg.distiller.base_url.clear();
+        valid_cfg.distiller.cli_path = Some(mock_cli.to_string_lossy().to_string());
+        state.update_settings(valid_cfg).await.unwrap();
+
+        // 2. Backfill with `topic_id: None` MUST target workspace's active `topic_2`, NOT stale
+        //    / completed `topic_1` stored on session S!
+        let outcome = state
+            .distill_session_backfill_async(
+                Some(log_path.to_string_lossy().to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(outcome.result.applied);
+        assert_eq!(outcome.result.workspace_id, ws.id);
+        assert_eq!(
+            outcome.result.topic_id, topic_2.id,
+            "backfill must route to workspace active_topic_id (`topic_2`), not stale session.topic_id (`topic_1`)"
+        );
+
+        let (t1_nodes, t2_nodes) = state
+            .with_store_blocking({
+                let t1 = topic_1.id.clone();
+                let t2 = topic_2.id.clone();
+                move |s| {
+                    Ok((
+                        s.list_nodes(&t1).map_err(|e| e.to_string())?,
+                        s.list_nodes(&t2).map_err(|e| e.to_string())?,
+                    ))
+                }
+            })
+            .await
+            .unwrap();
+        assert!(t1_nodes.is_empty(), "stale/completed topic_1 must remain untouched");
+        assert_eq!(t2_nodes.len(), 1, "active topic_2 must receive distilled node");
+
+        // 3. When workspace has NO active topic (e.g. `topic_2` archived, so `active_topic_id`
+        //    becomes None) and `session.topic_id` (`topic_1`) is `Completed` (not `Active`),
+        //    backfill MUST NOT write into Completed `topic_1` — it creates a fresh active topic!
+        state
+            .with_store_blocking({
+                let t2 = topic_2.id.clone();
+                move |s| {
+                    s.archive_topic(&t2).map_err(|e| e.to_string())?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        let outcome_after_archive = state
+            .distill_session_backfill_async(
+                Some(log_path.to_string_lossy().to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(outcome_after_archive.result.applied);
+        assert_ne!(
+            outcome_after_archive.result.topic_id, topic_1.id,
+            "must never fall back to Completed session.topic_id"
+        );
+        assert_ne!(outcome_after_archive.result.topic_id, topic_2.id);
+
+        let t1_nodes_after = state
+            .with_store_blocking({
+                let t1 = topic_1.id.clone();
+                move |s| s.list_nodes(&t1).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert!(
+            t1_nodes_after.is_empty(),
+            "Completed topic_1 must still remain completely untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -109,6 +109,8 @@ pub fn run() {
             commands::toggle_proxy,
             commands::get_settings,
             commands::update_settings,
+            commands::detect_cli_distillers,
+            commands::distill_session_now,
             commands::detect_integrations,
             commands::toggle_mcp_integration,
             commands::toggle_codex_graft_profile,

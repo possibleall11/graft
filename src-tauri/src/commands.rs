@@ -12,6 +12,7 @@ use graft_core::{
     UpdateNodeInput, VerdictBy, Workspace,
 };
 use graft_proxy::SawtoothConfig;
+use graft_watcher::CliDistillerStatus;
 use serde::{Deserialize, Deserializer, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tracing::warn;
@@ -21,8 +22,8 @@ use crate::handoff::{
 };
 use crate::integrations::{self, IntegrationsStatus};
 use crate::state::{
-    AppSettings, AppState, DashboardState, ProxyStatus, EVENT_HANDOFF_RESULT,
-    EVENT_SETTINGS_UPDATED,
+    AppSettings, AppState, DashboardState, DistillBackfillResult, ProxyStatus,
+    EVENT_DISTILL_COMPLETED, EVENT_HANDOFF_RESULT, EVENT_SETTINGS_UPDATED,
 };
 use crate::window::{self, WindowGeometry};
 
@@ -836,6 +837,46 @@ pub async fn update_settings(
 }
 
 // =============================================================================
+// Local CLI Distillers & 1-Click Session Backfill
+// =============================================================================
+
+#[tauri::command]
+pub async fn detect_cli_distillers() -> Result<Vec<CliDistillerStatus>, String> {
+    tokio::task::spawn_blocking(graft_watcher::detect_local_cli_distillers)
+        .await
+        .map_err(|e| format!("failed to detect local CLI distillers: {e}"))
+}
+
+#[tauri::command]
+pub async fn distill_session_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    log_path: Option<String>,
+    workspace_id: Option<String>,
+    topic_id: Option<String>,
+    max_turns: Option<usize>,
+) -> Result<DistillBackfillResult, String> {
+    let outcome = state
+        .distill_session_backfill_async(log_path, workspace_id, topic_id, max_turns)
+        .await?;
+
+    if let Some(ev) = outcome.completed_event {
+        if let Err(err) = app.emit(EVENT_DISTILL_COMPLETED, &ev) {
+            warn!(error = %err, "failed to emit graft://distill-completed");
+        }
+        state.emit_graph_updated(
+            &app,
+            Some(ev.workspace_id),
+            Some(ev.topic_id),
+            outcome.topic_revision,
+            "backfill_distill",
+        );
+    }
+
+    Ok(outcome.result)
+}
+
+// =============================================================================
 // External Tool Integrations (Safe Config Bridge)
 // =============================================================================
 
@@ -967,6 +1008,24 @@ mod tests {
         assert_eq!(dashboard.active_workspace_id.as_deref(), Some(ws.id.as_str()));
         assert_eq!(dashboard.topics.len(), 1);
         assert_eq!(dashboard.graph.as_ref().unwrap().nodes.len(), 1);
+        assert_eq!(dashboard.cli_distillers.len(), 2);
+
+        // Verify DistillBackfillResult IPC serialization matches snake_case contract.
+        let sample_result = DistillBackfillResult {
+            workspace_id: ws.id.clone(),
+            topic_id: resolved_topic.clone(),
+            log_path: "/tmp/sample.jsonl".to_string(),
+            applied: true,
+            stats: graft_watcher::DistillApplyStats::default(),
+            message: "Distilled session.".to_string(),
+        };
+        let serialized = serde_json::to_value(&sample_result).unwrap();
+        assert_eq!(serialized["workspace_id"], ws.id);
+        assert_eq!(serialized["topic_id"], resolved_topic);
+        assert_eq!(serialized["log_path"], "/tmp/sample.jsonl");
+        assert_eq!(serialized["applied"], true);
+        assert_eq!(serialized["message"], "Distilled session.");
+        assert!(serialized["stats"].is_object());
 
         // Verify human delete succeeds on a human-locked node.
         let nid = node.id.clone();

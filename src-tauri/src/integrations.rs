@@ -13,6 +13,7 @@ use graft_core::config_bridge::{
     unregister_codex_graft_profile_at, unregister_codex_mcp_at, CodexProfileOptions,
     CodexUpstreamInfo, ConfigSnippetPreview, ConfigWriteResult,
 };
+use graft_watcher::{detect_local_cli_distillers, CliDistillerStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::handoff::{is_antigravity_app_installed, resolve_antigravity_app_name};
@@ -57,7 +58,7 @@ pub struct IntegrationItem {
 }
 
 /// Aggregated integration status returned by `detect_integrations()`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IntegrationsStatus {
     pub mcp_binary_path: String,
     pub mcp_binary_found: bool,
@@ -69,6 +70,7 @@ pub struct IntegrationsStatus {
     pub claude_mcp: IntegrationItem,
     pub codex_profile: IntegrationItem,
     pub items: Vec<IntegrationItem>,
+    pub cli_distillers: Vec<CliDistillerStatus>,
 }
 
 /// Pure helper for locating `graft-mcp` given candidate exe/workspace/env paths.
@@ -227,6 +229,7 @@ pub fn detect_integrations(
         claude_mcp.clone(),
         codex_profile.clone(),
     ];
+    let cli_distillers = detect_local_cli_distillers();
 
     IntegrationsStatus {
         mcp_binary_path,
@@ -239,6 +242,7 @@ pub fn detect_integrations(
         claude_mcp,
         codex_profile,
         items,
+        cli_distillers,
     }
 }
 
@@ -388,6 +392,15 @@ mod tests {
         assert_eq!(status.codex_mcp.id, "codex_mcp");
         assert_eq!(status.claude_mcp.id, "claude_mcp");
         assert_eq!(status.codex_profile.id, "codex_profile");
+        assert_eq!(status.cli_distillers.len(), 2);
+        assert!(status
+            .cli_distillers
+            .iter()
+            .any(|c| c.provider == graft_watcher::DistillerProvider::GeminiCli));
+        assert!(status
+            .cli_distillers
+            .iter()
+            .any(|c| c.provider == graft_watcher::DistillerProvider::AgyCli));
     }
 
     #[test]
