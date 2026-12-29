@@ -1,0 +1,22 @@
+[package]
+name = "graft-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local isolated-profile sawtooth anti-compaction proxy for OpenAI and Anthropic coding agents"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+graft-core.workspace = true
+http-body-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true

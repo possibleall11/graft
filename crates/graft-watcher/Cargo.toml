@@ -1,0 +1,18 @@
+[package]
+name = "graft-watcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-agent JSONL transcript parser, file watcher, and debounced async graph extractor"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+graft-core.workspace = true
+notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
