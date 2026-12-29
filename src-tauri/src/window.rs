@@ -1,0 +1,814 @@
+//! Dual-window management, native macOS 27 Liquid Glass / vibrancy surface setup,
+//! and screen-clamped geometry helpers for Graft's `"main"` sidebar and `"pill"`
+//! floating Dynamic Micro-Pill.
+
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Position, Size, WebviewWindow};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tracing::warn;
+
+fn resize_lock() -> &'static AsyncMutex<()> {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+/// Label of the main Reasoning Graph sidebar window.
+pub const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Label of the floating Dynamic Micro-Pill window.
+pub const PILL_WINDOW_LABEL: &str = "pill";
+
+/// Default logical width of the main sidebar in Reasoning Tree mode.
+pub const MAIN_TREE_WIDTH: f64 = 440.0;
+
+/// Expanded logical width of the main sidebar in Causal DAG mode.
+pub const MAIN_DAG_WIDTH: f64 = 760.0;
+
+/// Minimum logical width of the main sidebar (matches `tauri.conf.json`).
+pub const MAIN_MIN_WIDTH: f64 = 380.0;
+
+/// Minimum logical height of the main sidebar (matches `tauri.conf.json`).
+pub const MAIN_MIN_HEIGHT: f64 = 540.0;
+
+/// Minimum logical width allowed when dynamically resizing the Micro-Pill.
+pub const PILL_MIN_WIDTH: f64 = 48.0;
+
+/// Minimum logical height allowed when dynamically resizing the Micro-Pill.
+pub const PILL_MIN_HEIGHT: f64 = 24.0;
+
+/// Default logical width of the Micro-Pill at startup (matches `tauri.conf.json`).
+pub const PILL_DEFAULT_WIDTH: f64 = 96.0;
+
+/// Default logical height of the Micro-Pill at startup (matches `tauri.conf.json`).
+pub const PILL_DEFAULT_HEIGHT: f64 = 42.0;
+
+/// Right-edge margin (logical pixels) used when placing the Micro-Pill on startup.
+const PILL_STARTUP_MARGIN_RIGHT: f64 = 20.0;
+
+/// Top-edge margin (logical pixels) used when placing the Micro-Pill on startup.
+const PILL_STARTUP_MARGIN_TOP: f64 = 16.0;
+
+/// Monitor usable work area in logical coordinates (excludes menu bar & Dock).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkArea {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl WorkArea {
+    pub fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+
+    fn is_valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+}
+
+/// Window bounds in logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Serializable geometry returned by window-resizing IPC commands.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl From<WindowRect> for WindowGeometry {
+    fn from(r: WindowRect) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
+}
+
+/// Layout mode of the main companion window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MainPanelMode {
+    Tree,
+    Dag,
+}
+
+impl MainPanelMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tree" => Ok(Self::Tree),
+            "dag" => Ok(Self::Dag),
+            other => Err(format!(
+                "invalid main panel mode `{other}`: expected `tree` or `dag`"
+            )),
+        }
+    }
+
+    pub fn target_width(self) -> f64 {
+        match self {
+            Self::Tree => MAIN_TREE_WIDTH,
+            Self::Dag => MAIN_DAG_WIDTH,
+        }
+    }
+}
+
+/// Compute the clamped logical target rectangle for `"main"` when toggling between
+/// `"tree"` (`440px`) and `"dag"` (`760px`) modes within `work_area`.
+pub fn compute_main_panel_rect(
+    current: WindowRect,
+    mode: MainPanelMode,
+    work_area: WorkArea,
+) -> WindowRect {
+    let safe_x = if current.x.is_finite() { current.x } else { 0.0 };
+    let safe_y = if current.y.is_finite() { current.y } else { 0.0 };
+    let safe_h = if current.height.is_finite() && current.height > 0.0 {
+        current.height
+    } else {
+        780.0
+    };
+
+    if !work_area.is_valid() {
+        return WindowRect {
+            x: safe_x,
+            y: safe_y,
+            width: mode.target_width().max(MAIN_MIN_WIDTH),
+            height: safe_h.max(MAIN_MIN_HEIGHT),
+        };
+    }
+
+    let min_w = MAIN_MIN_WIDTH.min(work_area.width);
+    let min_h = MAIN_MIN_HEIGHT.min(work_area.height);
+    let width = mode.target_width().clamp(min_w, work_area.width);
+    let height = safe_h.clamp(min_h, work_area.height);
+
+    let max_x = (work_area.right() - width).max(work_area.x);
+    let max_y = (work_area.bottom() - height).max(work_area.y);
+    let x = safe_x.clamp(work_area.x, max_x);
+    let y = safe_y.clamp(work_area.y, max_y);
+
+    WindowRect {
+        x: x.round(),
+        y: y.round(),
+        width: width.round(),
+        height: height.round(),
+    }
+}
+
+/// Compute the clamped logical target rectangle for `"pill"` during dynamic state transitions
+/// (e.g. `76×30` resting ↔ `268×164` expanded ↔ `224×38` handoff toast).
+///
+/// When `anchor_right == true`, preserves the current right edge (`current.x + current.width`)
+/// so expanding the pill grows leftward instead of clipping past the right screen edge.
+pub fn compute_pill_resize_rect(
+    current: WindowRect,
+    target_width: f64,
+    target_height: f64,
+    anchor_right: bool,
+    work_area: WorkArea,
+) -> Result<WindowRect, String> {
+    if !target_width.is_finite() || !target_height.is_finite() {
+        return Err("pill target dimensions must be finite numbers".to_string());
+    }
+    if target_width <= 0.0 || target_height <= 0.0 {
+        return Err("pill target dimensions must be positive".to_string());
+    }
+
+    let safe_x = if current.x.is_finite() { current.x } else { 0.0 };
+    let safe_y = if current.y.is_finite() { current.y } else { 0.0 };
+    let safe_cur_w = if current.width.is_finite() && current.width > 0.0 {
+        current.width
+    } else {
+        PILL_DEFAULT_WIDTH
+    };
+
+    if !work_area.is_valid() {
+        let width = target_width.max(PILL_MIN_WIDTH);
+        let height = target_height.max(PILL_MIN_HEIGHT);
+        let x = if anchor_right {
+            safe_x + safe_cur_w - width
+        } else {
+            safe_x
+        };
+        return Ok(WindowRect {
+            x: x.round(),
+            y: safe_y.round(),
+            width: width.round(),
+            height: height.round(),
+        });
+    }
+
+    let min_w = PILL_MIN_WIDTH.min(work_area.width);
+    let min_h = PILL_MIN_HEIGHT.min(work_area.height);
+    let width = target_width.clamp(min_w, work_area.width);
+    let height = target_height.clamp(min_h, work_area.height);
+
+    let desired_x = if anchor_right {
+        (safe_x + safe_cur_w) - width
+    } else {
+        safe_x
+    };
+
+    let max_x = (work_area.right() - width).max(work_area.x);
+    let max_y = (work_area.bottom() - height).max(work_area.y);
+    let x = desired_x.clamp(work_area.x, max_x);
+    let y = safe_y.clamp(work_area.y, max_y);
+
+    Ok(WindowRect {
+        x: x.round(),
+        y: y.round(),
+        width: width.round(),
+        height: height.round(),
+    })
+}
+
+/// Compute a clean initial top-right desktop anchor for the Micro-Pill inside `work_area`.
+pub fn compute_initial_pill_position(
+    pill_width: f64,
+    pill_height: f64,
+    work_area: WorkArea,
+) -> (f64, f64) {
+    if !work_area.is_valid() {
+        return (20.0, 40.0);
+    }
+    let w = pill_width.clamp(1.0, work_area.width);
+    let h = pill_height.clamp(1.0, work_area.height);
+    let max_x = (work_area.right() - w).max(work_area.x);
+    let max_y = (work_area.bottom() - h).max(work_area.y);
+    let x = (work_area.right() - w - PILL_STARTUP_MARGIN_RIGHT).clamp(work_area.x, max_x);
+    let y = (work_area.y + PILL_STARTUP_MARGIN_TOP).clamp(work_area.y, max_y);
+    (x.round(), y.round())
+}
+
+/// Apply native macOS 27 Liquid Glass (`NSGlassEffectViewStyle::Clear`, `radius = 16.0`)
+/// to `"main"`, cleanly falling back to `NSVisualEffectMaterial::HudWindow` on macOS < 26.
+pub fn apply_main_window_surface(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        use window_vibrancy::{
+            apply_liquid_glass, apply_vibrancy, LiquidGlassOptions, NSGlassEffectViewStyle,
+            NSVisualEffectMaterial,
+        };
+
+        let glass_opts = LiquidGlassOptions::new(NSGlassEffectViewStyle::Clear).radius(16.0);
+        if let Err(err) = apply_liquid_glass(window, glass_opts) {
+            tracing::info!(
+                error = %err,
+                "NSGlassEffectView unavailable; falling back to NSVisualEffectMaterial::HudWindow"
+            );
+            if let Err(v_err) =
+                apply_vibrancy(window, NSVisualEffectMaterial::HudWindow, None, Some(16.0))
+            {
+                warn!(
+                    error = %v_err,
+                    "failed to apply macOS HudWindow vibrancy fallback on main window"
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+    }
+}
+
+/// Configure the `"pill"` window surface and initial desktop position.
+///
+/// Intentionally does NOT attach `NSGlassEffectView` or `NSVisualEffectView` to `"pill"` so
+/// dynamic capsule resizing (`76×30` ↔ `268×164` ↔ `224×38`) renders purely via transparent
+/// CSS rounding without AppKit square clipping artifacts.
+pub fn configure_pill_window(window: &WebviewWindow) {
+    if let Err(err) = window.set_visible_on_all_workspaces(true) {
+        warn!(error = %err, "failed to set visible_on_all_workspaces on pill window");
+    }
+
+    if let Some(work_area) = resolve_work_area(window) {
+        let (x, y) =
+            compute_initial_pill_position(PILL_DEFAULT_WIDTH, PILL_DEFAULT_HEIGHT, work_area);
+        if let Err(err) = window.set_position(Position::Logical(LogicalPosition::new(x, y))) {
+            warn!(error = %err, "failed to set initial top-right position for pill window");
+        }
+    }
+}
+
+/// Toggle visibility of `"main"` (shows + focuses when hidden; hides when visible).
+/// Returns the resulting visibility (`true` = visible).
+pub fn toggle_main_window(app: &AppHandle) -> Result<bool, String> {
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or_else(|| "main window not found".to_string())?;
+    let visible = window.is_visible().map_err(|e| e.to_string())?;
+    if visible {
+        window.hide().map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        let _ = window.unminimize();
+        window.show().map_err(|e| e.to_string())?;
+        let _ = window.set_focus();
+        Ok(true)
+    }
+}
+
+/// Show and focus `"main"`.
+pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or_else(|| "main window not found".to_string())?;
+    let _ = window.unminimize();
+    window.show().map_err(|e| e.to_string())?;
+    let _ = window.set_focus();
+    Ok(())
+}
+
+/// Toggle visibility of `"pill"`. Returns the resulting visibility (`true` = visible).
+pub fn toggle_pill_window(app: &AppHandle) -> Result<bool, String> {
+    let window = app
+        .get_webview_window(PILL_WINDOW_LABEL)
+        .ok_or_else(|| "pill window not found".to_string())?;
+    let visible = window.is_visible().map_err(|e| e.to_string())?;
+    if visible {
+        window.hide().map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        window.show().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
+/// Hide `"pill"`.
+pub fn hide_pill_window(app: &AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window(PILL_WINDOW_LABEL)
+        .ok_or_else(|| "pill window not found".to_string())?;
+    window.hide().map_err(|e| e.to_string())
+}
+
+/// Show `"pill"`.
+pub fn show_pill_window(app: &AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window(PILL_WINDOW_LABEL)
+        .ok_or_else(|| "pill window not found".to_string())?;
+    window.show().map_err(|e| e.to_string())
+}
+
+/// Resize `"main"` to `"tree"` (`440px`) or `"dag"` (`760px`), clamped to the current
+/// monitor's usable work area.
+///
+/// Serialized via `resize_lock()` and executed atomically (read + `set_size` + `set_position`)
+/// inside a single `run_on_main_thread` turn so concurrent IPC calls never interleave.
+pub async fn set_main_panel_mode(app: &AppHandle, mode_raw: &str) -> Result<WindowGeometry, String> {
+    let mode = MainPanelMode::parse(mode_raw)?;
+    let _guard = resize_lock().lock().await;
+    let app_handle = app.clone();
+    let (tx, rx) = oneshot::channel();
+
+    app.run_on_main_thread(move || {
+        let res = (|| {
+            let window = app_handle
+                .get_webview_window(MAIN_WINDOW_LABEL)
+                .ok_or_else(|| "main window not found".to_string())?;
+            let current = read_logical_window_rect(&window)?;
+            let work_area = resolve_work_area(&window).unwrap_or(WorkArea {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            });
+            let next = compute_main_panel_rect(current, mode, work_area);
+            apply_logical_rect(&window, next)?;
+            Ok(next.into())
+        })();
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("failed to schedule main panel resize on main thread: {e}"))?;
+
+    rx.await
+        .map_err(|_| "main panel resize task was cancelled".to_string())?
+}
+
+/// Dynamically resize `"pill"` to `(width, height)` clamped to the current monitor's
+/// work area. When `anchor_right` is `true`, preserves the top-right anchor so expanding
+/// the Dynamic Micro-Pill never clips off the right screen edge.
+///
+/// Serialized via `resize_lock()` and executed atomically (read + `set_size` + `set_position`)
+/// inside a single `run_on_main_thread` turn so rapid hover/click transitions never interleave
+/// or drift the right-edge anchor.
+pub async fn resize_pill_window(
+    app: &AppHandle,
+    width: f64,
+    height: f64,
+    anchor_right: bool,
+) -> Result<WindowGeometry, String> {
+    if !width.is_finite() || !height.is_finite() {
+        return Err("pill target dimensions must be finite numbers".to_string());
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return Err("pill target dimensions must be positive".to_string());
+    }
+
+    let _guard = resize_lock().lock().await;
+    let app_handle = app.clone();
+    let (tx, rx) = oneshot::channel();
+
+    app.run_on_main_thread(move || {
+        let res = (|| {
+            let window = app_handle
+                .get_webview_window(PILL_WINDOW_LABEL)
+                .ok_or_else(|| "pill window not found".to_string())?;
+            let current = read_logical_window_rect(&window)?;
+            let work_area = resolve_work_area(&window).unwrap_or(WorkArea {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            });
+            let next = compute_pill_resize_rect(current, width, height, anchor_right, work_area)?;
+            apply_logical_rect(&window, next)?;
+            Ok(next.into())
+        })();
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("failed to schedule pill resize on main thread: {e}"))?;
+
+    rx.await
+        .map_err(|_| "pill resize task was cancelled".to_string())?
+}
+
+fn safe_scale_factor(raw: f64) -> f64 {
+    if raw.is_finite() && raw > 0.0 {
+        raw
+    } else {
+        1.0
+    }
+}
+
+fn resolve_work_area(window: &WebviewWindow) -> Option<WorkArea> {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())?;
+    let scale = safe_scale_factor(monitor.scale_factor());
+    let wa = monitor.work_area();
+    Some(WorkArea {
+        x: f64::from(wa.position.x) / scale,
+        y: f64::from(wa.position.y) / scale,
+        width: f64::from(wa.size.width) / scale,
+        height: f64::from(wa.size.height) / scale,
+    })
+}
+
+fn read_logical_window_rect(window: &WebviewWindow) -> Result<WindowRect, String> {
+    let scale = safe_scale_factor(window.scale_factor().unwrap_or(1.0));
+    let pos = window.outer_position().map_err(|e| e.to_string())?;
+    let size = window.outer_size().map_err(|e| e.to_string())?;
+    Ok(WindowRect {
+        x: f64::from(pos.x) / scale,
+        y: f64::from(pos.y) / scale,
+        width: f64::from(size.width) / scale,
+        height: f64::from(size.height) / scale,
+    })
+}
+
+trait WindowFrameOps {
+    fn set_size(&mut self, width: f64, height: f64) -> Result<(), String>;
+    fn set_position(&mut self, x: f64, y: f64) -> Result<(), String>;
+}
+
+struct TauriWindowFrameOps<'a> {
+    window: &'a WebviewWindow,
+}
+
+impl WindowFrameOps for TauriWindowFrameOps<'_> {
+    fn set_size(&mut self, width: f64, height: f64) -> Result<(), String> {
+        self.window
+            .set_size(Size::Logical(LogicalSize::new(width, height)))
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_position(&mut self, x: f64, y: f64) -> Result<(), String> {
+        self.window
+            .set_position(Position::Logical(LogicalPosition::new(x, y)))
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Apply size BEFORE position so macOS `NSWindow::setContentSize:` (which anchors the
+/// bottom-left corner and shifts the top-left `y` upward when height grows) NEVER leaves
+/// the window drifted vertically. Finalizing with `set_position` (`setFrameTopLeftPoint:`)
+/// strictly locks the final top-left origin to `(next.x, next.y)`.
+fn apply_logical_rect_with_ops(
+    ops: &mut impl WindowFrameOps,
+    next: WindowRect,
+) -> Result<(), String> {
+    ops.set_size(next.width, next.height)?;
+    ops.set_position(next.x, next.y)?;
+    Ok(())
+}
+
+fn apply_logical_rect(window: &WebviewWindow, next: WindowRect) -> Result<(), String> {
+    let mut ops = TauriWindowFrameOps { window };
+    apply_logical_rect_with_ops(&mut ops, next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STANDARD_WORK_AREA: WorkArea = WorkArea {
+        x: 0.0,
+        y: 25.0,
+        width: 1440.0,
+        height: 875.0,
+    };
+
+    #[test]
+    fn pill_expand_anchor_right_preserves_right_edge_and_never_clips() {
+        // Resting pill 76x30 sitting 20px from right edge of a 1440px screen (right = 1420).
+        let current = WindowRect {
+            x: 1344.0,
+            y: 41.0,
+            width: 76.0,
+            height: 30.0,
+        };
+        let expanded =
+            compute_pill_resize_rect(current, 268.0, 164.0, true, STANDARD_WORK_AREA).unwrap();
+
+        assert_eq!(expanded.width, 268.0);
+        assert_eq!(expanded.height, 164.0);
+        assert_eq!(expanded.x + expanded.width, 1420.0);
+        assert_eq!(expanded.x, 1152.0);
+        assert_eq!(expanded.y, 41.0);
+        assert!(expanded.x + expanded.width <= STANDARD_WORK_AREA.right());
+    }
+
+    #[test]
+    fn pill_collapse_anchor_right_returns_to_same_right_edge() {
+        let expanded = WindowRect {
+            x: 1152.0,
+            y: 41.0,
+            width: 268.0,
+            height: 164.0,
+        };
+        let resting =
+            compute_pill_resize_rect(expanded, 76.0, 30.0, true, STANDARD_WORK_AREA).unwrap();
+
+        assert_eq!(resting.width, 76.0);
+        assert_eq!(resting.height, 30.0);
+        assert_eq!(resting.x, 1344.0);
+        assert_eq!(resting.x + resting.width, 1420.0);
+    }
+
+    #[test]
+    fn pill_resize_clamps_left_right_top_bottom_and_negative_secondary_monitor() {
+        let left_monitor = WorkArea {
+            x: -1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        // Pill tucked near left edge of left monitor; expanding with anchor_right must clamp to -1920.
+        let near_left = WindowRect {
+            x: -1900.0,
+            y: 1040.0,
+            width: 76.0,
+            height: 30.0,
+        };
+        let expanded = compute_pill_resize_rect(near_left, 268.0, 164.0, true, left_monitor).unwrap();
+        assert_eq!(expanded.x, -1920.0);
+        assert_eq!(expanded.y, 1080.0 - 164.0);
+        assert_eq!(expanded.width, 268.0);
+        assert_eq!(expanded.height, 164.0);
+
+        // Non-anchored expansion near right edge still clamps inside work area.
+        let near_right = WindowRect {
+            x: 1380.0,
+            y: 10.0,
+            width: 76.0,
+            height: 30.0,
+        };
+        let clamped =
+            compute_pill_resize_rect(near_right, 268.0, 164.0, false, STANDARD_WORK_AREA).unwrap();
+        assert_eq!(clamped.x, 1440.0 - 268.0);
+        assert_eq!(clamped.y, 25.0);
+    }
+
+    #[test]
+    fn pill_resize_rejects_non_positive_or_non_finite_dimensions() {
+        let current = WindowRect {
+            x: 100.0,
+            y: 100.0,
+            width: 76.0,
+            height: 30.0,
+        };
+        assert!(compute_pill_resize_rect(current, 0.0, 30.0, true, STANDARD_WORK_AREA).is_err());
+        assert!(compute_pill_resize_rect(current, -10.0, 30.0, true, STANDARD_WORK_AREA).is_err());
+        assert!(
+            compute_pill_resize_rect(current, f64::NAN, 30.0, true, STANDARD_WORK_AREA).is_err()
+        );
+        assert!(
+            compute_pill_resize_rect(current, 76.0, f64::INFINITY, true, STANDARD_WORK_AREA)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn main_panel_mode_expands_and_clamps_within_small_monitor() {
+        let current = WindowRect {
+            x: 980.0,
+            y: 40.0,
+            width: 440.0,
+            height: 780.0,
+        };
+        let dag = compute_main_panel_rect(current, MainPanelMode::Dag, STANDARD_WORK_AREA);
+        assert_eq!(dag.width, 760.0);
+        assert_eq!(dag.height, 780.0);
+        // Must shift left so right edge (x + 760) stays within 1440.
+        assert_eq!(dag.x, 1440.0 - 760.0);
+        assert_eq!(dag.y, 40.0);
+
+        let tree = compute_main_panel_rect(dag, MainPanelMode::Tree, STANDARD_WORK_AREA);
+        assert_eq!(tree.width, 440.0);
+        assert_eq!(tree.x, dag.x);
+
+        // Tiny monitor narrower than 760px clamps width to work_area.width.
+        let tiny = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 480.0,
+        };
+        let clamped_dag = compute_main_panel_rect(current, MainPanelMode::Dag, tiny);
+        assert_eq!(clamped_dag.width, 640.0);
+        assert_eq!(clamped_dag.height, 480.0);
+        assert_eq!(clamped_dag.x, 0.0);
+        assert_eq!(clamped_dag.y, 0.0);
+    }
+
+    #[test]
+    fn main_panel_mode_parser_handles_valid_and_invalid_values() {
+        assert_eq!(MainPanelMode::parse("tree").unwrap(), MainPanelMode::Tree);
+        assert_eq!(MainPanelMode::parse(" DAG ").unwrap(), MainPanelMode::Dag);
+        assert!(MainPanelMode::parse("kanban").is_err());
+    }
+
+    #[test]
+    fn initial_pill_position_sits_top_right_with_margin() {
+        let (x, y) = compute_initial_pill_position(96.0, 42.0, STANDARD_WORK_AREA);
+        assert_eq!(x, 1440.0 - 96.0 - 20.0);
+        assert_eq!(y, 25.0 + 16.0);
+    }
+
+    /// Simulates macOS AppKit / `tao` window geometry semantics:
+    /// - `set_size` (`NSWindow::setContentSize:`) keeps bottom-left fixed, shifting top `y`
+    ///   upward whenever `height` increases (`new_y = (y + height) - new_height`).
+    /// - `set_position` (`setFrameTopLeftPoint:`) sets top-left `(x, y)` directly.
+    struct MockMacOsWindow {
+        rect: WindowRect,
+    }
+
+    impl WindowFrameOps for MockMacOsWindow {
+        fn set_size(&mut self, width: f64, height: f64) -> Result<(), String> {
+            let bottom = self.rect.y + self.rect.height;
+            self.rect.y = bottom - height;
+            self.rect.width = width;
+            self.rect.height = height;
+            Ok(())
+        }
+
+        fn set_position(&mut self, x: f64, y: f64) -> Result<(), String> {
+            self.rect.x = x;
+            self.rect.y = y;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn macos_bottom_left_set_content_size_never_drifts_pill_or_dag_top_edge() {
+        // 1. Right-anchored pill expand 76x30 -> 268x164 near top of screen:
+        // must land on exact (1152, 41, 268, 164), NOT y = -93.
+        let resting = WindowRect {
+            x: 1344.0,
+            y: 41.0,
+            width: 76.0,
+            height: 30.0,
+        };
+        let mut pill = MockMacOsWindow { rect: resting };
+        let expanded =
+            compute_pill_resize_rect(resting, 268.0, 164.0, true, STANDARD_WORK_AREA).unwrap();
+        apply_logical_rect_with_ops(&mut pill, expanded).unwrap();
+        assert_eq!(pill.rect, expanded);
+        assert_eq!(pill.rect.x, 1152.0);
+        assert_eq!(pill.rect.y, 41.0);
+
+        // Collapse back to 76x30 lands on exact original coordinates.
+        let collapsed =
+            compute_pill_resize_rect(pill.rect, 76.0, 30.0, true, STANDARD_WORK_AREA).unwrap();
+        apply_logical_rect_with_ops(&mut pill, collapsed).unwrap();
+        assert_eq!(pill.rect, resting);
+
+        // 2. Bottom-clamped pill expand near bottom of screen lands on exact clamped y.
+        let near_bottom = WindowRect {
+            x: 1344.0,
+            y: 860.0,
+            width: 76.0,
+            height: 30.0,
+        };
+        let mut bottom_pill = MockMacOsWindow { rect: near_bottom };
+        let bottom_expanded =
+            compute_pill_resize_rect(near_bottom, 268.0, 164.0, true, STANDARD_WORK_AREA).unwrap();
+        apply_logical_rect_with_ops(&mut bottom_pill, bottom_expanded).unwrap();
+        assert_eq!(bottom_pill.rect, bottom_expanded);
+        assert_eq!(bottom_pill.rect.y, STANDARD_WORK_AREA.bottom() - 164.0);
+
+        // 3. Main panel DAG expand with both x clamp and height clamp lands on exact rect.
+        let small_work = WorkArea {
+            x: 0.0,
+            y: 25.0,
+            width: 1280.0,
+            height: 700.0,
+        };
+        let main_start = WindowRect {
+            x: 820.0,
+            y: 30.0,
+            width: 440.0,
+            height: 780.0,
+        };
+        let mut main_win = MockMacOsWindow { rect: main_start };
+        let dag_rect = compute_main_panel_rect(main_start, MainPanelMode::Dag, small_work);
+        apply_logical_rect_with_ops(&mut main_win, dag_rect).unwrap();
+        assert_eq!(main_win.rect, dag_rect);
+        assert_eq!(main_win.rect.x, 1280.0 - 760.0);
+        assert_eq!(main_win.rect.y, 25.0);
+        assert_eq!(main_win.rect.height, 700.0);
+    }
+
+    #[tokio::test]
+    async fn serialized_concurrent_pill_resizes_never_interleave_or_drift_right_anchor() {
+        use std::sync::{Arc, Mutex};
+
+        let resting = WindowRect {
+            x: 1344.0,
+            y: 41.0,
+            width: 76.0,
+            height: 30.0,
+        };
+        let win = Arc::new(Mutex::new(MockMacOsWindow { rect: resting }));
+        let serial = Arc::new(AsyncMutex::new(()));
+
+        // Simulate rapid concurrent expand / toast / collapse IPC invocations.
+        let ops = [
+            (268.0, 164.0),
+            (224.0, 38.0),
+            (268.0, 164.0),
+            (76.0, 30.0),
+        ];
+
+        let mut tasks = Vec::new();
+        for (w, h) in ops {
+            let win_c = Arc::clone(&win);
+            let serial_c = Arc::clone(&serial);
+            tasks.push(tokio::spawn(async move {
+                let _guard = serial_c.lock().await;
+                // Yield inside critical section to stress ordering; atomic read+size+pos runs together.
+                tokio::task::yield_now().await;
+                let mut locked = win_c.lock().unwrap();
+                let cur = locked.rect;
+                let next = compute_pill_resize_rect(cur, w, h, true, STANDARD_WORK_AREA).unwrap();
+                apply_logical_rect_with_ops(&mut *locked, next).unwrap();
+                // Every completed transition MUST preserve the exact right edge (1420) and y (41).
+                assert_eq!(locked.rect.x + locked.rect.width, 1420.0);
+                assert_eq!(locked.rect.y, 41.0);
+            }));
+        }
+
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        let final_rect = win.lock().unwrap().rect;
+        assert_eq!(final_rect.x + final_rect.width, 1420.0);
+        assert_eq!(final_rect.y, 41.0);
+    }
+}

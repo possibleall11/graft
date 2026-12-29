@@ -17,31 +17,33 @@
         "title": "Graft",
         "url": "index.html",
         "width": 440,
-        "height": 720,
+        "height": 780,
         "minWidth": 380,
-        "minHeight": 520,
+        "minHeight": 540,
         "resizable": true,
+        "decorations": false,
         "transparent": true,
-        "titleBarStyle": "Overlay",
-        "hiddenTitle": true
+        "visible": true,
+        "shadow": true
       },
       {
         "label": "pill",
         "title": "Graft Pill",
         "url": "pill.html",
-        "width": 76,
-        "height": 30,
+        "width": 96,
+        "height": 42,
         "resizable": false,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
         "shadow": false,
         "skipTaskbar": true,
-        "visible": true
+        "visible": true,
+        "visibleOnAllWorkspaces": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {

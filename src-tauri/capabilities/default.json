@@ -1,15 +1,18 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default window capabilities for Graft main sidebar and floating Dynamic Micro-Pill",
+  "description": "Least-privilege window, event, and app version capabilities for Graft main sidebar and floating Dynamic Micro-Pill",
   "windows": ["main", "pill"],
   "permissions": [
-    "core:default",
-    "core:window:allow-set-size",
-    "core:window:allow-set-position",
+    "core:app:allow-version",
+    "core:event:default",
+    "core:window:default",
+    "core:window:allow-start-dragging",
     "core:window:allow-show",
     "core:window:allow-hide",
+    "core:window:allow-minimize",
     "core:window:allow-set-focus",
-    "core:window:allow-start-dragging"
+    "core:window:allow-set-size",
+    "core:window:allow-set-position"
   ]
 }
