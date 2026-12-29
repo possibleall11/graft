@@ -1,4 +1,4 @@
-//! Dual-window management, native macOS 27 Liquid Glass / vibrancy surface setup,
+//! Dual-window management, native macOS vibrancy surface setup,
 //! and screen-clamped geometry helpers for Graft's `"main"` sidebar and `"pill"`
 //! floating Dynamic Micro-Pill.
 
@@ -261,25 +261,33 @@ pub fn compute_initial_pill_position(
     (x.round(), y.round())
 }
 
-/// Apply native macOS 27 Liquid Glass (`NSGlassEffectViewStyle::Clear`, `radius = 16.0`)
-/// to `"main"`, cleanly falling back to `NSVisualEffectMaterial::HudWindow` on macOS < 26.
+/// Apply native macOS vibrancy (`NSVisualEffectMaterial::UnderWindowBackground`,
+/// `NSVisualEffectState::Active`, `radius = 16.0`) to `"main"`, cleanly falling back to
+/// `NSVisualEffectMaterial::HudWindow` with `NSVisualEffectState::Active` if unavailable.
+///
+/// Locking `NSVisualEffectState::Active` keeps the window backdrop consistent across both
+/// focused and unfocused states instead of flipping opacity on focus/blur.
 pub fn apply_main_window_surface(window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
-        use window_vibrancy::{
-            apply_liquid_glass, apply_vibrancy, LiquidGlassOptions, NSGlassEffectViewStyle,
-            NSVisualEffectMaterial,
-        };
+        use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
 
-        let glass_opts = LiquidGlassOptions::new(NSGlassEffectViewStyle::Clear).radius(16.0);
-        if let Err(err) = apply_liquid_glass(window, glass_opts) {
+        if let Err(err) = apply_vibrancy(
+            window,
+            NSVisualEffectMaterial::UnderWindowBackground,
+            Some(NSVisualEffectState::Active),
+            Some(16.0),
+        ) {
             tracing::info!(
                 error = %err,
-                "NSGlassEffectView unavailable; falling back to NSVisualEffectMaterial::HudWindow"
+                "UnderWindowBackground vibrancy unavailable; falling back to NSVisualEffectMaterial::HudWindow"
             );
-            if let Err(v_err) =
-                apply_vibrancy(window, NSVisualEffectMaterial::HudWindow, None, Some(16.0))
-            {
+            if let Err(v_err) = apply_vibrancy(
+                window,
+                NSVisualEffectMaterial::HudWindow,
+                Some(NSVisualEffectState::Active),
+                Some(16.0),
+            ) {
                 warn!(
                     error = %v_err,
                     "failed to apply macOS HudWindow vibrancy fallback on main window"

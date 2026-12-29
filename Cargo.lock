@@ -1301,6 +1301,8 @@ name = "graft"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "dirs",
  "graft-core",
  "graft-proxy",
  "graft-watcher",
@@ -1311,6 +1313,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "window-vibrancy 0.9.0",
 ]
 
@@ -1335,14 +1338,12 @@ dependencies = [
 name = "graft-mcp"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "graft-core",
  "serde",
  "serde_json",
- "thiserror 2.0.27",
- "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1352,6 +1353,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bytes",
+ "chrono",
  "futures-util",
  "graft-core",
  "http-body-util",
@@ -1370,15 +1372,18 @@ name = "graft-watcher"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
  "dirs",
  "graft-core",
  "notify",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
