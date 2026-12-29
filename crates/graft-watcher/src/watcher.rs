@@ -24,6 +24,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+pub use crate::distiller::distill_session_backfill;
 use crate::distiller::{DebouncedDistiller, DistillApplyStats, DistillBatch, DistillerConfig};
 use crate::error::{Result, WatcherError};
 use crate::parsers::{
@@ -121,7 +122,7 @@ impl Default for WatcherConfig {
             fallback_scan_ms: DEFAULT_FALLBACK_SCAN_MS,
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
             scan_on_start: true,
-            initial_scan_max_age_secs: Some(24 * 3600),
+            initial_scan_max_age_secs: Some(14 * 24 * 3600),
             distill_on_initial_scan: false,
             auto_create_workspace: true,
             default_topic_title: "Active Session".to_string(),
@@ -457,6 +458,10 @@ struct WatcherRuntime {
     events_tx: broadcast::Sender<WatcherEvent>,
     distiller: Option<DebouncedDistiller>,
     sessions: HashMap<String, SessionRuntimeState>,
+    /// Transcript paths flagged as internal Graft distillation conversations
+    /// (`INTERNAL_DISTILL_SENTINEL`), mapped to their last observed byte length so
+    /// subsequent scans skip them in O(1) unless truncated/recreated.
+    ignored_internal_files: HashMap<PathBuf, u64>,
 }
 
 impl WatcherRuntime {
@@ -478,6 +483,7 @@ impl WatcherRuntime {
             events_tx,
             distiller: Some(distiller),
             sessions: HashMap::new(),
+            ignored_internal_files: HashMap::new(),
         }
     }
 
@@ -748,6 +754,18 @@ impl WatcherRuntime {
             modified: current_modified,
         } = item;
 
+        // Fast O(1) skip for transcripts already identified as internal Graft distill runs
+        // (re-inspect only if the file shrank/rotated).
+        if let Some(&ignored_len) = self.ignored_internal_files.get(&canon_path) {
+            if current_len >= ignored_len {
+                if current_len > ignored_len {
+                    self.ignored_internal_files.insert(canon_path, current_len);
+                }
+                return;
+            }
+            self.ignored_internal_files.remove(&canon_path);
+        }
+
         // Protect against cold-start historical storms across BOTH initial and fallback scans:
         // Inspect pre-existing state READ-ONLY here; do not mutate `self.preexisting_files`
         // until SQLite persistence succeeds!
@@ -826,6 +844,30 @@ impl WatcherRuntime {
             }
         };
 
+        // Infinite-loop immunity: completely ignore any transcript containing
+        // `INTERNAL_DISTILL_SENTINEL` (never persist, never emit events, never re-distill).
+        if delta.is_internal_distill {
+            self.ignored_internal_files
+                .insert(canon_path.clone(), delta.file_len);
+            let had_session = self.sessions.remove(&log_path_str).is_some();
+            self.preexisting_files.remove(&canon_path);
+            if had_session {
+                let store_for_cleanup = Arc::clone(&self.store);
+                let path_for_cleanup = log_path_str.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(guard) = store_for_cleanup.lock() {
+                        let _ = guard.set_session_active(&path_for_cleanup, false);
+                    }
+                })
+                .await;
+            }
+            debug!(
+                path = %canon_path.display(),
+                "ignoring internal Graft distillation transcript"
+            );
+            return;
+        }
+
         let evict_preexisting = rotated_below_startup_len || delta.was_truncated;
         let is_new_session = !self.sessions.contains_key(&log_path_str);
         let has_source_override = self.config.default_context_limits.contains_key(&source);
@@ -879,7 +921,6 @@ impl WatcherRuntime {
             return;
         }
         if is_new_session
-            && delta.new_byte_offset == 0
             && delta.turns.is_empty()
             && delta.latest_telemetry.is_none()
             && !delta.was_truncated

@@ -60,10 +60,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use distiller::{
     apply_distill_delta, build_gemini_url, build_ollama_url, build_openai_url, build_user_prompt,
-    parse_distill_delta_json, DebouncedDistiller, DistillAcceptanceOp, DistillApplyStats,
-    DistillBatch, DistillDelta, DistillEdgeOp, DistillNodeOp, DistillRejectionOp, Distiller,
-    DistillerConfig, DistillerProvider, DEFAULT_DISTILL_DEBOUNCE_MS, DEFAULT_DISTILL_TIMEOUT_MS,
-    DEFAULT_MAX_DELTA_CHARS, DEFAULT_MAX_TURNS_PER_BATCH, MAX_HTTP_RESPONSE_BYTES,
+    detect_cli_binary, detect_local_cli_distillers, distill_session_backfill,
+    parse_distill_delta_json, CliDistillerStatus, DebouncedDistiller, DistillAcceptanceOp,
+    DistillApplyStats, DistillBatch, DistillDelta, DistillEdgeOp, DistillNodeOp,
+    DistillRejectionOp, Distiller, DistillerConfig, DistillerProvider,
+    DEFAULT_CLI_DISTILL_TIMEOUT_MS, DEFAULT_DISTILL_DEBOUNCE_MS, DEFAULT_DISTILL_TIMEOUT_MS,
+    DEFAULT_MAX_DELTA_CHARS, DEFAULT_MAX_TURNS_PER_BATCH, INTERNAL_DISTILL_SENTINEL,
+    MAX_CLI_DISTILL_TIMEOUT_MS, MAX_HTTP_RESPONSE_BYTES,
 };
 pub use error::{Result, WatcherError};
 pub use parsers::{

@@ -15,9 +15,10 @@
 //!   `accept_node` with `VerdictBy::Auto`, enforcing workspace/topic isolation, never
 //!   promoting global red-lines automatically, and cleanly honoring Human Authority Locks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -27,13 +28,15 @@ use graft_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::error::{Result, WatcherError};
-use crate::parsers::{TurnRecord, TurnRole};
+pub use crate::parsers::INTERNAL_DISTILL_SENTINEL;
+use crate::parsers::{parse_transcript_incremental, IncrementalCursor, TurnRecord, TurnRole};
 use crate::watcher::{DistillCompletedEvent, DistillErrorEvent, WatcherEvent};
 use crate::AgentSource;
 
@@ -46,15 +49,28 @@ pub const DEFAULT_MAX_DELTA_CHARS: usize = 6_000;
 /// Default HTTP request timeout for distiller API calls (milliseconds).
 pub const DEFAULT_DISTILL_TIMEOUT_MS: u64 = 20_000;
 
+/// Default timeout for headless local CLI distiller invocations (milliseconds, 90s).
+pub const DEFAULT_CLI_DISTILL_TIMEOUT_MS: u64 = 90_000;
+
+/// Maximum permitted timeout for headless local CLI distiller invocations (milliseconds, 180s).
+pub const MAX_CLI_DISTILL_TIMEOUT_MS: u64 = 180_000;
+
 /// Default maximum recent turns retained per debounced session batch (1–2 exchanges).
 pub const DEFAULT_MAX_TURNS_PER_BATCH: usize = 4;
 
-/// Maximum upstream HTTP response body buffered from a distiller model (2 MiB).
+/// Maximum upstream HTTP or CLI stdout response body buffered from a distiller model (2 MiB).
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
+const MAX_BACKFILL_TURNS: usize = 60;
+const MIN_BACKFILL_DELTA_CHARS: usize = 24_000;
+const MAX_BACKFILL_DELTA_CHARS: usize = 48_000;
 const MAX_DIRECTORY_NODES: usize = 64;
 const MAX_CONCURRENT_DISTILLS: usize = 4;
 const DELTA_SCHEMA_KEYS: &[&str] = &["nodes_to_upsert", "rejections", "acceptances", "edges"];
+const GEMINI_CLI_INSTALL_HINT: &str = "npm i -g @google/gemini-cli";
+const AGY_CLI_INSTALL_HINT: &str = "Install Antigravity CLI (~/.gemini/bin/agy)";
+const GEMINI_CLI_INSTRUCTION: &str = "You are Graft's incremental reasoning graph distiller. Read the prompt and conversation delta from stdin and return ONLY strict DistillDelta JSON matching the schema provided on stdin (no commentary, no tool execution).";
 
 const SYSTEM_PROMPT: &str = r#"You are Graft's incremental reasoning graph distiller.
 Given a compact directory of existing reasoning nodes and a tiny recent 1-2 turn conversation delta, emit ONLY strict JSON matching this exact schema (no commentary outside JSON):
@@ -94,6 +110,178 @@ pub enum DistillerProvider {
     OpenAiCompatible,
     Gemini,
     Ollama,
+    GeminiCli,
+    AgyCli,
+}
+
+impl DistillerProvider {
+    /// Returns `true` when this provider invokes a local headless CLI binary
+    /// rather than an HTTP API endpoint.
+    pub fn is_cli(self) -> bool {
+        matches!(self, Self::GeminiCli | Self::AgyCli)
+    }
+}
+
+/// Detection status for a locally installed CLI-backed distiller backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CliDistillerStatus {
+    pub provider: DistillerProvider,
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub install_hint: &'static str,
+}
+
+/// Detect the executable binary for a local CLI distiller (`GeminiCli` or `AgyCli`).
+///
+/// Validation rules:
+/// - Non-CLI providers (`OpenAiCompatible`, `Gemini`, `Ollama`) always return `None`.
+/// - When `custom_path` is provided, non-empty, and NOT an `http://`/`https://` URL,
+///   it is validated strictly as an existing regular executable file (never executed
+///   through a shell and never silently falling back to another binary if invalid).
+/// - Otherwise checks provider-specific standard locations and `$PATH`.
+pub fn detect_cli_binary(
+    provider: DistillerProvider,
+    custom_path: Option<&str>,
+) -> Option<PathBuf> {
+    if !provider.is_cli() {
+        return None;
+    }
+
+    if let Some(raw_custom) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_http_url(raw_custom) {
+            let expanded = expand_tilde_path(raw_custom)?;
+            return validate_cli_binary_path(&expanded);
+        }
+    }
+
+    let home = dirs::home_dir();
+    match provider {
+        DistillerProvider::GeminiCli => {
+            if let Some(found) = find_executable_in_path("gemini") {
+                return Some(found);
+            }
+            let mut candidates = vec![
+                PathBuf::from("/opt/homebrew/bin/gemini"),
+                PathBuf::from("/usr/local/bin/gemini"),
+            ];
+            if let Some(ref h) = home {
+                candidates.push(h.join("Library").join("pnpm").join("gemini"));
+                candidates.push(h.join(".npm-global").join("bin").join("gemini"));
+                candidates.push(h.join(".local").join("bin").join("gemini"));
+            }
+            candidates
+                .into_iter()
+                .find_map(|p| validate_cli_binary_path(&p))
+        }
+        DistillerProvider::AgyCli => {
+            if let Some(ref h) = home {
+                let primary = h.join(".gemini").join("bin").join("agy");
+                if let Some(valid) = validate_cli_binary_path(&primary) {
+                    return Some(valid);
+                }
+            }
+            if let Some(found) = find_executable_in_path("agy") {
+                return Some(found);
+            }
+            let fallbacks = [
+                PathBuf::from("/opt/homebrew/bin/agy"),
+                PathBuf::from("/usr/local/bin/agy"),
+            ];
+            fallbacks
+                .into_iter()
+                .find_map(|p| validate_cli_binary_path(&p))
+        }
+        DistillerProvider::OpenAiCompatible
+        | DistillerProvider::Gemini
+        | DistillerProvider::Ollama => None,
+    }
+}
+
+/// Probe all supported local CLI distiller backends (`GeminiCli`, `AgyCli`) and report
+/// installation status, resolved binary path, and install instructions.
+pub fn detect_local_cli_distillers() -> Vec<CliDistillerStatus> {
+    let specs = [
+        (DistillerProvider::GeminiCli, GEMINI_CLI_INSTALL_HINT),
+        (DistillerProvider::AgyCli, AGY_CLI_INSTALL_HINT),
+    ];
+
+    specs
+        .into_iter()
+        .map(|(provider, install_hint)| {
+            let binary_path =
+                detect_cli_binary(provider, None).map(|p| p.to_string_lossy().to_string());
+            CliDistillerStatus {
+                provider,
+                installed: binary_path.is_some(),
+                binary_path,
+                install_hint,
+            }
+        })
+        .collect()
+}
+
+fn is_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = dirs::home_dir()?;
+        return Some(home.join(rest));
+    }
+    if trimmed == "~" {
+        return dirs::home_dir();
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn validate_cli_binary_path(path: &Path) -> Option<PathBuf> {
+    let s = path.to_str()?;
+    if s.is_empty() || s.contains('\0') || s.chars().any(|c| c.is_control()) || !path.is_absolute()
+    {
+        return None;
+    }
+    // `std::fs::metadata` follows symlinks (required for Homebrew / npm / pnpm symlinks)
+    // and rejects missing paths, broken symlinks, and directories.
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    Some(path.to_path_buf())
+}
+
+fn find_executable_in_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(binary_name);
+        if let Some(valid) = validate_cli_binary_path(&candidate) {
+            return Some(valid);
+        }
+    }
+    None
 }
 
 /// Configuration for the asynchronous incremental graph distiller.
@@ -104,6 +292,9 @@ pub struct DistillerConfig {
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
+    /// Optional explicit binary path override for CLI-backed providers (`GeminiCli`, `AgyCli`).
+    #[serde(default)]
+    pub cli_path: Option<String>,
     #[serde(default = "default_debounce_ms")]
     pub debounce_ms: u64,
     /// Optional hard upper bound (milliseconds) from the first queued turn before
@@ -132,6 +323,7 @@ impl fmt::Debug for DistillerConfig {
             .field("base_url", &self.base_url)
             .field("api_key", &redacted_key)
             .field("model", &self.model)
+            .field("cli_path", &self.cli_path)
             .field("debounce_ms", &self.debounce_ms)
             .field("max_wait_ms", &self.max_wait_ms)
             .field("max_delta_chars", &self.max_delta_chars)
@@ -165,6 +357,7 @@ impl Default for DistillerConfig {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: None,
             model: "gpt-4o-mini".to_string(),
+            cli_path: None,
             debounce_ms: DEFAULT_DISTILL_DEBOUNCE_MS,
             max_wait_ms: None,
             max_delta_chars: DEFAULT_MAX_DELTA_CHARS,
@@ -175,23 +368,63 @@ impl Default for DistillerConfig {
 }
 
 impl DistillerConfig {
+    /// Returns the optional custom CLI binary path override, preferring `cli_path`
+    /// and falling back to `base_url` when it is non-empty and not an HTTP(S) URL.
+    pub fn effective_cli_path(&self) -> Option<&str> {
+        if let Some(path) = self.cli_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(path);
+        }
+        let base = self.base_url.trim();
+        if !base.is_empty() && !is_http_url(base) {
+            return Some(base);
+        }
+        None
+    }
+
     /// Returns `true` if the distiller is enabled and sufficiently configured to
-    /// issue model calls. Cloud providers (`OpenAiCompatible`, `Gemini`) require a
-    /// non-empty `api_key`; local `Ollama` works without an `api_key`.
+    /// issue model calls.
+    /// - Cloud HTTP providers (`OpenAiCompatible`, `Gemini`) require non-empty
+    ///   `base_url`, `model`, and `api_key`.
+    /// - Local `Ollama` requires non-empty `base_url` and `model` (no `api_key`).
+    /// - Local CLI providers (`GeminiCli`, `AgyCli`) require a valid detected CLI
+    ///   binary (NO `api_key`, NO `base_url`, and optional `model`).
     pub fn is_active(&self) -> bool {
         if !self.enabled {
             return false;
         }
-        if self.base_url.trim().is_empty() || self.model.trim().is_empty() {
-            return false;
-        }
         match self.provider {
-            DistillerProvider::OpenAiCompatible | DistillerProvider::Gemini => self
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|k| !k.is_empty()),
-            DistillerProvider::Ollama => true,
+            DistillerProvider::OpenAiCompatible | DistillerProvider::Gemini => {
+                if self.base_url.trim().is_empty() || self.model.trim().is_empty() {
+                    return false;
+                }
+                self.api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|k| !k.is_empty())
+            }
+            DistillerProvider::Ollama => {
+                !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+            }
+            DistillerProvider::GeminiCli | DistillerProvider::AgyCli => {
+                detect_cli_binary(self.provider, self.effective_cli_path()).is_some()
+            }
+        }
+    }
+
+    /// Returns `true` when the distiller is enabled and ready to run for its
+    /// configured provider (HTTP credentials or detected local CLI binary).
+    pub fn is_configured(&self) -> bool {
+        self.is_active()
+    }
+
+    /// Effective timeout (milliseconds) for local CLI distiller invocations:
+    /// upgrades the HTTP default (`20s` or `0`) to `90s` and enforces a hard `180s` cap.
+    pub fn effective_cli_timeout_ms(&self) -> u64 {
+        if self.request_timeout_ms == 0 || self.request_timeout_ms == DEFAULT_DISTILL_TIMEOUT_MS {
+            DEFAULT_CLI_DISTILL_TIMEOUT_MS
+        } else {
+            self.request_timeout_ms
+                .clamp(500, MAX_CLI_DISTILL_TIMEOUT_MS)
         }
     }
 
@@ -344,6 +577,17 @@ impl Distiller {
         store: Arc<Mutex<GraftStore>>,
         batch: &DistillBatch,
     ) -> Result<Option<DistillApplyStats>> {
+        self.distill_batch_with_limits(store, batch, None, None)
+            .await
+    }
+
+    async fn distill_batch_with_limits(
+        &self,
+        store: Arc<Mutex<GraftStore>>,
+        batch: &DistillBatch,
+        max_turns_override: Option<usize>,
+        max_delta_chars_override: Option<usize>,
+    ) -> Result<Option<DistillApplyStats>> {
         let cfg = self.config();
         if !cfg.is_active() || batch.turns.is_empty() {
             return Ok(None);
@@ -377,15 +621,19 @@ impl Distiller {
         };
 
         // 2. Build compact user prompt (tiny recent turns + compact node directory).
+        let effective_max_turns = max_turns_override.unwrap_or(cfg.max_turns_per_batch).max(1);
+        let effective_max_chars = max_delta_chars_override
+            .unwrap_or(cfg.max_delta_chars)
+            .max(256);
         let user_prompt = build_user_prompt(
             &topic_nodes,
             &global_redlines,
             &batch.turns,
-            cfg.max_turns_per_batch.max(1),
-            cfg.max_delta_chars.max(256),
+            effective_max_turns,
+            effective_max_chars,
         );
 
-        // 3. Call configured provider over HTTP with per-request timeout & bounded response read.
+        // 3. Call configured provider (HTTP or local headless CLI) with bounded timeout & I/O.
         let raw_content = self.invoke_provider(&cfg, &user_prompt).await?;
 
         // 4. Extract strict JSON `DistillDelta` (handling markdown fences & prose).
@@ -554,8 +802,914 @@ impl Distiller {
                 }
                 extract_ollama_response_text(&resp_text)
             }
+            DistillerProvider::GeminiCli | DistillerProvider::AgyCli => {
+                self.invoke_cli_provider(cfg, user_prompt).await
+            }
         }
     }
+
+    async fn invoke_cli_provider(&self, cfg: &DistillerConfig, user_prompt: &str) -> Result<String> {
+        let binary_path = detect_cli_binary(cfg.provider, cfg.effective_cli_path()).ok_or_else(
+            || {
+                WatcherError::Distill(format!(
+                    "local CLI binary not found for provider {:?}",
+                    cfg.provider
+                ))
+            },
+        )?;
+
+        let model_opt = validate_cli_model(&cfg.model)?;
+        let sandbox = DistillSandboxDir::create_unique()?;
+        let timeout_ms = cfg.effective_cli_timeout_ms();
+        let timeout = Duration::from_millis(timeout_ms);
+        let timeout_secs = timeout.as_secs().clamp(1, MAX_CLI_DISTILL_TIMEOUT_MS / 1000);
+
+        let mut cmd = tokio::process::Command::new(&binary_path);
+        cmd.current_dir(sandbox.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env("NO_COLOR", "1")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_CTYPE", "UTF-8");
+
+        match cfg.provider {
+            DistillerProvider::GeminiCli => {
+                cmd.arg("-p")
+                    .arg(GEMINI_CLI_INSTRUCTION)
+                    .arg("--output-format")
+                    .arg("json");
+                if let Some(model) = model_opt {
+                    cmd.arg("-m").arg(model);
+                }
+            }
+            DistillerProvider::AgyCli => {
+                cmd.arg("--input-format")
+                    .arg("text")
+                    .arg("--output-format")
+                    .arg("json")
+                    .arg("--disable-slash-commands")
+                    .arg("--print-timeout")
+                    .arg(format!("{timeout_secs}s"));
+                if let Some(model) = model_opt {
+                    cmd.arg("--model").arg(model);
+                } else {
+                    cmd.arg("--effort").arg("low");
+                }
+            }
+            _ => unreachable!("invoke_cli_provider called for non-CLI provider"),
+        }
+
+        let stdin_payload = format!("{INTERNAL_DISTILL_SENTINEL}\n{SYSTEM_PROMPT}\n\n{user_prompt}");
+
+        let mut child = cmd.spawn().map_err(|err| {
+            WatcherError::Distill(format!(
+                "failed to spawn CLI distiller `{}`: {err}",
+                binary_path.display()
+            ))
+        })?;
+
+        let mut child_stdin = child.stdin.take();
+        let child_stdout = child.stdout.take();
+        let child_stderr = child.stderr.take();
+
+        let run_result = tokio::time::timeout(timeout, async {
+            let write_fut = async {
+                if let Some(mut stdin) = child_stdin.take() {
+                    if let Err(err) = stdin.write_all(stdin_payload.as_bytes()).await {
+                        if err.kind() != std::io::ErrorKind::BrokenPipe {
+                            return Err(WatcherError::Distill(format!(
+                                "failed writing prompt to CLI distiller stdin: {err}"
+                            )));
+                        }
+                    }
+                    let _ = stdin.shutdown().await;
+                    drop(stdin);
+                }
+                Ok::<(), WatcherError>(())
+            };
+
+            let stdout_fut = async {
+                match child_stdout {
+                    Some(out) => read_bounded_stream(out, MAX_HTTP_RESPONSE_BYTES).await,
+                    None => Ok(Vec::new()),
+                }
+            };
+
+            let stderr_fut = async {
+                match child_stderr {
+                    Some(err_stream) => {
+                        read_capped_drain_stream(err_stream, MAX_CLI_STDERR_BYTES).await
+                    }
+                    None => Ok(Vec::new()),
+                }
+            };
+
+            let (_, stdout_bytes, stderr_bytes) =
+                tokio::try_join!(write_fut, stdout_fut, stderr_fut)?;
+            let status = child.wait().await.map_err(|err| {
+                WatcherError::Distill(format!("failed waiting on CLI distiller process: {err}"))
+            })?;
+            Ok::<_, WatcherError>((status, stdout_bytes, stderr_bytes))
+        })
+        .await;
+
+        let (status, stdout_bytes, stderr_bytes) = match run_result {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(err)) => {
+                // Ensure runaway/overflowing child is terminated and reaped immediately.
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(WatcherError::Distill(format!(
+                    "CLI distiller ({:?}) timed out after {}ms",
+                    cfg.provider, timeout_ms
+                )));
+            }
+        };
+
+        let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+
+        if !status.success() {
+            let stdout_lossy = String::from_utf8_lossy(&stdout_bytes);
+            let code_desc = status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            let cleaned_stderr = strip_ansi_and_cr(&stderr_str);
+            let detail = if !cleaned_stderr.trim().is_empty() {
+                truncate_chars(cleaned_stderr.trim(), 240)
+            } else if let Some(json_err) = extract_cli_envelope_error(&stdout_lossy) {
+                truncate_chars(&json_err, 240)
+            } else {
+                let cleaned_stdout = strip_ansi_and_cr(&stdout_lossy);
+                truncate_chars(cleaned_stdout.trim(), 240)
+            };
+            return Err(WatcherError::Distill(format!(
+                "CLI distiller ({:?}) exited with code {code_desc}: {detail}",
+                cfg.provider
+            )));
+        }
+
+        let stdout_str = String::from_utf8(stdout_bytes).map_err(|err| {
+            WatcherError::Distill(format!("CLI distiller stdout was not valid UTF-8: {err}"))
+        })?;
+
+        extract_cli_response_text(&stdout_str)
+    }
+}
+
+/// Backfill-distill an existing session transcript from offset 0 into `(workspace_id, topic_id)`.
+///
+/// - Returns `Err(WatcherError::Config(_))` immediately when the distiller is disabled
+///   or unconfigured (so UI callers receive a clear actionable error rather than a silent skip).
+/// - Validates that `topic_id` exists, belongs to `workspace_id`, and is not archived
+///   before reading disk or returning empty-turn stats (`Ok(None)` when skipped).
+/// - Skips internal Graft distillation transcripts (`is_internal_distill == true`) cleanly.
+/// - Returns `Ok(Some(DistillApplyStats::default()))` without invoking the CLI/LLM when
+///   the transcript contains no user/assistant turns.
+/// - Selects up to the most recent `max_turns.clamp(1, 60)` turns and runs
+///   [`Distiller::distill_batch`] (inheriting archived-topic guards, cross-workspace
+///   isolation, and strict Human Authority Lock enforcement).
+pub async fn distill_session_backfill(
+    store: Arc<Mutex<GraftStore>>,
+    distiller: &Distiller,
+    log_path: &Path,
+    source: AgentSource,
+    workspace_id: &str,
+    topic_id: &str,
+    max_turns: usize,
+) -> Result<Option<DistillApplyStats>> {
+    // 1. Fail fast with a clear configuration error when disabled or unconfigured.
+    let cfg = distiller.config();
+    if !cfg.enabled {
+        return Err(WatcherError::Config(
+            "distiller is disabled; enable a distiller backend before backfilling a session"
+                .to_string(),
+        ));
+    }
+    if !cfg.is_active() {
+        let reason = if cfg.provider.is_cli() {
+            format!(
+                "CLI distiller ({:?}) binary was not found or cli_path is invalid",
+                cfg.provider
+            )
+        } else {
+            format!(
+                "distiller ({:?}) is not configured (verify base_url, model, and api_key)",
+                cfg.provider
+            )
+        };
+        return Err(WatcherError::Config(reason));
+    }
+
+    // 2. Enforce topic existence, workspace ownership, and non-archived guard BEFORE
+    //    parsing disk or taking the empty-turns fast path.
+    let ws_id_check = workspace_id.to_string();
+    let topic_id_check = topic_id.to_string();
+    let store_for_check = Arc::clone(&store);
+    let topic_active = tokio::task::spawn_blocking(move || {
+        let guard = store_for_check
+            .lock()
+            .map_err(|e| WatcherError::Sync(format!("store mutex poisoned: {e}")))?;
+        match guard.get_topic(&topic_id_check) {
+            Ok(topic)
+                if topic.workspace_id == ws_id_check && topic.status != TopicStatus::Archived =>
+            {
+                Ok(true)
+            }
+            Ok(_) | Err(GraftError::NotFound { .. }) => Ok(false),
+            Err(err) => Err(WatcherError::Core(err)),
+        }
+    })
+    .await
+    .map_err(|e| WatcherError::Sync(format!("backfill topic check join error: {e}")))??;
+
+    if !topic_active {
+        return Ok(None);
+    }
+
+    // 3. Parse session transcript off the async runtime.
+    let path_owned = log_path.to_path_buf();
+    let delta = tokio::task::spawn_blocking(move || {
+        parse_transcript_incremental(source, &path_owned, IncrementalCursor::default())
+    })
+    .await
+    .map_err(|e| WatcherError::Sync(format!("backfill transcript parse join error: {e}")))??;
+
+    if delta.is_internal_distill {
+        return Ok(None);
+    }
+
+    if delta.turns.is_empty() {
+        return Ok(Some(DistillApplyStats::default()));
+    }
+
+    let clamped_turns = max_turns.clamp(1, MAX_BACKFILL_TURNS);
+    let selected_turns = if delta.turns.len() > clamped_turns {
+        delta.turns[delta.turns.len() - clamped_turns..].to_vec()
+    } else {
+        delta.turns
+    };
+
+    let batch = DistillBatch {
+        session_key: log_path.to_string_lossy().to_string(),
+        workspace_id: workspace_id.to_string(),
+        topic_id: topic_id.to_string(),
+        source,
+        log_path: log_path.to_path_buf(),
+        external_session_id: delta.external_session_id,
+        turns: selected_turns,
+    };
+
+    let backfill_max_chars = cfg
+        .max_delta_chars
+        .clamp(MIN_BACKFILL_DELTA_CHARS, MAX_BACKFILL_DELTA_CHARS);
+
+    distiller
+        .distill_batch_with_limits(store, &batch, Some(clamped_turns), Some(backfill_max_chars))
+        .await
+}
+
+fn validate_cli_model(raw: &str) -> Result<Option<&str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(WatcherError::Distill(format!(
+            "rejected unsafe CLI model identifier: `{}`",
+            truncate_chars(trimmed, 80)
+        )));
+    }
+    Ok(Some(trimmed))
+}
+
+/// Per-invocation isolated empty sandbox directory (`0700` on Unix) created atomically
+/// with a unique UUID name and automatically removed on drop.
+struct DistillSandboxDir {
+    path: PathBuf,
+}
+
+impl DistillSandboxDir {
+    fn create_unique() -> Result<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..8 {
+            let path = base.join(format!("graft-distill-sandbox-{}", uuid::Uuid::new_v4()));
+            let create_res = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(false).mode(0o700);
+                    builder.create(&path)
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::DirBuilder::new().recursive(false).create(&path)
+                }
+            };
+            match create_res {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let meta = std::fs::symlink_metadata(&path)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(WatcherError::Distill(format!(
+                                "distill sandbox `{}` is not a regular directory",
+                                path.display()
+                            )));
+                        }
+                        let mode = meta.permissions().mode() & 0o777;
+                        if mode & 0o077 != 0 {
+                            let _ = std::fs::remove_dir_all(&path);
+                            return Err(WatcherError::Distill(format!(
+                                "distill sandbox `{}` had permissive mode {:o}",
+                                path.display(),
+                                mode
+                            )));
+                        }
+                    }
+                    return Ok(Self { path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(WatcherError::Distill(
+            "failed to allocate unique isolated distill sandbox directory".to_string(),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DistillSandboxDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+async fn read_bounded_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await.map_err(|err| {
+            WatcherError::Distill(format!("failed reading CLI distiller stdout: {err}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > max_bytes {
+            return Err(WatcherError::Distill(format!(
+                "CLI distiller stdout exceeded {max_bytes}-byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+async fn read_capped_drain_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    cap_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut chunk).await.map_err(|err| {
+            WatcherError::Distill(format!("failed reading CLI distiller stderr: {err}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() < cap_bytes {
+            let take = (cap_bytes - buf.len()).min(n);
+            buf.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(buf)
+}
+
+/// Strip ANSI CSI/OSC escape sequences and normalize `\r` spinner redraws to `\n`
+/// so CLI JSON envelopes preceded by terminal progress output parse cleanly.
+fn strip_ansi_and_cr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI sequence ends at final byte 0x40..=0x7E (`@`..=`~`).
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC sequence ends at BEL (`\x07`) or ST (`\x1b\\`).
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Extract candidate balanced `{ ... }` slices (including multi-line pretty-printed
+/// JSON objects) in O(N) time, tolerating leading chatter, quotes outside JSON, and
+/// unmatched braces in preceding prose. Returns spans ordered from LAST to FIRST
+/// because CLIs emit progress chatter before the terminal JSON envelope.
+const MAX_TRACKED_CLI_DEPTH: usize = 8;
+
+/// Single-pass O(N) collector of balanced `{ ... }` slices bucketed by remaining brace
+/// depth (`0..=MAX_TRACKED_CLI_DEPTH`), using bounded `VecDeque` ring buffers per depth.
+///
+/// Guarantees:
+/// - Inner nested objects (depth > 0) can NEVER evict outer spans at depth 0.
+/// - Ring-buffer eviction keeps the *last* `MAX_JSON_CANDIDATES` spans per depth so
+///   65+ leading chatter/NDJSON objects never drop the terminal CLI JSON envelope.
+/// - Trailing unmatched `{` characters in stderr/stdout chatter never discard
+///   already-closed depth-0 envelopes.
+/// - Strictly O(N) time and constant bounded memory on adversarial 2 MiB inputs.
+fn collect_cli_json_candidates_by_depth(cleaned: &str) -> Vec<Vec<(usize, usize)>> {
+    let mut buckets: Vec<VecDeque<(usize, usize)>> = (0..=MAX_TRACKED_CLI_DEPTH)
+        .map(|_| VecDeque::new())
+        .collect();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut overflow_depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in cleaned.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' if !stack.is_empty() || overflow_depth > 0 => {
+                in_string = true;
+            }
+            '{' => {
+                if stack.len() < MAX_BRACE_STACK_DEPTH {
+                    stack.push(idx);
+                } else {
+                    overflow_depth = overflow_depth.saturating_add(1);
+                }
+            }
+            '}' => {
+                if overflow_depth > 0 {
+                    overflow_depth -= 1;
+                } else if let Some(start) = stack.pop() {
+                    let rem_depth = stack.len();
+                    if rem_depth <= MAX_TRACKED_CLI_DEPTH {
+                        let bucket = &mut buckets[rem_depth];
+                        if bucket.len() >= MAX_JSON_CANDIDATES {
+                            bucket.pop_front();
+                        }
+                        bucket.push_back((start, idx + ch.len_utf8()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    buckets
+        .into_iter()
+        .map(|deque| deque.into_iter().rev().collect())
+        .collect()
+}
+
+/// Bounded O(N) fallback for inputs where leading prose contained BOTH an unmatched `{`
+/// AND an unclosed `"` before a pretty-printed JSON block. Only inspects the last few
+/// minimally-indented `{`-starting lines so inner indented array/object items never
+/// shadow the enclosing outer JSON envelope.
+fn collect_fallback_outer_line_json_spans(cleaned: &str) -> Vec<(usize, usize)> {
+    let mut line_starts: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0usize;
+
+    for line in cleaned.split_inclusive('\n') {
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if line[indent..].starts_with('{') {
+            line_starts.push((offset + indent, indent));
+        }
+        offset += line.len();
+    }
+
+    if line_starts.is_empty() {
+        return Vec::new();
+    }
+
+    // Prioritize shallowest-indented `{` lines first (outermost envelopes), and within
+    // the same indentation level prefer later lines first (terminal envelope over chatter).
+    line_starts.sort_by_key(|&(pos, indent)| (indent, std::cmp::Reverse(pos)));
+
+    let mut spans = Vec::new();
+    let mut remaining_budget = cleaned.len().min(MAX_HTTP_RESPONSE_BYTES);
+    for (start, _) in line_starts.into_iter().take(8) {
+        if remaining_budget == 0 {
+            break;
+        }
+        if let Some(end) = find_matching_brace_end_bounded(cleaned, start, &mut remaining_budget) {
+            spans.push((start, end));
+        }
+    }
+    spans
+}
+
+fn find_matching_brace_end_bounded(
+    input: &str,
+    start: usize,
+    remaining_budget: &mut usize,
+) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (rel_idx, ch) in input[start..].char_indices() {
+        let char_len = ch.len_utf8();
+        if *remaining_budget < char_len {
+            *remaining_budget = 0;
+            return None;
+        }
+        *remaining_budget -= char_len;
+
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => {
+                in_string = true;
+            }
+            '{' => {
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(start + rel_idx + char_len);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_strictly_nested_in(span: (usize, usize), enclosing: &[(usize, usize)]) -> bool {
+    enclosing
+        .iter()
+        .any(|&(os, oe)| os <= span.0 && span.1 <= oe && (os, oe) != span)
+}
+
+fn extract_cli_envelope_error(raw: &str) -> Option<String> {
+    let cleaned = strip_ansi_and_cr(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(err) = extract_error_from_json_value(&v) {
+            return Some(err);
+        }
+        // Full string is already a valid JSON object without an error; do not inspect nested fields.
+        if v.is_object() {
+            return None;
+        }
+    }
+
+    let mut valid_enclosing: Vec<(usize, usize)> = Vec::new();
+    let mut parse_budget = MAX_HTTP_RESPONSE_BYTES.saturating_mul(4);
+
+    for depth_spans in collect_cli_json_candidates_by_depth(trimmed) {
+        for span in depth_spans {
+            if is_strictly_nested_in(span, &valid_enclosing) {
+                continue;
+            }
+            let len = span.1.saturating_sub(span.0);
+            if len > parse_budget {
+                continue;
+            }
+            parse_budget = parse_budget.saturating_sub(len);
+            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[span.0..span.1]) {
+                if v.is_object() {
+                    valid_enclosing.push(span);
+                }
+                if let Some(err) = extract_error_from_json_value(&v) {
+                    return Some(err);
+                }
+            }
+        }
+    }
+
+    for span in collect_fallback_outer_line_json_spans(trimmed) {
+        if is_strictly_nested_in(span, &valid_enclosing) {
+            continue;
+        }
+        let len = span.1.saturating_sub(span.0);
+        if len > parse_budget {
+            continue;
+        }
+        parse_budget = parse_budget.saturating_sub(len);
+        if let Ok(v) = serde_json::from_str::<Value>(&trimmed[span.0..span.1]) {
+            if v.is_object() {
+                valid_enclosing.push(span);
+            }
+            if let Some(err) = extract_error_from_json_value(&v) {
+                return Some(err);
+            }
+        }
+    }
+    None
+}
+
+fn extract_nonempty_error_field(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let err_val = obj.get("error")?;
+    match err_val {
+        Value::Null | Value::Bool(false) => None,
+        Value::Bool(true) => Some("error=true".to_string()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                return None;
+            }
+            if let Some(msg) = map
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(msg.to_string());
+            }
+            Some(truncate_chars(&err_val.to_string(), 240))
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(&err_val.to_string(), 240))
+            }
+        }
+        Value::Number(_) => Some(err_val.to_string()),
+    }
+}
+
+fn looks_like_node_op(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.contains_key("kind") && obj.contains_key("title")
+}
+
+fn extract_error_from_json_value(v: &Value) -> Option<String> {
+    let obj = v.as_object()?;
+    if let Some(err_msg) = extract_nonempty_error_field(obj) {
+        return Some(err_msg);
+    }
+    if obj.get("is_error").and_then(Value::as_bool) == Some(true) {
+        for key in ["result", "response", "message", "text"] {
+            if let Some(s) = obj
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+        }
+        return Some("is_error=true".to_string());
+    }
+    if !looks_like_node_op(obj) {
+        if let Some(status) = obj.get("status").and_then(Value::as_str) {
+            if !status.eq_ignore_ascii_case("SUCCESS") && !status.eq_ignore_ascii_case("OK") {
+                return Some(format!("status={status}"));
+            }
+        }
+    }
+    if let Some(res_obj) = obj.get("result").and_then(Value::as_object) {
+        if let Some(nested_err) = extract_error_from_json_value(&Value::Object(res_obj.clone())) {
+            return Some(nested_err);
+        }
+    }
+    None
+}
+
+fn is_delta_object(map: &serde_json::Map<String, Value>) -> bool {
+    DELTA_SCHEMA_KEYS.iter().any(|k| map.contains_key(*k))
+}
+
+enum CliEnvelopeMatch {
+    Matched(Result<String>),
+    BareEmptyObject,
+    Unrelated,
+}
+
+fn unwrap_cli_json_envelope(v: &Value) -> CliEnvelopeMatch {
+    let Some(obj) = v.as_object() else {
+        return CliEnvelopeMatch::Unrelated;
+    };
+
+    if obj.is_empty() {
+        return CliEnvelopeMatch::BareEmptyObject;
+    }
+
+    // Check explicit `is_error`, non-empty `error`, or non-success envelope `status` first.
+    if obj.get("is_error").and_then(Value::as_bool) == Some(true) {
+        let err_msg = extract_error_from_json_value(v)
+            .unwrap_or_else(|| "CLI returned is_error=true".to_string());
+        return CliEnvelopeMatch::Matched(Err(WatcherError::Distill(format!(
+            "CLI distiller returned error envelope: {}",
+            truncate_chars(&err_msg, 240)
+        ))));
+    }
+    if let Some(err_msg) = extract_nonempty_error_field(obj) {
+        return CliEnvelopeMatch::Matched(Err(WatcherError::Distill(format!(
+            "CLI distiller returned error envelope: {}",
+            truncate_chars(&err_msg, 240)
+        ))));
+    }
+    if !looks_like_node_op(obj) {
+        if let Some(status) = obj.get("status").and_then(Value::as_str) {
+            if !status.eq_ignore_ascii_case("SUCCESS") && !status.eq_ignore_ascii_case("OK") {
+                let err_msg = extract_error_from_json_value(v)
+                    .unwrap_or_else(|| format!("CLI returned status={status}"));
+                return CliEnvelopeMatch::Matched(Err(WatcherError::Distill(format!(
+                    "CLI distiller returned error envelope: {}",
+                    truncate_chars(&err_msg, 240)
+                ))));
+            }
+        }
+    }
+
+    if let Some(structured) = obj.get("structured_output").and_then(Value::as_object) {
+        if is_delta_object(structured) {
+            return CliEnvelopeMatch::Matched(Ok(Value::Object(structured.clone()).to_string()));
+        }
+    }
+    if let Some(resp_val) = obj.get("response") {
+        if let Some(resp) = resp_val.as_str() {
+            return CliEnvelopeMatch::Matched(Ok(resp.to_string()));
+        }
+        if let Some(resp_obj) = resp_val.as_object() {
+            if is_delta_object(resp_obj) || resp_obj.is_empty() {
+                return CliEnvelopeMatch::Matched(Ok(Value::Object(resp_obj.clone()).to_string()));
+            }
+        }
+    }
+    if let Some(text) = obj.get("text").and_then(Value::as_str) {
+        return CliEnvelopeMatch::Matched(Ok(text.to_string()));
+    }
+    if let Some(res_val) = obj.get("result") {
+        if let Some(res_str) = res_val.as_str() {
+            return CliEnvelopeMatch::Matched(Ok(res_str.to_string()));
+        }
+        if let Some(res_obj) = res_val.as_object() {
+            match unwrap_cli_json_envelope(&Value::Object(res_obj.clone())) {
+                CliEnvelopeMatch::Matched(res) => return CliEnvelopeMatch::Matched(res),
+                CliEnvelopeMatch::BareEmptyObject => return CliEnvelopeMatch::BareEmptyObject,
+                CliEnvelopeMatch::Unrelated => {}
+            }
+        }
+    }
+    if is_delta_object(obj) {
+        return CliEnvelopeMatch::Matched(Ok(v.to_string()));
+    }
+    CliEnvelopeMatch::Unrelated
+}
+
+fn extract_cli_response_text(stdout: &str) -> Result<String> {
+    let cleaned = strip_ansi_and_cr(stdout);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err(WatcherError::Distill(
+            "CLI distiller returned empty stdout".to_string(),
+        ));
+    }
+
+    let mut saw_bare_empty = false;
+
+    // 1. Direct JSON object envelope (standard `gemini --output-format json` / `agy --output-format json`).
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        match unwrap_cli_json_envelope(&v) {
+            CliEnvelopeMatch::Matched(res) => return res,
+            CliEnvelopeMatch::BareEmptyObject => return Ok("{}".to_string()),
+            CliEnvelopeMatch::Unrelated => {
+                // Entire stdout is already a single valid JSON object that is neither a
+                // CLI envelope nor a DistillDelta; do not descend into its nested children.
+                if v.is_object() {
+                    return Ok(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    // 2. Depth-ordered (outermost first, last-to-first per depth) balanced JSON extraction.
+    //    Spans strictly contained inside a valid enclosing JSON object are never evaluated,
+    //    and bare `{}` is deferred so trailing debug `{}` never shadows a real envelope.
+    let mut valid_enclosing: Vec<(usize, usize)> = Vec::new();
+    let mut parse_budget = MAX_HTTP_RESPONSE_BYTES.saturating_mul(4);
+
+    for depth_spans in collect_cli_json_candidates_by_depth(trimmed) {
+        for span in depth_spans {
+            if is_strictly_nested_in(span, &valid_enclosing) {
+                continue;
+            }
+            let len = span.1.saturating_sub(span.0);
+            if len > parse_budget {
+                continue;
+            }
+            parse_budget = parse_budget.saturating_sub(len);
+            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[span.0..span.1]) {
+                if v.is_object() {
+                    valid_enclosing.push(span);
+                }
+                match unwrap_cli_json_envelope(&v) {
+                    CliEnvelopeMatch::Matched(res) => return res,
+                    CliEnvelopeMatch::BareEmptyObject => saw_bare_empty = true,
+                    CliEnvelopeMatch::Unrelated => {}
+                }
+            }
+        }
+    }
+
+    // 3. Bounded minimally-indented `{`-line fallback for prose containing both an
+    //    unmatched `{` and an unclosed `"` before a pretty-printed JSON block.
+    for span in collect_fallback_outer_line_json_spans(trimmed) {
+        if is_strictly_nested_in(span, &valid_enclosing) {
+            continue;
+        }
+        let len = span.1.saturating_sub(span.0);
+        if len > parse_budget {
+            continue;
+        }
+        parse_budget = parse_budget.saturating_sub(len);
+        if let Ok(v) = serde_json::from_str::<Value>(&trimmed[span.0..span.1]) {
+            if v.is_object() {
+                valid_enclosing.push(span);
+            }
+            match unwrap_cli_json_envelope(&v) {
+                CliEnvelopeMatch::Matched(res) => return res,
+                CliEnvelopeMatch::BareEmptyObject => saw_bare_empty = true,
+                CliEnvelopeMatch::Unrelated => {}
+            }
+        }
+    }
+
+    if saw_bare_empty {
+        return Ok("{}".to_string());
+    }
+
+    // 4. Fallback to cleaned stdout if CLI emitted plain text / markdown-fenced JSON.
+    Ok(trimmed.to_string())
 }
 
 async fn read_bounded_response_text(mut resp: reqwest::Response, max_bytes: usize) -> Result<String> {

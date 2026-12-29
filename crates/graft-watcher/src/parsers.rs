@@ -41,6 +41,11 @@ pub const DEFAULT_CLAUDE_CONTEXT_LIMIT: u64 = 200_000;
 /// Maximum buffered byte length of a single JSONL line before draining safely (4 MiB).
 pub const MAX_JSONL_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Sentinel marker prepended to prompts issued by Graft's own CLI-backed distillers
+/// so `SessionWatcher` completely ignores those internal transcripts and can never
+/// trigger an infinite distillation feedback loop.
+pub const INTERNAL_DISTILL_SENTINEL: &str = "[GRAFT_INTERNAL_DISTILL_TURN]";
+
 /// Conversational role extracted from a transcript line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,6 +196,11 @@ pub struct ParsedTranscriptDelta {
     pub malformed_lines: usize,
     pub partial_trailing_bytes: usize,
     pub last_event_at: Option<String>,
+    /// `true` when any record in this delta contains [`INTERNAL_DISTILL_SENTINEL`],
+    /// signaling an internal Graft distillation conversation that `SessionWatcher`
+    /// must completely ignore.
+    #[serde(default)]
+    pub is_internal_distill: bool,
 }
 
 impl ParsedTranscriptDelta {
@@ -380,11 +390,12 @@ pub fn parse_transcript_incremental_with_limit(
     let mut file = File::open(path)?;
     let initial_file_len = file.metadata()?.len();
 
-    let (mut pos, mut line_cursor, was_truncated) = if initial_file_len < cursor.byte_offset {
+    let (start_offset, mut line_cursor, was_truncated) = if initial_file_len < cursor.byte_offset {
         (0_u64, 0_u64, true)
     } else {
         (cursor.byte_offset, cursor.line_cursor, false)
     };
+    let mut pos = start_offset;
 
     let mut delta = ParsedTranscriptDelta {
         source,
@@ -412,6 +423,7 @@ pub fn parse_transcript_incremental_with_limit(
         malformed_lines: 0,
         partial_trailing_bytes: 0,
         last_event_at: None,
+        is_internal_distill: false,
     };
 
     if initial_file_len == pos {
@@ -496,7 +508,109 @@ pub fn parse_transcript_incremental_with_limit(
     delta.file_len = delta
         .file_len
         .max(pos.saturating_add(delta.partial_trailing_bytes as u64));
+
+    // Precise Turn-0 sentinel check: flag `is_internal_distill` ONLY when the
+    // transcript's very first non-boilerplate user message starts with
+    // `INTERNAL_DISTILL_SENTINEL`. Never trigger on assistant output, thinking,
+    // SYSTEM_MESSAGE, or later turns that mention the sentinel in prose.
+    if let Some(first_user_turn) = delta.turns.iter().find(|t| t.role == TurnRole::User) {
+        if first_user_turn
+            .text
+            .trim_start()
+            .starts_with(INTERNAL_DISTILL_SENTINEL)
+            && (start_offset == 0
+                || !has_prior_user_turn_before(source, path, start_offset, max_line_bytes)?)
+        {
+            delta.is_internal_distill = true;
+        }
+    }
+
     Ok(delta)
+}
+
+/// Inspect `0..prefix_end_offset` of `path` to determine whether any non-boilerplate
+/// user turn occurred prior to `prefix_end_offset`. Stops immediately upon finding
+/// the first user turn so normal conversations return `true` in O(1) lines.
+fn has_prior_user_turn_before(
+    source: AgentSource,
+    path: &Path,
+    prefix_end_offset: u64,
+    max_line_bytes: usize,
+) -> Result<bool> {
+    use std::io::Read;
+
+    if prefix_end_offset == 0 {
+        return Ok(false);
+    }
+    let file = File::open(path)?;
+    let limited = file.take(prefix_end_offset);
+    let mut reader = BufReader::new(limited);
+    let mut buf = Vec::with_capacity(4096.min(max_line_bytes.max(64)));
+
+    let mut probe = ParsedTranscriptDelta {
+        source,
+        log_path: path.to_path_buf(),
+        external_session_id: None,
+        cwd: None,
+        cwd_provenance: None,
+        model: None,
+        latest_telemetry: None,
+        context_limit_hint: None,
+        turns: Vec::new(),
+        turn_end_offsets: Vec::new(),
+        new_byte_offset: 0,
+        new_line_cursor: 0,
+        file_len: prefix_end_offset,
+        was_truncated: false,
+        malformed_lines: 0,
+        partial_trailing_bytes: 0,
+        last_event_at: None,
+        is_internal_distill: false,
+    };
+
+    let mut line_num: u64 = 0;
+    let mut offset: u64 = 0;
+    loop {
+        match read_bounded_line(&mut reader, &mut buf, max_line_bytes)? {
+            BoundedLineRead::Eof | BoundedLineRead::Incomplete(_) => break,
+            BoundedLineRead::TooLongComplete(bytes) => {
+                offset = offset.saturating_add(bytes);
+                line_num = line_num.saturating_add(1);
+                continue;
+            }
+            BoundedLineRead::Complete(bytes) => {
+                offset = offset.saturating_add(bytes);
+                line_num = line_num.saturating_add(1);
+
+                let Ok(line_text) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                let trimmed = line_text.trim_end_matches(['\r', '\n']).trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                probe.turns.clear();
+                probe.turn_end_offsets.clear();
+                match source {
+                    AgentSource::Antigravity => {
+                        parse_antigravity_record(&value, line_num, offset, &mut probe)
+                    }
+                    AgentSource::Codex => parse_codex_record(&value, line_num, offset, &mut probe),
+                    AgentSource::ClaudeCode => {
+                        parse_claude_record(&value, line_num, offset, &mut probe)
+                    }
+                }
+                if probe.turns.iter().any(|t| t.role == TurnRole::User) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 enum BoundedLineRead {

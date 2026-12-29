@@ -15,12 +15,14 @@ use graft_core::{
 };
 use graft_watcher::{
     apply_distill_delta, build_gemini_url, build_ollama_url, build_openai_url,
-    compute_session_status, is_transcript_file, load_session_meta, parse_distill_delta_json,
+    compute_session_status, detect_cli_binary, detect_local_cli_distillers,
+    distill_session_backfill, is_transcript_file, load_session_meta, parse_distill_delta_json,
     parse_transcript_incremental, parse_transcript_incremental_with_limit, strip_user_request_tags,
-    AgentSource, DebouncedDistiller, DistillAcceptanceOp, DistillBatch, DistillDelta,
-    DistillEdgeOp, DistillNodeOp, DistillRejectionOp, Distiller, DistillerConfig,
+    AgentSource, DebouncedDistiller, DistillAcceptanceOp, DistillApplyStats, DistillBatch,
+    DistillDelta, DistillEdgeOp, DistillNodeOp, DistillRejectionOp, Distiller, DistillerConfig,
     DistillerProvider, IncrementalCursor, SessionHealthStatus, SessionWatcher, TurnRecord,
-    TurnRole, WatchRoot, WatcherConfig, WatcherEvent, MAX_HTTP_RESPONSE_BYTES,
+    TurnRole, WatchRoot, WatcherConfig, WatcherEvent, DEFAULT_CLI_DISTILL_TIMEOUT_MS,
+    INTERNAL_DISTILL_SENTINEL, MAX_CLI_DISTILL_TIMEOUT_MS, MAX_HTTP_RESPONSE_BYTES,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -3674,5 +3676,2356 @@ async fn distiller_skips_archived_and_deleted_topics_with_zero_llm_calls_and_zer
             .unwrap()
             .is_empty(),
         "topic archived mid-flight must have 0 mutated nodes"
+    );
+}
+
+// =============================================================================
+// 6. Feature 5A: Headless CLI Distillers (GeminiCli / AgyCli), Infinite-Loop
+//    Immunity, Startup Scan Window, & Active-Session Backfill Import
+// =============================================================================
+
+#[cfg(unix)]
+fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write mock script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod +x mock script");
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_distiller_binary_detection_config_and_default_scan_window() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("cli-detect");
+
+    // 1. Serde serialization names and `is_cli()` classification.
+    assert_eq!(
+        serde_json::to_string(&DistillerProvider::GeminiCli).unwrap(),
+        "\"gemini_cli\""
+    );
+    assert_eq!(
+        serde_json::to_string(&DistillerProvider::AgyCli).unwrap(),
+        "\"agy_cli\""
+    );
+    assert_eq!(
+        serde_json::from_str::<DistillerProvider>("\"gemini_cli\"").unwrap(),
+        DistillerProvider::GeminiCli
+    );
+    assert_eq!(
+        serde_json::from_str::<DistillerProvider>("\"agy_cli\"").unwrap(),
+        DistillerProvider::AgyCli
+    );
+    assert!(DistillerProvider::GeminiCli.is_cli());
+    assert!(DistillerProvider::AgyCli.is_cli());
+    assert!(!DistillerProvider::OpenAiCompatible.is_cli());
+    assert!(!DistillerProvider::Gemini.is_cli());
+    assert!(!DistillerProvider::Ollama.is_cli());
+
+    // 2. Non-CLI providers always return None from detect_cli_binary.
+    let valid_bin = write_executable_script(tmp.path(), "mock-cli", "#!/bin/sh\necho ok\n");
+    let valid_str = valid_bin.to_string_lossy().to_string();
+    assert_eq!(
+        detect_cli_binary(DistillerProvider::OpenAiCompatible, Some(&valid_str)),
+        None
+    );
+    assert_eq!(
+        detect_cli_binary(DistillerProvider::Gemini, Some(&valid_str)),
+        None
+    );
+    assert_eq!(
+        detect_cli_binary(DistillerProvider::Ollama, Some(&valid_str)),
+        None
+    );
+
+    // 3. Valid executable file accepted; directory, non-executable file, nonexistent,
+    //    and shell injection strings rejected strictly.
+    assert_eq!(
+        detect_cli_binary(DistillerProvider::GeminiCli, Some(&valid_str)),
+        Some(valid_bin.clone())
+    );
+    assert_eq!(
+        detect_cli_binary(DistillerProvider::AgyCli, Some(&valid_str)),
+        Some(valid_bin.clone())
+    );
+
+    // Directory must be rejected.
+    let dir_str = tmp.path().to_string_lossy().to_string();
+    assert_eq!(
+        detect_cli_binary(DistillerProvider::GeminiCli, Some(&dir_str)),
+        None
+    );
+    assert_eq!(
+        detect_cli_binary(DistillerProvider::AgyCli, Some(&dir_str)),
+        None
+    );
+
+    // Non-executable regular file must be rejected.
+    let non_exec = tmp.path().join("not-exec.txt");
+    fs::write(&non_exec, "plain text").unwrap();
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        detect_cli_binary(
+            DistillerProvider::GeminiCli,
+            Some(&non_exec.to_string_lossy())
+        ),
+        None
+    );
+
+    // Nonexistent path & shell injection strings must be rejected (even if real `agy` exists!).
+    assert_eq!(
+        detect_cli_binary(
+            DistillerProvider::AgyCli,
+            Some("/nonexistent/graft/fake-agy")
+        ),
+        None
+    );
+    assert_eq!(
+        detect_cli_binary(DistillerProvider::AgyCli, Some("/bin/sh -c 'whoami'")),
+        None
+    );
+    assert_eq!(
+        detect_cli_binary(DistillerProvider::GeminiCli, Some("gemini; rm -rf /")),
+        None
+    );
+
+    // 4. `detect_local_cli_distillers` reports both CLI backends with install hints.
+    let statuses = detect_local_cli_distillers();
+    assert_eq!(statuses.len(), 2);
+    let gem_status = statuses
+        .iter()
+        .find(|s| s.provider == DistillerProvider::GeminiCli)
+        .expect("GeminiCli status present");
+    assert_eq!(gem_status.install_hint, "npm i -g @google/gemini-cli");
+    assert_eq!(gem_status.installed, gem_status.binary_path.is_some());
+    let agy_status = statuses
+        .iter()
+        .find(|s| s.provider == DistillerProvider::AgyCli)
+        .expect("AgyCli status present");
+    assert!(!agy_status.install_hint.is_empty());
+    assert_eq!(agy_status.installed, agy_status.binary_path.is_some());
+
+    // 5. `DistillerConfig::is_configured` / `is_active` work with ZERO API key & optional model.
+    let cli_cfg = DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::GeminiCli,
+        base_url: "https://api.openai.com/v1".to_string(),
+        api_key: None,
+        model: String::new(),
+        cli_path: Some(valid_str.clone()),
+        ..DistillerConfig::default()
+    };
+    assert!(cli_cfg.is_configured());
+    assert!(cli_cfg.is_active());
+    assert_eq!(
+        cli_cfg.effective_cli_timeout_ms(),
+        DEFAULT_CLI_DISTILL_TIMEOUT_MS
+    );
+
+    // Timeout cap enforcement (500s clamped to 180s).
+    let long_timeout_cfg = DistillerConfig {
+        request_timeout_ms: 500_000,
+        ..cli_cfg.clone()
+    };
+    assert_eq!(
+        long_timeout_cfg.effective_cli_timeout_ms(),
+        MAX_CLI_DISTILL_TIMEOUT_MS
+    );
+
+    // Disabled CLI config is not configured.
+    let disabled_cfg = DistillerConfig {
+        enabled: false,
+        ..cli_cfg.clone()
+    };
+    assert!(!disabled_cfg.is_configured());
+
+    // Fallback: `base_url` as custom binary path when `cli_path: None` and not an HTTP URL.
+    let base_url_override = DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        base_url: valid_str,
+        api_key: None,
+        model: String::new(),
+        cli_path: None,
+        ..DistillerConfig::default()
+    };
+    assert!(base_url_override.is_configured());
+
+    // Legacy JSON settings without `cli_path` deserialize cleanly.
+    let legacy_json = json!({
+        "enabled": true,
+        "provider": "gemini_cli",
+        "base_url": "",
+        "api_key": null,
+        "model": ""
+    });
+    let parsed_cfg: DistillerConfig = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(parsed_cfg.cli_path, None);
+    assert_eq!(parsed_cfg.provider, DistillerProvider::GeminiCli);
+
+    // 6. Startup scan window widened to 14 days while keeping `distill_on_initial_scan: false`.
+    let default_watcher = WatcherConfig::default();
+    assert_eq!(
+        default_watcher.initial_scan_max_age_secs,
+        Some(14 * 24 * 3600)
+    );
+    assert!(!default_watcher.distill_on_initial_scan);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gemini_cli_headless_distill_stdin_flags_sandbox_and_human_lock() {
+    let tmp = TempDir::new("gemini-cli-mock");
+    let capture_args = tmp.path().join("args.txt");
+    let capture_stdin = tmp.path().join("stdin.txt");
+    let capture_env = tmp.path().join("env.txt");
+    let capture_pwd = tmp.path().join("pwd.txt");
+    let capture_mode = tmp.path().join("mode.txt");
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id, locked_id) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/gemini-cli-demo", None)
+            .unwrap();
+        let topic = g
+            .create_topic(&ws.id, "CLI Distillation", "", true)
+            .unwrap();
+        let mut locked = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::RedLine,
+            "Never call external shell eval",
+        );
+        locked.detail = "Strict human-locked security invariant".to_string();
+        locked.status = NodeStatus::Accepted;
+        locked.verdict_by = Some(VerdictBy::Human);
+        locked.human_locked = true;
+        let locked_node = g.create_node(locked).unwrap();
+        (ws.id, topic.id, locked_node.id)
+    };
+
+    let delta_json = json!({
+        "nodes_to_upsert": [
+            {
+                "id": locked_id,
+                "kind": "red_line",
+                "title": "HOSTILE OVERWRITE",
+                "detail": "Should be blocked by Human Authority Lock",
+                "status": "rejected"
+            },
+            {
+                "temp_id": "g1",
+                "kind": "goal",
+                "title": "Distill via local Gemini CLI with zero API key",
+                "detail": "Spawn gemini -p ... --output-format json using local OAuth"
+            }
+        ],
+        "rejections": [
+            { "node_id": locked_id, "reason": "Attempted auto reject of locked node" }
+        ],
+        "acceptances": [],
+        "edges": [
+            { "from_id": "g1", "to_id": locked_id, "kind": "based_on" }
+        ]
+    })
+    .to_string();
+    let envelope = json!({
+        "response": delta_json,
+        "stats": { "promptTokens": 420, "candidatesTokens": 85 }
+    })
+    .to_string();
+    let envelope_path = tmp.path().join("envelope.json");
+    fs::write(&envelope_path, &envelope).unwrap();
+
+    let script_body = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{args}"
+cat > "{stdin}"
+pwd > "{pwd}"
+ls -ld . | awk '{{print $1}}' > "{mode}"
+printf 'NO_COLOR=%s\nLANG=%s\nLC_CTYPE=%s\n' "$NO_COLOR" "$LANG" "$LC_CTYPE" > "{env}"
+cat "{envelope}"
+"#,
+        args = capture_args.display(),
+        stdin = capture_stdin.display(),
+        pwd = capture_pwd.display(),
+        mode = capture_mode.display(),
+        env = capture_env.display(),
+        envelope = envelope_path.display(),
+    );
+    let mock_gemini = write_executable_script(tmp.path(), "mock-gemini", &script_body);
+
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::GeminiCli,
+        base_url: String::new(),
+        api_key: None,
+        model: "gemini-2.5-flash".to_string(),
+        cli_path: Some(mock_gemini.to_string_lossy().to_string()),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    assert!(distiller.is_active());
+
+    let batch = DistillBatch {
+        session_key: "sess-gemini-cli".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: topic_id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/mock/transcript.jsonl"),
+        external_session_id: Some("conv-gem-cli".to_string()),
+        turns: vec![
+            sample_turn(TurnRole::User, "Let's use local Gemini CLI without an API key.", 1),
+            sample_turn(
+                TurnRole::Assistant,
+                "Agreed: invoking gemini headless mode in an isolated sandbox dir.",
+                2,
+            ),
+        ],
+    };
+
+    let stats = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("gemini_cli distill succeeds")
+        .expect("stats returned");
+
+    assert_eq!(stats.nodes_created, 1);
+    assert_eq!(stats.edges_created, 1);
+    assert_eq!(stats.skipped_human_locked, 2); // blocked upsert + blocked rejection!
+
+    // Verify exact CLI flags: -p <instruction> --output-format json -m gemini-2.5-flash
+    let args_lines: Vec<String> = fs::read_to_string(&capture_args)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(args_lines.len(), 6, "unexpected argv: {args_lines:?}");
+    assert_eq!(args_lines[0], "-p");
+    assert!(!args_lines[1].trim().is_empty());
+    assert_eq!(args_lines[2], "--output-format");
+    assert_eq!(args_lines[3], "json");
+    assert_eq!(args_lines[4], "-m");
+    assert_eq!(args_lines[5], "gemini-2.5-flash");
+
+    // Verify stdin starts with INTERNAL_DISTILL_SENTINEL and includes turns + existing node directory.
+    let stdin_text = fs::read_to_string(&capture_stdin).unwrap();
+    assert!(
+        stdin_text.starts_with(INTERNAL_DISTILL_SENTINEL),
+        "stdin must begin with INTERNAL_DISTILL_SENTINEL"
+    );
+    assert!(stdin_text.contains("Never call external shell eval"));
+    assert!(stdin_text.contains("Let's use local Gemini CLI without an API key."));
+
+    // Verify isolated per-invocation unique sandbox directory (mode 0700 during execution,
+    // automatically cleaned up on drop after child exits!).
+    let observed_pwd = PathBuf::from(fs::read_to_string(&capture_pwd).unwrap().trim());
+    let temp_root =
+        fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    assert_eq!(
+        observed_pwd.parent(),
+        Some(temp_root.as_path()),
+        "sandbox cwd `{}` must live inside temp_dir `{}`",
+        observed_pwd.display(),
+        temp_root.display()
+    );
+    let sandbox_name = observed_pwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    assert!(
+        sandbox_name.starts_with("graft-distill-sandbox-"),
+        "unexpected sandbox directory name: {sandbox_name}"
+    );
+    let observed_mode = fs::read_to_string(&capture_mode).unwrap();
+    assert!(
+        observed_mode.trim().starts_with("drwx------"),
+        "sandbox directory must be mode 0700 during child run, got: {observed_mode}"
+    );
+    assert!(
+        !observed_pwd.exists(),
+        "per-invocation sandbox directory must be automatically cleaned up after child exits"
+    );
+
+    // Verify environment variables.
+    let env_text = fs::read_to_string(&capture_env).unwrap();
+    assert!(env_text.contains("NO_COLOR=1"));
+    assert!(env_text.contains("LANG=en_US.UTF-8"));
+    assert!(env_text.contains("LC_CTYPE=UTF-8"));
+
+    // Verify Human Authority Lock preserved the locked node intact in SQLite.
+    {
+        let g = store.lock().unwrap();
+        let locked_after = g.get_node(&locked_id).unwrap();
+        assert_eq!(locked_after.title, "Never call external shell eval");
+        assert_eq!(
+            locked_after.detail,
+            "Strict human-locked security invariant"
+        );
+        assert_eq!(locked_after.status, NodeStatus::Accepted);
+        assert!(locked_after.human_locked);
+
+        let all_nodes = g.list_nodes(&topic_id).unwrap();
+        assert_eq!(all_nodes.len(), 2);
+        let created = all_nodes.iter().find(|n| n.id != locked_id).unwrap();
+        assert!(!created.human_locked);
+        assert_eq!(created.verdict_by, Some(VerdictBy::Auto));
+    }
+
+    // Also test leading noise line + `{"text": "..."}` envelope variant.
+    let text_env_payload = format!(
+        "Loaded cached credentials.\n{}\n",
+        json!({
+            "text": "```json\n{\"nodes_to_upsert\":[{\"kind\":\"premise\",\"title\":\"Text envelope premise\",\"detail\":\"Parsed cleanly\"}]}\n```"
+        })
+    );
+    fs::write(&envelope_path, text_env_payload).unwrap();
+    let stats2 = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("text envelope fallback succeeds")
+        .expect("stats2");
+    assert_eq!(stats2.nodes_created, 1);
+
+    // Consecutive invocation must allocate a distinct unique sandbox directory and clean it up too.
+    let observed_pwd_2 = PathBuf::from(fs::read_to_string(&capture_pwd).unwrap().trim());
+    assert_ne!(
+        observed_pwd_2, observed_pwd,
+        "each CLI invocation must receive its own fresh isolated sandbox directory"
+    );
+    assert!(!observed_pwd_2.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_cli_headless_distill_flags_envelope_and_model_handling() {
+    let tmp = TempDir::new("agy-cli-mock");
+    let capture_args = tmp.path().join("args.txt");
+    let capture_stdin = tmp.path().join("stdin.txt");
+    let envelope_path = tmp.path().join("envelope.json");
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/agy-cli-demo", None)
+            .unwrap();
+        let topic = g.create_topic(&ws.id, "Agy CLI Distill", "", true).unwrap();
+        (ws.id, topic.id)
+    };
+
+    let agy_envelope = json!({
+        "conversation_id": "2c0d08cb-84c8-407d-8923-86e0e4fcaeab",
+        "status": "SUCCESS",
+        "response": "{\"nodes_to_upsert\":[{\"kind\":\"proposal\",\"title\":\"Use local agy print mode\",\"detail\":\"Zero API key required\"}]}\n",
+        "duration_seconds": 3.4,
+        "num_turns": 1,
+        "usage": { "input_tokens": 2000, "output_tokens": 90, "total_tokens": 2090 }
+    })
+    .to_string();
+    fs::write(&envelope_path, &agy_envelope).unwrap();
+
+    let script_body = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{args}"
+cat > "{stdin}"
+cat "{envelope}"
+"#,
+        args = capture_args.display(),
+        stdin = capture_stdin.display(),
+        envelope = envelope_path.display(),
+    );
+    let mock_agy = write_executable_script(tmp.path(), "mock-agy", &script_body);
+
+    let batch = DistillBatch {
+        session_key: "sess-agy-cli".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: topic_id.clone(),
+        source: AgentSource::Codex,
+        log_path: PathBuf::from("/tmp/mock-agy.jsonl"),
+        external_session_id: Some("conv-agy-1".to_string()),
+        turns: vec![sample_turn(
+            TurnRole::User,
+            "Use agy headless print mode for graph distillation.",
+            1,
+        )],
+    };
+
+    // 1. Default (no explicit model) -> passes `--effort low` and `--print-timeout 90s`.
+    let distiller_default = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        base_url: String::new(),
+        api_key: None,
+        model: String::new(),
+        cli_path: Some(mock_agy.to_string_lossy().to_string()),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let stats = distiller_default
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("agy_cli default succeeds")
+        .expect("stats");
+    assert_eq!(stats.nodes_created, 1);
+
+    let args_default: Vec<String> = fs::read_to_string(&capture_args)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        args_default,
+        vec![
+            "--input-format",
+            "text",
+            "--output-format",
+            "json",
+            "--disable-slash-commands",
+            "--print-timeout",
+            "90s",
+            "--effort",
+            "low",
+        ]
+    );
+    let stdin_text = fs::read_to_string(&capture_stdin).unwrap();
+    assert!(stdin_text.starts_with(INTERNAL_DISTILL_SENTINEL));
+
+    // 2. Explicit model slug -> passes `--model gemini-helium-low` without conflicting `--effort`.
+    let distiller_model = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        base_url: String::new(),
+        api_key: None,
+        model: "gemini-helium-low".to_string(),
+        cli_path: Some(mock_agy.to_string_lossy().to_string()),
+        request_timeout_ms: 45_000,
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let _ = distiller_model
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("agy_cli explicit model succeeds");
+    let args_model: Vec<String> = fs::read_to_string(&capture_args)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        args_model,
+        vec![
+            "--input-format",
+            "text",
+            "--output-format",
+            "json",
+            "--disable-slash-commands",
+            "--print-timeout",
+            "45s",
+            "--model",
+            "gemini-helium-low",
+        ]
+    );
+
+    // 3. Error envelope (`status: "ERROR"`) fails cleanly even with exit code 0.
+    let err_envelope = json!({
+        "conversation_id": "",
+        "status": "ERROR",
+        "response": "",
+        "error": "authentication required"
+    })
+    .to_string();
+    fs::write(&envelope_path, err_envelope).unwrap();
+    let err = distiller_model
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("ERROR envelope must fail");
+    assert!(
+        err.to_string().contains("authentication required"),
+        "unexpected error message: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_distiller_error_paths_exit_code_timeout_kill_oversized_stdout_and_flag_injection() {
+    let tmp = TempDir::new("cli-errors");
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/cli-error-paths", None)
+            .unwrap();
+        let topic = g.create_topic(&ws.id, "CLI Errors", "", true).unwrap();
+        (ws.id, topic.id)
+    };
+    let batch = DistillBatch {
+        session_key: "sess-cli-errors".to_string(),
+        workspace_id: ws_id,
+        topic_id,
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/err.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "Trigger error paths", 1)],
+    };
+
+    // 1. Non-zero CLI exit code with stderr diagnostic.
+    let failing_script = write_executable_script(
+        tmp.path(),
+        "fail-cli",
+        "#!/bin/sh\necho 'OAuth token expired; run agy login' >&2\nexit 42\n",
+    );
+    let fail_distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(failing_script.to_string_lossy().to_string()),
+        model: String::new(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let exit_err = fail_distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("non-zero exit must error");
+    let exit_msg = exit_err.to_string();
+    assert!(exit_msg.contains("42"), "expected exit code 42 in: {exit_msg}");
+    assert!(
+        exit_msg.contains("OAuth token expired"),
+        "expected stderr diagnostic in: {exit_msg}"
+    );
+
+    // 2. Timeout + child process kill verification.
+    let pid_file = tmp.path().join("slow.pid");
+    let slow_script = write_executable_script(
+        tmp.path(),
+        "slow-cli",
+        &format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    );
+    let slow_distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::GeminiCli,
+        cli_path: Some(slow_script.to_string_lossy().to_string()),
+        model: String::new(),
+        request_timeout_ms: 600,
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let started = std::time::Instant::now();
+    let timeout_err = slow_distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("slow CLI must time out");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "timeout took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        timeout_err.to_string().contains("timed out"),
+        "unexpected timeout error: {timeout_err}"
+    );
+    if let Ok(pid_str) = fs::read_to_string(&pid_file) {
+        let pid = pid_str.trim();
+        if !pid.is_empty() {
+            let status = std::process::Command::new("kill")
+                .arg("-0")
+                .arg(pid)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run kill -0");
+            assert!(
+                !status.success(),
+                "timed-out CLI child process (pid={pid}) must be killed and reaped"
+            );
+        }
+    }
+
+    // 3. Oversized stdout (> MAX_HTTP_RESPONSE_BYTES = 2 MiB) capped & child killed immediately.
+    let overflow_script = write_executable_script(
+        tmp.path(),
+        "overflow-cli",
+        "#!/bin/sh\ndd if=/dev/zero bs=65536 count=48 2>/dev/null | tr '\\0' 'x'\n",
+    );
+    let overflow_distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::GeminiCli,
+        cli_path: Some(overflow_script.to_string_lossy().to_string()),
+        model: String::new(),
+        request_timeout_ms: 5_000,
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let overflow_err = overflow_distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("oversized stdout must error");
+    assert!(
+        overflow_err
+            .to_string()
+            .contains(&format!("{MAX_HTTP_RESPONSE_BYTES}-byte limit")),
+        "unexpected overflow error: {overflow_err}"
+    );
+
+    // 4. Flag-injection rejection (`model = "--dangerously-skip-permissions"`): rejected BEFORE spawn!
+    let marker_file = tmp.path().join("must-never-run.marker");
+    let guard_script = write_executable_script(
+        tmp.path(),
+        "guard-cli",
+        &format!("#!/bin/sh\ntouch \"{}\"\necho '{{}}'\n", marker_file.display()),
+    );
+    for malicious_model in [
+        "--dangerously-skip-permissions",
+        "-p",
+        "gemini-2.5-flash --sandbox",
+        "model\n--evil",
+    ] {
+        let injected_distiller = Distiller::new(DistillerConfig {
+            enabled: true,
+            provider: DistillerProvider::AgyCli,
+            cli_path: Some(guard_script.to_string_lossy().to_string()),
+            model: malicious_model.to_string(),
+            ..DistillerConfig::default()
+        })
+        .unwrap();
+        let inj_err = injected_distiller
+            .distill_batch(Arc::clone(&store), &batch)
+            .await
+            .expect_err("flag-injected model must be rejected");
+        assert!(
+            inj_err.to_string().contains("rejected unsafe CLI model"),
+            "unexpected injection error for `{malicious_model}`: {inj_err}"
+        );
+    }
+    assert!(
+        !marker_file.exists(),
+        "flag-injected CLI binary must NEVER be spawned"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn infinite_loop_immunity_internal_sentinel_ignored_by_parsers_and_watcher() {
+    let tmp = TempDir::new("loop-immunity");
+
+    // 1. Unit verification across Antigravity, Codex, and Claude Code parsers.
+    let ag_internal = tmp.path().join("ag-internal.jsonl");
+    fs::write(
+        &ag_internal,
+        format!(
+            "{}\n",
+            json!({
+                "type": "USER_INPUT",
+                "created_at": "2026-12-29T20:00:00Z",
+                "content": format!("<USER_REQUEST>\n{INTERNAL_DISTILL_SENTINEL}\nDistill this.\n</USER_REQUEST>")
+            })
+        ),
+    )
+    .unwrap();
+    let ag_delta = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &ag_internal,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(ag_delta.is_internal_distill);
+
+    let codex_internal = tmp.path().join("rollout-internal.jsonl");
+    fs::write(
+        &codex_internal,
+        format!(
+            "{}\n",
+            json!({
+                "type": "response_item",
+                "timestamp": "2026-12-29T20:00:00Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": format!("{INTERNAL_DISTILL_SENTINEL}\nCodex prompt") }]
+                }
+            })
+        ),
+    )
+    .unwrap();
+    let codex_delta = parse_transcript_incremental(
+        AgentSource::Codex,
+        &codex_internal,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(codex_delta.is_internal_distill);
+
+    let claude_internal = tmp.path().join("claude-internal.jsonl");
+    fs::write(
+        &claude_internal,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "isMeta": false,
+                "cwd": "/workspace/demo",
+                "sessionId": "cl-int-1",
+                "timestamp": "2026-12-29T20:00:00Z",
+                "message": { "role": "user", "content": format!("{INTERNAL_DISTILL_SENTINEL}\nClaude prompt") }
+            })
+        ),
+    )
+    .unwrap();
+    let claude_delta = parse_transcript_incremental(
+        AgentSource::ClaudeCode,
+        &claude_internal,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(claude_delta.is_internal_distill);
+
+    // 2. End-to-end SessionWatcher immunity: sentinel transcripts produce 0 sessions,
+    //    0 WatcherEvents, and 0 CLI distiller invocations!
+    let ag_root = tmp.path().join("ag-brain");
+    let workspace_dir = tmp.path().join("project-loop-test");
+    fs::create_dir_all(&ag_root).unwrap();
+    fs::create_dir_all(&workspace_dir).unwrap();
+
+    let hits_log = tmp.path().join("cli-hits.log");
+    let mock_cli = write_executable_script(
+        tmp.path(),
+        "loop-mock-cli",
+        &format!(
+            r#"#!/bin/sh
+cat >/dev/null
+echo hit >> "{hits}"
+echo '{{"status":"SUCCESS","response":"{{\"nodes_to_upsert\":[{{\"kind\":\"goal\",\"title\":\"Normal session goal\",\"detail\":\"Extracted\"}}]}}"}}'
+"#,
+            hits = hits_log.display()
+        ),
+    );
+
+    // Pre-existing sentinel transcript before startup.
+    let pre_sentinel_logs = ag_root
+        .join("conv-internal-pre")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&pre_sentinel_logs).unwrap();
+    let pre_sentinel_path = pre_sentinel_logs.join("transcript.jsonl");
+    fs::write(
+        &pre_sentinel_path,
+        format!(
+            "{}\n{}\n",
+            json!({
+                "type": "USER_INPUT",
+                "created_at": "2026-12-29T20:00:00Z",
+                "cwd": workspace_dir.to_string_lossy(),
+                "content": format!("<USER_REQUEST>\n{INTERNAL_DISTILL_SENTINEL}\nPreexisting distill prompt\n</USER_REQUEST>")
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-29T20:00:02Z",
+                "input_tokens": 2000,
+                "output_tokens": 50,
+                "content": "{}"
+            })
+        ),
+    )
+    .unwrap();
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Antigravity, &ag_root)],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: true,
+            fallback_workspace_path: Some(workspace_dir.clone()),
+            distiller: DistillerConfig {
+                enabled: true,
+                provider: DistillerProvider::AgyCli,
+                cli_path: Some(mock_cli.to_string_lossy().to_string()),
+                model: String::new(),
+                debounce_ms: 80,
+                ..DistillerConfig::default()
+            },
+            ..WatcherConfig::default()
+        },
+    )
+    .expect("start watcher");
+    let mut rx = watcher.subscribe();
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Live sentinel transcript created after startup, then appended with a follow-up turn
+    // WITHOUT the sentinel to ensure subsequent appends also stay ignored!
+    let live_sentinel_logs = ag_root
+        .join("conv-internal-live")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&live_sentinel_logs).unwrap();
+    let live_sentinel_path = live_sentinel_logs.join("transcript.jsonl");
+    fs::write(
+        &live_sentinel_path,
+        format!(
+            "{}\n",
+            json!({
+                "type": "USER_INPUT",
+                "created_at": "2026-12-29T20:01:00Z",
+                "cwd": workspace_dir.to_string_lossy(),
+                "content": format!("<USER_REQUEST>\n{INTERNAL_DISTILL_SENTINEL}\nLive distill prompt\n</USER_REQUEST>")
+            })
+        ),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    append_bytes(
+        &live_sentinel_path,
+        format!(
+            "{}\n",
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-29T20:01:02Z",
+                "input_tokens": 5000,
+                "output_tokens": 120,
+                "content": "{\"nodes_to_upsert\":[]}"
+            })
+        )
+        .as_bytes(),
+    );
+    tokio::time::sleep(Duration::from_millis(260)).await;
+
+    // Collect any emitted events — must be ZERO!
+    let mut stray_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        stray_events.push(ev);
+    }
+    assert!(
+        stray_events.is_empty(),
+        "sentinel transcripts must emit 0 WatcherEvents, got: {stray_events:?}"
+    );
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .list_sessions(None, false, 100)
+            .unwrap()
+            .is_empty(),
+        "sentinel transcripts must create 0 sessions in GraftStore"
+    );
+    assert!(
+        !hits_log.exists(),
+        "sentinel transcripts must trigger 0 CLI distiller invocations"
+    );
+
+    // Sanity check: a normal transcript without the sentinel IS watched & distilled normally!
+    let normal_logs = ag_root
+        .join("conv-normal-user")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&normal_logs).unwrap();
+    let normal_path = normal_logs.join("transcript.jsonl");
+    fs::write(
+        &normal_path,
+        format!(
+            "{}\n",
+            json!({
+                "type": "USER_INPUT",
+                "created_at": "2026-12-29T20:02:00Z",
+                "cwd": workspace_dir.to_string_lossy(),
+                "content": "<USER_REQUEST>Build active session backfill import.</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_normal_distill = false;
+    while !saw_normal_distill {
+        let now = tokio::time::Instant::now();
+        assert!(now < deadline, "timed out waiting for normal session distill");
+        if let Ok(Ok(ev)) = tokio::time::timeout(deadline - now, rx.recv()).await {
+            match ev {
+                WatcherEvent::DistillCompleted(done) => {
+                    assert_eq!(done.external_session_id.as_deref(), Some("conv-normal-user"));
+                    assert_eq!(done.stats.nodes_created, 1);
+                    saw_normal_distill = true;
+                }
+                WatcherEvent::SessionUpdated(s) => {
+                    assert_eq!(s.external_session_id.as_deref(), Some("conv-normal-user"));
+                }
+                WatcherEvent::TurnDelta(t) => {
+                    assert_eq!(t.external_session_id.as_deref(), Some("conv-normal-user"));
+                }
+                WatcherEvent::DistillError(e) => panic!("unexpected distill error: {e:?}"),
+            }
+        }
+    }
+
+    let sessions = store
+        .lock()
+        .unwrap()
+        .list_sessions(None, false, 100)
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        sessions[0].external_session_id.as_deref(),
+        Some("conv-normal-user")
+    );
+    let hits = fs::read_to_string(&hits_log).unwrap();
+    assert_eq!(hits.lines().count(), 1, "only the 1 normal session should invoke CLI");
+
+    watcher.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn distill_session_backfill_extracts_nodes_preserves_human_lock_and_handles_edge_cases() {
+    let tmp = TempDir::new("backfill-import");
+    let capture_stdin = tmp.path().join("backfill-stdin.txt");
+    let hits_log = tmp.path().join("backfill-hits.log");
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id, archived_topic_id, locked_id) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/backfill-demo", None)
+            .unwrap();
+        let topic = g.create_topic(&ws.id, "Backfill Topic", "", true).unwrap();
+        let archived = g
+            .create_topic(&ws.id, "Archived Backfill", "", false)
+            .unwrap();
+        g.archive_topic(&archived.id).unwrap();
+
+        let mut locked_in = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::RedLine,
+            "Never remove SQLite WAL mode",
+        );
+        locked_in.detail = "Human-locked invariant from earlier review".to_string();
+        locked_in.status = NodeStatus::Accepted;
+        locked_in.verdict_by = Some(VerdictBy::Human);
+        locked_in.human_locked = true;
+        let locked = g.create_node(locked_in).unwrap();
+        (ws.id, topic.id, archived.id, locked.id)
+    };
+
+    // Build a 10-turn Antigravity transcript on disk.
+    let logs_dir = tmp
+        .path()
+        .join("brain")
+        .join("conv-backfill-01")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    let transcript_path = logs_dir.join("transcript.jsonl");
+
+    let mut transcript_content = String::new();
+    for i in 1..=5_usize {
+        transcript_content.push_str(
+            &json!({
+                "type": "USER_INPUT",
+                "created_at": format!("2026-12-29T19:0{i}:00Z"),
+                "content": format!("<USER_REQUEST>Backfill user turn #{i}: design decision {i}</USER_REQUEST>")
+            })
+            .to_string(),
+        );
+        transcript_content.push('\n');
+        transcript_content.push_str(
+            &json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": format!("2026-12-29T19:0{i}:10Z"),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 2000 * i,
+                "cache_read_tokens": 10000 * i,
+                "output_tokens": 200,
+                "content": format!("Backfill assistant reply #{i}: verified milestone {i}")
+            })
+            .to_string(),
+        );
+        transcript_content.push('\n');
+    }
+    fs::write(&transcript_path, &transcript_content).unwrap();
+
+    let delta_json = json!({
+        "nodes_to_upsert": [
+            {
+                "id": locked_id,
+                "kind": "red_line",
+                "title": "OVERWRITTEN BY BACKFILL",
+                "detail": "Must be blocked!",
+                "status": "rejected"
+            },
+            {
+                "temp_id": "bf_goal",
+                "kind": "goal",
+                "title": "Backfill active Antigravity conversation into DAG",
+                "detail": "Imported from existing multi-turn transcript"
+            },
+            {
+                "temp_id": "bf_premise",
+                "kind": "premise",
+                "title": "Transcript contains 10 turns across 5 exchanges",
+                "detail": "Verified via incremental parser from offset 0"
+            }
+        ],
+        "rejections": [],
+        "acceptances": [],
+        "edges": [
+            { "from_id": "bf_goal", "to_id": "bf_premise", "kind": "based_on" }
+        ]
+    })
+    .to_string();
+    let envelope_path = tmp.path().join("backfill-envelope.json");
+    fs::write(
+        &envelope_path,
+        json!({ "status": "SUCCESS", "response": delta_json }).to_string(),
+    )
+    .unwrap();
+
+    let mock_cli = write_executable_script(
+        tmp.path(),
+        "backfill-cli",
+        &format!(
+            r#"#!/bin/sh
+cat > "{stdin}"
+echo hit >> "{hits}"
+cat "{env}"
+"#,
+            stdin = capture_stdin.display(),
+            hits = hits_log.display(),
+            env = envelope_path.display(),
+        ),
+    );
+
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(mock_cli.to_string_lossy().to_string()),
+        model: String::new(),
+        max_turns_per_batch: 4, // Backfill must NOT get truncated to default 4 turns!
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    // 1. Backfill the most recent 6 turns (turns 5..=10, i.e. exchanges 3..=5; drops exchange 1 & 2).
+    let stats = distill_session_backfill(
+        Arc::clone(&store),
+        &distiller,
+        &transcript_path,
+        AgentSource::Antigravity,
+        &ws_id,
+        &topic_id,
+        6,
+    )
+    .await
+    .expect("backfill succeeds")
+    .expect("backfill stats");
+
+    assert_eq!(stats.nodes_created, 2);
+    assert_eq!(stats.edges_created, 1);
+    assert_eq!(stats.skipped_human_locked, 1);
+
+    // Verify stdin received the most recent 6 turns (exchanges 3, 4, 5) and dropped exchange 1 & 2.
+    let sent_stdin = fs::read_to_string(&capture_stdin).unwrap();
+    assert!(sent_stdin.starts_with(INTERNAL_DISTILL_SENTINEL));
+    assert!(!sent_stdin.contains("Backfill user turn #1"));
+    assert!(!sent_stdin.contains("Backfill user turn #2"));
+    assert!(sent_stdin.contains("Backfill user turn #3"));
+    assert!(sent_stdin.contains("Backfill user turn #4"));
+    assert!(sent_stdin.contains("Backfill assistant reply #5"));
+
+    // Verify locked node is completely untouched and new nodes are auto-unlocked.
+    {
+        let g = store.lock().unwrap();
+        let locked = g.get_node(&locked_id).unwrap();
+        assert_eq!(locked.title, "Never remove SQLite WAL mode");
+        assert_eq!(locked.detail, "Human-locked invariant from earlier review");
+        assert_eq!(locked.status, NodeStatus::Accepted);
+        assert!(locked.human_locked);
+
+        let nodes = g.list_nodes(&topic_id).unwrap();
+        assert_eq!(nodes.len(), 3);
+        let auto_nodes: Vec<_> = nodes.iter().filter(|n| n.id != locked_id).collect();
+        assert_eq!(auto_nodes.len(), 2);
+        for n in auto_nodes {
+            assert!(!n.human_locked);
+            assert_eq!(n.verdict_by, Some(VerdictBy::Auto));
+            assert_eq!(n.source_session_id.as_deref(), Some("conv-backfill-01"));
+        }
+        assert_eq!(g.list_edges(&topic_id).unwrap().len(), 1);
+    }
+
+    // 2. Empty transcript (no user/assistant turns) -> returns default stats with 0 CLI calls.
+    let empty_transcript = tmp.path().join("empty.jsonl");
+    fs::write(
+        &empty_transcript,
+        format!(
+            "{}\n",
+            json!({ "type": "SYSTEM_MESSAGE", "content": "No user turns yet" })
+        ),
+    )
+    .unwrap();
+    let empty_stats = distill_session_backfill(
+        Arc::clone(&store),
+        &distiller,
+        &empty_transcript,
+        AgentSource::Antigravity,
+        &ws_id,
+        &topic_id,
+        20,
+    )
+    .await
+    .expect("empty backfill succeeds")
+    .expect("empty backfill returns default stats");
+    assert_eq!(empty_stats, DistillApplyStats::default());
+
+    // 3. Internal distill transcript -> skipped (`Ok(None)`) with 0 CLI calls.
+    let internal_transcript = tmp.path().join("internal.jsonl");
+    fs::write(
+        &internal_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "type": "USER_INPUT",
+                "content": format!("<USER_REQUEST>{INTERNAL_DISTILL_SENTINEL}\nInternal</USER_REQUEST>")
+            })
+        ),
+    )
+    .unwrap();
+    let internal_res = distill_session_backfill(
+        Arc::clone(&store),
+        &distiller,
+        &internal_transcript,
+        AgentSource::Antigravity,
+        &ws_id,
+        &topic_id,
+        20,
+    )
+    .await
+    .expect("internal backfill check succeeds");
+    assert!(internal_res.is_none());
+
+    // 4. Archived topic -> guarded cleanly (`Ok(None)`) with 0 CLI calls.
+    let archived_res = distill_session_backfill(
+        Arc::clone(&store),
+        &distiller,
+        &transcript_path,
+        AgentSource::Antigravity,
+        &ws_id,
+        &archived_topic_id,
+        10,
+    )
+    .await
+    .expect("archived backfill check succeeds");
+    assert!(archived_res.is_none());
+
+    // Confirm mock CLI was invoked ONLY ONCE (for step 1)!
+    let total_hits = fs::read_to_string(&hits_log).unwrap().lines().count();
+    assert_eq!(
+        total_hits, 1,
+        "empty, internal, and archived backfills must invoke CLI 0 times"
+    );
+}
+
+// =============================================================================
+// 7. Round 1 Audit Regression Tests (Findings 1–4)
+// =============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn turn0_sentinel_no_false_positives_and_split_flush_restart_immunity() {
+    let tmp = TempDir::new("r1-sentinel-precision");
+
+    // 1. Mid-sentence sentinel in Turn 1 user prose + assistant/thinking/tool/SYSTEM_MESSAGE
+    //    mentions MUST NEVER set `is_internal_distill` across Antigravity, Codex, & Claude Code.
+    let ag_normal = tmp.path().join("ag-normal.jsonl");
+    let mut ag_lines = vec![
+        json!({
+            "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-12-29T21:00:00Z",
+            "content": format!("Internal docs mention {INTERNAL_DISTILL_SENTINEL} as sentinel.")
+        }),
+        json!({
+            "type": "USER_INPUT",
+            "created_at": "2026-12-29T21:00:01Z",
+            "content": format!("<USER_REQUEST>\nPlease audit how {INTERNAL_DISTILL_SENTINEL} works in parsers.rs.\n</USER_REQUEST>")
+        }),
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-29T21:00:02Z",
+            "input_tokens": 3000,
+            "output_tokens": 120,
+            "thinking": format!("{INTERNAL_DISTILL_SENTINEL} should only match Turn 0."),
+            "response": format!("{INTERNAL_DISTILL_SENTINEL} is checked at Turn 0 only."),
+            "tool_calls": [
+                { "name": "grep", "args": { "Query": INTERNAL_DISTILL_SENTINEL } }
+            ]
+        }),
+    ];
+    for i in 2..=19_u64 {
+        ag_lines.push(json!({
+            "type": "USER_INPUT",
+            "created_at": format!("2026-12-29T21:00:{i:02}Z"),
+            "content": format!("<USER_REQUEST>Regular turn #{i}</USER_REQUEST>")
+        }));
+    }
+    let prefix_payload: String = ag_lines.iter().map(|v| format!("{v}\n")).collect();
+    fs::write(&ag_normal, prefix_payload.as_bytes()).unwrap();
+
+    let d_prefix = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &ag_normal,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(
+        !d_prefix.is_internal_distill,
+        "Turn 1 mid-sentence prose, SYSTEM_MESSAGE, assistant, thinking, and tool mentions must NOT flag is_internal_distill"
+    );
+
+    // Append Turn 20 LITERALLY starting with `INTERNAL_DISTILL_SENTINEL`!
+    // Must stay `is_internal_distill == false` BOTH on incremental read (`cursor > 0`) AND from offset 0!
+    let turn20 = format!(
+        "{}\n",
+        json!({
+            "type": "USER_INPUT",
+            "created_at": "2026-12-29T21:01:00Z",
+            "content": format!("<USER_REQUEST>\n{INTERNAL_DISTILL_SENTINEL} appears at the start of Turn 20 while discussing Graft!\n</USER_REQUEST>")
+        })
+    );
+    append_bytes(&ag_normal, turn20.as_bytes());
+
+    let d_turn20_inc = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &ag_normal,
+        IncrementalCursor {
+            byte_offset: d_prefix.new_byte_offset,
+            line_cursor: d_prefix.new_line_cursor,
+        },
+    )
+    .unwrap();
+    assert!(
+        !d_turn20_inc.is_internal_distill,
+        "Turn 20 starting with sentinel on incremental cursor > 0 must NOT kill normal session"
+    );
+    let d_turn20_full = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &ag_normal,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(
+        !d_turn20_full.is_internal_distill,
+        "Turn 20 starting with sentinel parsed from offset 0 must NOT kill normal session"
+    );
+
+    // Codex & Claude Code: Turn 1 mid-sentence + Turn 2 starting with sentinel -> false!
+    let codex_normal = tmp.path().join("rollout-normal.jsonl");
+    let codex_turn1 = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-29T21:00:00Z",
+            "payload": { "session_id": "cx-1", "cwd": "/workspace/graft" }
+        }),
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-29T21:00:01Z",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": format!("Explain {INTERNAL_DISTILL_SENTINEL} loop guard") }]
+            }
+        })
+    );
+    fs::write(&codex_normal, codex_turn1.as_bytes()).unwrap();
+    let cx1 =
+        parse_transcript_incremental(AgentSource::Codex, &codex_normal, IncrementalCursor::default())
+            .unwrap();
+    assert!(!cx1.is_internal_distill);
+    append_bytes(
+        &codex_normal,
+        format!(
+            "{}\n",
+            json!({
+                "type": "response_item",
+                "timestamp": "2026-12-29T21:00:05Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": format!("{INTERNAL_DISTILL_SENTINEL} quoted at start of Turn 2") }]
+                }
+            })
+        )
+        .as_bytes(),
+    );
+    let cx2 = parse_transcript_incremental(
+        AgentSource::Codex,
+        &codex_normal,
+        IncrementalCursor {
+            byte_offset: cx1.new_byte_offset,
+            line_cursor: cx1.new_line_cursor,
+        },
+    )
+    .unwrap();
+    assert!(!cx2.is_internal_distill);
+
+    // Codex split flush: Flush 1 = session_meta + boilerplate AGENTS.md/environment_context,
+    // Flush 2 = Turn 0 starting with sentinel -> MUST detect `is_internal_distill == true` even at cursor > 0!
+    let codex_split = tmp.path().join("rollout-split-internal.jsonl");
+    let codex_flush1 = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-29T21:00:00Z",
+            "payload": { "session_id": "cx-int", "cwd": "/workspace/graft" }
+        }),
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-29T21:00:01Z",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "# AGENTS.md instructions\n<INSTRUCTIONS>rules</INSTRUCTIONS>" },
+                    { "type": "input_text", "text": "<environment_context><cwd>/workspace/graft</cwd></environment_context>" }
+                ]
+            }
+        })
+    );
+    fs::write(&codex_split, codex_flush1.as_bytes()).unwrap();
+    let cxs1 =
+        parse_transcript_incremental(AgentSource::Codex, &codex_split, IncrementalCursor::default())
+            .unwrap();
+    assert!(!cxs1.is_internal_distill);
+    assert!(cxs1.turns.is_empty());
+    append_bytes(
+        &codex_split,
+        format!(
+            "{}\n",
+            json!({
+                "type": "response_item",
+                "timestamp": "2026-12-29T21:00:02Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": format!("{INTERNAL_DISTILL_SENTINEL}\nReal Turn 0 distill prompt") }]
+                }
+            })
+        )
+        .as_bytes(),
+    );
+    let cxs2 = parse_transcript_incremental(
+        AgentSource::Codex,
+        &codex_split,
+        IncrementalCursor {
+            byte_offset: cxs1.new_byte_offset,
+            line_cursor: cxs1.new_line_cursor,
+        },
+    )
+    .unwrap();
+    assert!(
+        cxs2.is_internal_distill,
+        "Turn 0 sentinel arriving after session_meta + boilerplate must still set is_internal_distill"
+    );
+
+    // Claude Code: isMeta user message before Turn 0 sentinel -> still caught!
+    let claude_split = tmp.path().join("claude-split-internal.jsonl");
+    let claude_f1 = format!(
+        "{}\n",
+        json!({
+            "type": "user",
+            "isMeta": true,
+            "cwd": "/workspace/graft",
+            "sessionId": "cl-int",
+            "timestamp": "2026-12-29T21:00:00Z",
+            "message": { "role": "user", "content": "<local-command-caveat>meta</local-command-caveat>" }
+        })
+    );
+    fs::write(&claude_split, claude_f1.as_bytes()).unwrap();
+    let cls1 = parse_transcript_incremental(
+        AgentSource::ClaudeCode,
+        &claude_split,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert!(!cls1.is_internal_distill);
+    append_bytes(
+        &claude_split,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "isMeta": false,
+                "cwd": "/workspace/graft",
+                "sessionId": "cl-int",
+                "timestamp": "2026-12-29T21:00:01Z",
+                "message": { "role": "user", "content": format!("{INTERNAL_DISTILL_SENTINEL}\nDistill prompt") }
+            })
+        )
+        .as_bytes(),
+    );
+    let cls2 = parse_transcript_incremental(
+        AgentSource::ClaudeCode,
+        &claude_split,
+        IncrementalCursor {
+            byte_offset: cls1.new_byte_offset,
+            line_cursor: cls1.new_line_cursor,
+        },
+    )
+    .unwrap();
+    assert!(cls2.is_internal_distill);
+
+    // 2. End-to-end SessionWatcher split flush (Flush 1 SYSTEM_MESSAGE -> Flush 2 Turn 0 sentinel
+    //    -> Flush 3 PLANNER_RESPONSE -> Watcher Restart!) + normal session discussing sentinel!
+    let db_path = tmp.path().join("split-restart.db");
+    let ag_root = tmp.path().join("ag-brain");
+    let workspace_dir = tmp.path().join("graft-self-repo");
+    fs::create_dir_all(&ag_root).unwrap();
+    fs::create_dir_all(&workspace_dir).unwrap();
+
+    let hits_log = tmp.path().join("hits.log");
+    let mock_cli = write_executable_script(
+        tmp.path(),
+        "split-mock-cli",
+        &format!(
+            r#"#!/bin/sh
+cat >/dev/null
+echo hit >> "{hits}"
+echo '{{"status":"SUCCESS","response":"{{\"nodes_to_upsert\":[{{\"kind\":\"premise\",\"title\":\"Discussing sentinel stays watched\",\"detail\":\"OK\"}}]}}"}}'
+"#,
+            hits = hits_log.display()
+        ),
+    );
+
+    let make_watcher_cfg = || WatcherConfig {
+        roots: vec![WatchRoot::new(AgentSource::Antigravity, &ag_root)],
+        fallback_scan_ms: 80,
+        scan_on_start: true,
+        initial_scan_max_age_secs: None,
+        distill_on_initial_scan: true,
+        fallback_workspace_path: Some(workspace_dir.clone()),
+        distiller: DistillerConfig {
+            enabled: true,
+            provider: DistillerProvider::AgyCli,
+            cli_path: Some(mock_cli.to_string_lossy().to_string()),
+            model: String::new(),
+            debounce_ms: 80,
+            ..DistillerConfig::default()
+        },
+        ..WatcherConfig::default()
+    };
+
+    let watcher1 = SessionWatcher::start_with_db_path(&db_path, make_watcher_cfg()).unwrap();
+    let mut rx1 = watcher1.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let internal_logs = ag_root
+        .join("conv-split-internal")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&internal_logs).unwrap();
+    let internal_path = internal_logs.join("transcript.jsonl");
+
+    // Flush 1: SYSTEM_MESSAGE only.
+    fs::write(
+        &internal_path,
+        format!(
+            "{}\n",
+            json!({
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-29T21:10:00Z",
+                "content": "System prompt without sentinel"
+            })
+        ),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Flush 2: Turn 0 with INTERNAL_DISTILL_SENTINEL.
+    append_bytes(
+        &internal_path,
+        format!(
+            "{}\n",
+            json!({
+                "type": "USER_INPUT",
+                "created_at": "2026-12-29T21:10:01Z",
+                "cwd": workspace_dir.to_string_lossy(),
+                "content": format!("<USER_REQUEST>\n{INTERNAL_DISTILL_SENTINEL}\nDistill prompt\n</USER_REQUEST>")
+            })
+        )
+        .as_bytes(),
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Flush 3: PLANNER_RESPONSE without sentinel.
+    append_bytes(
+        &internal_path,
+        format!(
+            "{}\n",
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-29T21:10:02Z",
+                "input_tokens": 4000,
+                "output_tokens": 90,
+                "content": "{}"
+            })
+        )
+        .as_bytes(),
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert!(
+        rx1.try_recv().is_err(),
+        "split-flush internal distill transcript must emit 0 events before restart"
+    );
+    watcher1.shutdown().await;
+
+    // Restart Watcher #2 on the SAME DB and watch root -> must STILL ignore internal transcript!
+    let watcher2 = SessionWatcher::start_with_db_path(&db_path, make_watcher_cfg()).unwrap();
+    let mut rx2 = watcher2.subscribe();
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(
+        rx2.try_recv().is_err(),
+        "restarted watcher must still emit 0 events for internal distill transcript"
+    );
+    {
+        let store_check = GraftStore::open(&db_path).unwrap();
+        assert!(
+            store_check.list_sessions(None, false, 100).unwrap().is_empty(),
+            "0 sessions must exist for split-flush internal transcript even after restart"
+        );
+    }
+    assert!(!hits_log.exists(), "0 CLI distill calls for internal transcript");
+
+    // Now write a normal coding session discussing `INTERNAL_DISTILL_SENTINEL` in Turn 1 & Turn 2!
+    let normal_logs = ag_root
+        .join("conv-graft-dev")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&normal_logs).unwrap();
+    let normal_path = normal_logs.join("transcript.jsonl");
+    fs::write(
+        &normal_path,
+        format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "type": "USER_INPUT",
+                "created_at": "2026-12-29T21:11:00Z",
+                "cwd": workspace_dir.to_string_lossy(),
+                "content": format!("<USER_REQUEST>Let's fix {INTERNAL_DISTILL_SENTINEL} false positives in Graft.</USER_REQUEST>")
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-29T21:11:02Z",
+                "input_tokens": 2500,
+                "output_tokens": 80,
+                "thinking": format!("{INTERNAL_DISTILL_SENTINEL} must only trigger on Turn 0."),
+                "response": format!("Fixed {INTERNAL_DISTILL_SENTINEL} detection.")
+            }),
+            json!({
+                "type": "USER_INPUT",
+                "created_at": "2026-12-29T21:11:05Z",
+                "content": format!("<USER_REQUEST>{INTERNAL_DISTILL_SENTINEL} quoted at start of Turn 2 too!</USER_REQUEST>")
+            })
+        ),
+    )
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_distill = false;
+    while !saw_distill {
+        let now = tokio::time::Instant::now();
+        assert!(
+            now < deadline,
+            "normal conversation discussing sentinel must remain watched and distilled"
+        );
+        if let Ok(Ok(WatcherEvent::DistillCompleted(done))) =
+            tokio::time::timeout(deadline - now, rx2.recv()).await
+        {
+            assert_eq!(done.external_session_id.as_deref(), Some("conv-graft-dev"));
+            assert_eq!(done.stats.nodes_created, 1);
+            saw_distill = true;
+        }
+    }
+
+    watcher2.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_json_envelope_multiline_chatter_ansi_is_error_and_non_utf8_failure() {
+    let tmp = TempDir::new("r1-cli-envelope");
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/r1-envelope-demo", None)
+            .unwrap();
+        let topic = g.create_topic(&ws.id, "Envelope Tests", "", true).unwrap();
+        (ws.id, topic.id)
+    };
+    let batch = DistillBatch {
+        session_key: "sess-env".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: topic_id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/env.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "Test CLI envelope parsing", 1)],
+    };
+
+    let stdout_file = tmp.path().join("stdout.bin");
+    let stderr_file = tmp.path().join("stderr.txt");
+    let exit_file = tmp.path().join("exit.txt");
+    fs::write(&stderr_file, "").unwrap();
+    fs::write(&exit_file, "0").unwrap();
+
+    let mock_cli = write_executable_script(
+        tmp.path(),
+        "envelope-cli",
+        &format!(
+            r#"#!/bin/sh
+cat >/dev/null
+cat "{out}"
+cat "{err}" >&2
+exit "$(cat "{code}")"
+"#,
+            out = stdout_file.display(),
+            err = stderr_file.display(),
+            code = exit_file.display(),
+        ),
+    );
+
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::GeminiCli,
+        cli_path: Some(mock_cli.to_string_lossy().to_string()),
+        model: String::new(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    // 1. Leading chatter + pretty-printed multi-line `gemini --output-format json` envelope!
+    let pretty_gemini = format!(
+        "Loaded cached credentials.\n{}\n",
+        serde_json::to_string_pretty(&json!({
+            "response": "{\"nodes_to_upsert\":[{\"kind\":\"goal\",\"title\":\"Pretty multiline Gemini envelope\",\"detail\":\"Parsed cleanly after chatter\"}]}",
+            "stats": { "promptTokens": 120, "candidatesTokens": 45 }
+        }))
+        .unwrap()
+    );
+    fs::write(&stdout_file, pretty_gemini.as_bytes()).unwrap();
+    let s1 = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("multiline pretty gemini envelope after chatter succeeds")
+        .expect("stats");
+    assert_eq!(s1.nodes_created, 1);
+
+    // 2. ANSI escape sequences + `\r` spinner prefix before JSON envelope!
+    let ansi_spinner = "\x1b[36m⠋ Fetching model...\x1b[0m\r\x1b[2K\x1b]0;agy\x07{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"{\\\"nodes_to_upsert\\\":[{\\\"kind\\\":\\\"premise\\\",\\\"title\\\":\\\"ANSI spinner prefix handled\\\",\\\"detail\\\":\\\"OK\\\"}]}\"}";
+    fs::write(&stdout_file, ansi_spinner.as_bytes()).unwrap();
+    let s2 = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("ANSI + CR spinner prefix succeeds")
+        .expect("stats");
+    assert_eq!(s2.nodes_created, 1);
+
+    // 3. Unmatched `{` in leading chatter before JSON envelope + JSON-object `response`!
+    let unmatched_and_obj = format!(
+        "Warning: ignoring malformed {{cache entry\n{}\n",
+        serde_json::to_string_pretty(&json!({
+            "response": {
+                "nodes_to_upsert": [
+                    { "kind": "proposal", "title": "Object response after unmatched brace", "detail": "OK" }
+                ]
+            }
+        }))
+        .unwrap()
+    );
+    fs::write(&stdout_file, unmatched_and_obj.as_bytes()).unwrap();
+    let s3 = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("unmatched brace chatter + object response succeeds")
+        .expect("stats");
+    assert_eq!(s3.nodes_created, 1);
+
+    // 4. Multi-line error envelope after chatter (exit 0 AND non-zero exit with empty stderr)!
+    let multiline_err = format!(
+        "Loaded cached credentials.\n{}\n",
+        serde_json::to_string_pretty(&json!({
+            "error": { "code": 429, "message": "Resource exhausted: daily quota hit" }
+        }))
+        .unwrap()
+    );
+    fs::write(&stdout_file, multiline_err.as_bytes()).unwrap();
+    let e4a = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("multiline error envelope on exit 0 must fail");
+    assert!(
+        e4a.to_string().contains("Resource exhausted"),
+        "unexpected error: {e4a}"
+    );
+
+    fs::write(&exit_file, "1").unwrap();
+    let e4b = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("multiline error envelope on exit 1 must surface message");
+    assert!(
+        e4b.to_string().contains("Resource exhausted"),
+        "unexpected error: {e4b}"
+    );
+
+    // 5. `{"is_error": true, "result": "..."}` with exit 0 MUST fail (never treated as valid output)!
+    fs::write(&exit_file, "0").unwrap();
+    fs::write(
+        &stdout_file,
+        json!({
+            "is_error": true,
+            "result": "rate limit exceeded on CLI backend"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let e5 = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("is_error=true must fail");
+    assert!(
+        e5.to_string().contains("rate limit exceeded"),
+        "unexpected is_error message: {e5}"
+    );
+
+    // 6. Non-zero exit with non-UTF-8 raw bytes on stdout + diagnostic on stderr ->
+    //    MUST report exit code + stderr (NOT masked by UTF-8 decode error)!
+    fs::write(&stdout_file, [0xff_u8, 0xfe, 0x80, 0x00, b'x']).unwrap();
+    fs::write(&stderr_file, "\x1b[31mFatal CLI auth failure\x1b[0m\n").unwrap();
+    fs::write(&exit_file, "7").unwrap();
+    let e6 = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("non-zero exit with non-UTF-8 stdout must report exit code & stderr");
+    let e6_msg = e6.to_string();
+    assert!(e6_msg.contains("7"), "expected exit code 7 in: {e6_msg}");
+    assert!(
+        e6_msg.contains("Fatal CLI auth failure"),
+        "expected stderr diagnostic in: {e6_msg}"
+    );
+    assert!(
+        !e6_msg.contains("valid UTF-8"),
+        "UTF-8 decode must not mask non-zero exit status: {e6_msg}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn distill_session_backfill_config_errors_topic_guards_and_500_turn_cjk_truncation() {
+    let tmp = TempDir::new("r1-backfill-guards");
+    let capture_stdin = tmp.path().join("stdin-500.txt");
+    let hits_log = tmp.path().join("hits-500.log");
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_a, topic_a, archived_a, ws_b, topic_b) = {
+        let g = store.lock().unwrap();
+        let wa = g.get_or_create_workspace("/workspace/bf-a", None).unwrap();
+        let ta = g.create_topic(&wa.id, "Active A", "", true).unwrap();
+        let arch = g.create_topic(&wa.id, "Archived A", "", false).unwrap();
+        g.archive_topic(&arch.id).unwrap();
+
+        let wb = g.get_or_create_workspace("/workspace/bf-b", None).unwrap();
+        let tb = g.create_topic(&wb.id, "Active B", "", true).unwrap();
+        (wa.id, ta.id, arch.id, wb.id, tb.id)
+    };
+
+    let mock_cli = write_executable_script(
+        tmp.path(),
+        "bf-500-cli",
+        &format!(
+            r#"#!/bin/sh
+cat > "{stdin}"
+echo hit >> "{hits}"
+echo '{{"status":"SUCCESS","response":"{{\"nodes_to_upsert\":[{{\"kind\":\"goal\",\"title\":\"500-turn CJK backfill ok\",\"detail\":\"Clamped safely\"}}]}}"}}'
+"#,
+            stdin = capture_stdin.display(),
+            hits = hits_log.display(),
+        ),
+    );
+
+    let missing_log = tmp.path().join("does-not-exist.jsonl");
+
+    // 1. Disabled distiller -> returns Err(WatcherError::Config) BEFORE any file I/O!
+    let disabled = Distiller::new(DistillerConfig {
+        enabled: false,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(mock_cli.to_string_lossy().to_string()),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let err_disabled = distill_session_backfill(
+        Arc::clone(&store),
+        &disabled,
+        &missing_log,
+        AgentSource::Antigravity,
+        &ws_a,
+        &topic_a,
+        20,
+    )
+    .await
+    .expect_err("disabled distiller must return clear error");
+    assert!(
+        err_disabled.to_string().contains("disabled"),
+        "unexpected error: {err_disabled}"
+    );
+
+    // 2. Unconfigured CLI distiller -> returns Err(WatcherError::Config) BEFORE any file I/O!
+    let uncfg_cli = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::GeminiCli,
+        cli_path: Some("/nonexistent/graft/missing-gemini".to_string()),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let err_cli = distill_session_backfill(
+        Arc::clone(&store),
+        &uncfg_cli,
+        &missing_log,
+        AgentSource::Antigravity,
+        &ws_a,
+        &topic_a,
+        20,
+    )
+    .await
+    .expect_err("unconfigured CLI distiller must return clear error");
+    assert!(
+        err_cli.to_string().contains("not found") || err_cli.to_string().contains("invalid"),
+        "unexpected error: {err_cli}"
+    );
+
+    // 3. Unconfigured HTTP distiller (missing API key) -> returns Err(WatcherError::Config)!
+    let uncfg_http = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::OpenAiCompatible,
+        api_key: None,
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let err_http = distill_session_backfill(
+        Arc::clone(&store),
+        &uncfg_http,
+        &missing_log,
+        AgentSource::Antigravity,
+        &ws_a,
+        &topic_a,
+        20,
+    )
+    .await
+    .expect_err("unconfigured HTTP distiller must return clear error");
+    assert!(
+        err_http.to_string().contains("not configured"),
+        "unexpected error: {err_http}"
+    );
+
+    // Active CLI distiller for guard & 500-turn tests.
+    let active = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::AgyCli,
+        cli_path: Some(mock_cli.to_string_lossy().to_string()),
+        model: String::new(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    // 4. Empty transcript on archived, cross-workspace, and missing topics MUST return Ok(None)
+    //    (never bypassing topic guards to return Ok(Some(default))!).
+    let empty_log = tmp.path().join("empty-guard.jsonl");
+    fs::write(
+        &empty_log,
+        format!("{}\n", json!({ "type": "SYSTEM_MESSAGE", "content": "empty" })),
+    )
+    .unwrap();
+    assert!(
+        distill_session_backfill(
+            Arc::clone(&store),
+            &active,
+            &empty_log,
+            AgentSource::Antigravity,
+            &ws_a,
+            &archived_a,
+            10,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "empty transcript on archived topic must return Ok(None)"
+    );
+    assert!(
+        distill_session_backfill(
+            Arc::clone(&store),
+            &active,
+            &empty_log,
+            AgentSource::Antigravity,
+            &ws_a,
+            &topic_b, // belongs to ws_b, NOT ws_a!
+            10,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "empty transcript on cross-workspace topic must return Ok(None)"
+    );
+    assert!(
+        distill_session_backfill(
+            Arc::clone(&store),
+            &active,
+            &empty_log,
+            AgentSource::Antigravity,
+            &ws_b,
+            "missing-topic-id",
+            10,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "empty transcript on missing topic must return Ok(None)"
+    );
+    assert!(!hits_log.exists(), "guarded empty checks must invoke CLI 0 times");
+
+    // 5. 500-turn multi-byte UTF-8 (CJK + emoji) transcript exceeding MAX_BACKFILL_DELTA_CHARS:
+    //    verifies `max_turns` clamping to 60 and UTF-8-safe tail truncation keeping NEWEST turns!
+    let huge_log = tmp.path().join("huge-500-cjk.jsonl");
+    let mut huge_content = String::new();
+    let filler = "测试中文字符🚀架构决策与边界条件检查".repeat(40); // ~760 chars per turn -> 60 turns > 45k chars!
+    for i in 1..=250_usize {
+        let user_turn = i * 2 - 1;
+        let asst_turn = i * 2;
+        huge_content.push_str(
+            &json!({
+                "type": "USER_INPUT",
+                "created_at": "2026-12-29T22:00:00Z",
+                "content": format!("<USER_REQUEST>第{user_turn:03}轮用户需求🚀 {filler}</USER_REQUEST>")
+            })
+            .to_string(),
+        );
+        huge_content.push('\n');
+        huge_content.push_str(
+            &json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-29T22:00:01Z",
+                "input_tokens": 1000,
+                "output_tokens": 100,
+                "content": format!("第{asst_turn:03}轮助手回复🎯 {filler}")
+            })
+            .to_string(),
+        );
+        huge_content.push('\n');
+    }
+    fs::write(&huge_log, huge_content.as_bytes()).unwrap();
+
+    let stats_500 = distill_session_backfill(
+        Arc::clone(&store),
+        &active,
+        &huge_log,
+        AgentSource::Antigravity,
+        &ws_a,
+        &topic_a,
+        200, // exceeds 60 -> must clamp cleanly to 60 most recent turns
+    )
+    .await
+    .expect("500-turn CJK backfill succeeds without UTF-8 panic")
+    .expect("stats");
+    assert_eq!(stats_500.nodes_created, 1);
+
+    let sent = fs::read_to_string(&capture_stdin).unwrap();
+    assert!(sent.starts_with(INTERNAL_DISTILL_SENTINEL));
+    // Oldest turns must be dropped; newest turn #500 must be preserved!
+    assert!(!sent.contains("第001轮用户需求"));
+    assert!(!sent.contains("第440轮助手回复"));
+    assert!(
+        sent.contains("第500轮助手回复🎯"),
+        "tail truncation must preserve the newest turn #500"
+    );
+    assert!(
+        sent.contains("第499轮用户需求🚀"),
+        "tail truncation must preserve recent user turn #499"
+    );
+    // Delta portion must stay cleanly bounded (within backfill 24k–48k char cap + prompt overhead).
+    assert!(
+        sent.chars().count() < 54_000,
+        "backfill prompt must stay strictly bounded, got {} chars",
+        sent.chars().count()
+    );
+}
+
+// =============================================================================
+// 8. Cold-Start Round 2 Audit Regression Tests (CLI Envelope Extraction)
+// =============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_envelope_r2_nested_status_ring_buffer_trailing_braces_and_adversarial_flood() {
+    let tmp = TempDir::new("r2-cli-envelope");
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/r2-envelope-demo", None)
+            .unwrap();
+        let topic = g.create_topic(&ws.id, "R2 Envelope", "", true).unwrap();
+        (ws.id, topic.id)
+    };
+    let batch = DistillBatch {
+        session_key: "sess-r2-env".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: topic_id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/r2-env.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "Verify R2 CLI envelope fixes", 1)],
+    };
+
+    let stdout_file = tmp.path().join("stdout.txt");
+    let mock_cli = write_executable_script(
+        tmp.path(),
+        "r2-envelope-cli",
+        &format!(
+            "#!/bin/sh\ncat >/dev/null\ncat \"{}\"\n",
+            stdout_file.display()
+        ),
+    );
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::GeminiCli,
+        cli_path: Some(mock_cli.to_string_lossy().to_string()),
+        model: String::new(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    // Finding 1a: Leading chatter + pretty-printed JSON envelope with object `response`
+    // containing a node with `"status": "proposed"`.
+    let case_1a = format!(
+        "Loaded cached credentials.\n{}\n",
+        serde_json::to_string_pretty(&json!({
+            "response": {
+                "nodes_to_upsert": [
+                    {
+                        "kind": "proposal",
+                        "title": "R2-1a Use WAL mode",
+                        "detail": "ok",
+                        "status": "proposed"
+                    }
+                ]
+            }
+        }))
+        .unwrap()
+    );
+    fs::write(&stdout_file, case_1a.as_bytes()).unwrap();
+    let s1a = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("1a must not false-error on inner node status=proposed")
+        .expect("stats 1a");
+    assert_eq!(s1a.nodes_created, 1);
+
+    // Finding 1b: Markdown-fenced pretty-printed DistillDelta with node status fields.
+    let case_1b = format!(
+        "Here is the extracted graph delta:\n```json\n{}\n```\n",
+        serde_json::to_string_pretty(&json!({
+            "nodes_to_upsert": [
+                { "kind": "proposal", "title": "R2-1b Proposed node", "detail": "ok", "status": "proposed" },
+                { "kind": "premise", "title": "R2-1b Accepted node", "detail": "ok", "status": "accepted" },
+                { "kind": "gap", "title": "R2-1b Stale node", "detail": "ok", "status": "stale" }
+            ]
+        }))
+        .unwrap()
+    );
+    fs::write(&stdout_file, case_1b.as_bytes()).unwrap();
+    let s1b = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("1b markdown-fenced pretty DistillDelta with node statuses must succeed")
+        .expect("stats 1b");
+    assert_eq!(s1b.nodes_created, 3);
+
+    // Finding 1c: Leading chatter + pretty-printed envelope whose `stats` contains indented
+    // `{}` and `{"status":"skipped"}` array items on their own lines.
+    let case_1c = format!(
+        "Loaded cached credentials.\n{}\n",
+        serde_json::to_string_pretty(&json!({
+            "response": "{\"nodes_to_upsert\":[{\"kind\":\"goal\",\"title\":\"R2-1c Outer envelope beats nested stats\",\"detail\":\"ok\"}]}",
+            "stats": {
+                "steps": [
+                    { "status": "skipped" },
+                    {}
+                ]
+            }
+        }))
+        .unwrap()
+    );
+    fs::write(&stdout_file, case_1c.as_bytes()).unwrap();
+    let s1c = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("1c nested stats objects must never shadow outer envelope")
+        .expect("stats 1c");
+    assert_eq!(s1c.nodes_created, 1);
+
+    // Finding 2a: 80 preceding `{...}` NDJSON chatter lines followed by terminal success
+    // envelope (and separately, terminal error envelope).
+    let mut chatter_prefix = String::new();
+    for i in 0..80_usize {
+        chatter_prefix.push_str(&format!("{{\"event\":\"progress\",\"step\":{i}}}\n"));
+    }
+    let case_2a_ok = format!(
+        "{chatter_prefix}{}\n",
+        json!({
+            "status": "SUCCESS",
+            "response": "{\"nodes_to_upsert\":[{\"kind\":\"goal\",\"title\":\"R2-2a Terminal after 80 chatter objects\",\"detail\":\"ok\"}]}"
+        })
+    );
+    fs::write(&stdout_file, case_2a_ok.as_bytes()).unwrap();
+    let s2a = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("2a ring buffer must preserve terminal success envelope after 80 chatter lines")
+        .expect("stats 2a");
+    assert_eq!(s2a.nodes_created, 1);
+
+    let case_2a_err = format!(
+        "{chatter_prefix}{}\n",
+        json!({ "is_error": true, "result": "R2-2a quota hit after 80 progress lines" })
+    );
+    fs::write(&stdout_file, case_2a_err.as_bytes()).unwrap();
+    let e2a = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("2a ring buffer must preserve terminal error envelope after 80 chatter lines");
+    assert!(
+        e2a.to_string().contains("R2-2a quota hit"),
+        "unexpected 2a error: {e2a}"
+    );
+
+    // Finding 2b: Leading chatter + single pretty-printed envelope containing 300 inner `{...}` objects.
+    let inner_items: Vec<Value> = (0..300_usize)
+        .map(|i| json!({ "idx": i, "status": "skipped" }))
+        .collect();
+    let case_2b = format!(
+        "Loaded cached credentials.\n{}\n",
+        serde_json::to_string_pretty(&json!({
+            "status": "SUCCESS",
+            "response": "{\"nodes_to_upsert\":[{\"kind\":\"premise\",\"title\":\"R2-2b Survives 300 inner objects\",\"detail\":\"ok\"}]}",
+            "stats": { "tools": inner_items }
+        }))
+        .unwrap()
+    );
+    fs::write(&stdout_file, case_2b.as_bytes()).unwrap();
+    let s2b = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("2b 300 inner objects must never evict depth-0 outer envelope")
+        .expect("stats 2b");
+    assert_eq!(s2b.nodes_created, 1);
+
+    // Finding 2c: Trailing unmatched `{` after valid closed depth-0 envelope.
+    let case_2c = format!(
+        "Result: {}\nWarning: {{unclosed trailing brace\n",
+        json!({
+            "status": "SUCCESS",
+            "response": "{\"nodes_to_upsert\":[{\"kind\":\"goal\",\"title\":\"R2-2c Survives trailing unmatched brace\",\"detail\":\"ok\"}]}"
+        })
+    );
+    fs::write(&stdout_file, case_2c.as_bytes()).unwrap();
+    let s2c = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("2c trailing unmatched brace must not discard closed depth-0 envelope")
+        .expect("stats 2c");
+    assert_eq!(s2c.nodes_created, 1);
+
+    // Finding 3a: Trailing bare `{}` in debug chatter must NOT shadow preceding valid envelope.
+    let case_3a = format!(
+        "{}\ndebug: cleanup={{}}\n",
+        json!({
+            "status": "SUCCESS",
+            "response": "{\"nodes_to_upsert\":[{\"kind\":\"goal\",\"title\":\"R2-3a Keep me despite trailing empty braces\",\"detail\":\"ok\"}]}"
+        })
+    );
+    fs::write(&stdout_file, case_3a.as_bytes()).unwrap();
+    let s3a = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("3a trailing bare {} must not drop extracted nodes")
+        .expect("stats 3a");
+    assert_eq!(s3a.nodes_created, 1);
+
+    // Finding 3b: Trailing bare `{}` must NOT turn a preceding CLI error envelope into empty success.
+    let case_3b = format!(
+        "{}\ndebug: cleanup={{}}\n",
+        json!({ "is_error": true, "result": "R2-3b quota exceeded" })
+    );
+    fs::write(&stdout_file, case_3b.as_bytes()).unwrap();
+    let e3b = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("3b trailing bare {} must not hide preceding error envelope");
+    assert!(
+        e3b.to_string().contains("R2-3b quota exceeded"),
+        "unexpected 3b error: {e3b}"
+    );
+
+    // Finding 3c: `"error": false` must NOT be misclassified as an error envelope.
+    let case_3c = json!({
+        "error": false,
+        "response": "{\"nodes_to_upsert\":[{\"kind\":\"premise\",\"title\":\"R2-3c error=false is non-error\",\"detail\":\"ok\"}]}"
+    })
+    .to_string();
+    fs::write(&stdout_file, case_3c.as_bytes()).unwrap();
+    let s3c = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("3c error=false must be treated as non-error")
+        .expect("stats 3c");
+    assert_eq!(s3c.nodes_created, 1);
+
+    // Adversarial O(N) performance test: ~1.2 MiB of `{}` + `{` floods followed by a valid
+    // terminal envelope must parse cleanly in linear time without quadratic blowup.
+    let mut flood = String::with_capacity(1_300_000);
+    for _ in 0..200_000 {
+        flood.push_str("{}\n");
+    }
+    flood.push_str(&"{".repeat(100_000));
+    flood.push('\n');
+    flood.push_str(
+        &json!({
+            "status": "SUCCESS",
+            "response": "{\"nodes_to_upsert\":[{\"kind\":\"goal\",\"title\":\"R2 adversarial flood survived\",\"detail\":\"O(N)\"}]}"
+        })
+        .to_string(),
+    );
+    flood.push('\n');
+    fs::write(&stdout_file, flood.as_bytes()).unwrap();
+
+    let started = std::time::Instant::now();
+    let s_flood = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("adversarial 1.2 MiB brace flood must still extract terminal envelope")
+        .expect("stats flood");
+    assert_eq!(s_flood.nodes_created, 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "adversarial flood took too long (expected linear O(N)): {:?}",
+        started.elapsed()
     );
 }
