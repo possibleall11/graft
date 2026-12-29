@@ -195,6 +195,30 @@ export interface TopicGraph {
   edges: Edge[];
 }
 
+export interface NodeTranslation {
+  node_id: string;
+  lang: string;
+  source_hash: string;
+  title: string;
+  detail: string;
+  verdict_reason: string | null;
+  updated_at: string;
+}
+
+export interface TranslateStats {
+  translated: number;
+  skipped_already_localized: number;
+  skipped_errors: number;
+  target_lang: string;
+}
+
+export interface ClearAutoNodesOutcome {
+  topic_id: string;
+  deleted_count: number;
+  preserved_human_locked_count: number;
+  new_revision: number;
+}
+
 // =============================================================================
 // graft-core config_bridge & src-tauri integrations
 // =============================================================================
@@ -327,6 +351,7 @@ export interface DistillerConfig {
   api_key: string | null;
   model: string;
   cli_path: string | null;
+  display_language: string | null;
   debounce_ms: number;
   max_wait_ms: number | null;
   max_delta_chars: number;
@@ -430,6 +455,7 @@ export interface AppSettings {
   bloat_threshold: number;
   custom_openai_upstream_url: string | null;
   custom_anthropic_upstream_url: string | null;
+  display_language: string | null;
   distiller: DistillerConfig;
 }
 
@@ -454,6 +480,8 @@ export interface DashboardState {
   settings: AppSettings;
   accessibility_granted: boolean;
   cli_distillers: CliDistillerStatus[];
+  display_language: string;
+  translations: Record<string, NodeTranslation>;
 }
 
 export interface GraphUpdatedEvent {

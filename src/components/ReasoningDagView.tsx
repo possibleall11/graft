@@ -18,13 +18,15 @@ import { Ban, Check, Lock, Target, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import { nodeKindCode, nodeStatusLabel } from "../lib/format";
+import { getDisplayNodeText, nodeKindCode, nodeStatusLabel, type DisplayNodeText } from "../lib/format";
 import { SPRING_SHEET } from "../lib/motion";
-import type { CausalChain, Edge, Node } from "../types";
+import type { CausalChain, Edge, Node, NodeTranslation } from "../types";
 
 interface ReasoningDagViewProps {
   nodes: Node[];
   edges: Edge[];
+  translations: Record<string, NodeTranslation>;
+  showOriginal: boolean;
   escapeDisabled?: boolean;
   onAccept: (nodeId: string) => Promise<void>;
   onRequestReject: (node: Node) => void;
@@ -33,6 +35,7 @@ interface ReasoningDagViewProps {
 
 interface GraftDagNodeData extends Record<string, unknown> {
   node: Node;
+  display: DisplayNodeText;
   dimmed: boolean;
   isFocus: boolean;
 }
@@ -45,7 +48,7 @@ const elk = new ELK();
 const GraftBlueprintNode = memo(function GraftBlueprintNode({
   data,
 }: NodeProps<FlowNode<GraftDagNodeData>>) {
-  const { node, dimmed, isFocus } = data;
+  const { node, display, dimmed, isFocus } = data;
   const isRejected = node.status === "rejected";
   const isStale = node.status === "stale";
   const isAccepted = node.status === "accepted" || node.status === "completed";
@@ -79,6 +82,14 @@ const GraftBlueprintNode = memo(function GraftBlueprintNode({
               上游已变更
             </span>
           )}
+          {display.isTranslated && (
+            <span
+              title={`已译 · 原文: ${node.title}`}
+              className="rounded border border-black/[0.09] px-1 font-mono text-[8.5px] text-neutral-400 dark:border-white/[0.11] dark:text-neutral-500"
+            >
+              译
+            </span>
+          )}
           {node.status === "proposed" && node.verdict_by === "auto" && (
             <span className="rounded border border-black/[0.09] px-1 font-mono text-[8.5px] uppercase text-neutral-500 dark:border-white/[0.12] dark:text-neutral-400">
               auto
@@ -97,10 +108,10 @@ const GraftBlueprintNode = memo(function GraftBlueprintNode({
             : ""
         }`}
       >
-        {node.title}
+        {display.title}
       </p>
 
-      {node.verdict_reason && (
+      {display.verdictReason && (
         <p
           className={`mt-1 truncate font-mono text-[9.5px] ${
             isRejected
@@ -108,7 +119,7 @@ const GraftBlueprintNode = memo(function GraftBlueprintNode({
               : "text-neutral-500 dark:text-neutral-400"
           }`}
         >
-          {node.verdict_reason}
+          {display.verdictReason}
         </p>
       )}
 
@@ -138,6 +149,8 @@ function visualEdgeEndpoints(edge: Edge): { source: string; target: string } {
 function ReasoningDagCanvas({
   nodes,
   edges,
+  translations,
+  showOriginal,
   escapeDisabled = false,
   onAccept,
   onRequestReject,
@@ -153,11 +166,15 @@ function ReasoningDagCanvas({
   const [chain, setChain] = useState<CausalChain | null>(null);
   const [loadingChainId, setLoadingChainId] = useState<string | null>(null);
   const chainReqSeqRef = useRef(0);
+  const nodesRef = useRef<Node[]>(nodes);
   const focusIdRef = useRef<string | null>(null);
+  const loadingFocusIdRef = useRef<string | null>(null);
+  nodesRef.current = nodes;
   focusIdRef.current = chain?.focus_node.id ?? null;
 
   const clearIsolation = useCallback(() => {
     chainReqSeqRef.current += 1;
+    loadingFocusIdRef.current = null;
     setChain(null);
     setLoadingChainId(null);
   }, []);
@@ -180,34 +197,47 @@ function ReasoningDagCanvas({
   useEffect(() => {
     return () => {
       chainReqSeqRef.current += 1;
+      loadingFocusIdRef.current = null;
     };
   }, []);
 
   // Re-validate or clear isolation when underlying nodes/edges change (sequence-guarded)
   useEffect(() => {
     const activeFocusId = focusIdRef.current;
-    if (!activeFocusId) return;
+    if (!activeFocusId) {
+      const pendingId = loadingFocusIdRef.current;
+      if (pendingId && !nodes.some((n) => n.id === pendingId)) {
+        clearIsolation();
+      }
+      return;
+    }
     const exists = nodes.some((n) => n.id === activeFocusId);
     if (!exists) {
       clearIsolation();
       return;
     }
     const reqId = ++chainReqSeqRef.current;
+    loadingFocusIdRef.current = activeFocusId;
     void api
       .getCausalChain(activeFocusId)
       .then((next) => {
-        if (chainReqSeqRef.current === reqId) {
-          setChain(next);
+        if (chainReqSeqRef.current !== reqId) return;
+        if (!nodesRef.current.some((n) => n.id === next.focus_node.id)) {
+          clearIsolation();
+          return;
         }
+        loadingFocusIdRef.current = null;
+        setChain(next);
       })
       .catch(() => {
         if (chainReqSeqRef.current === reqId) {
-          setChain(null);
+          clearIsolation();
         }
       });
     return () => {
       if (chainReqSeqRef.current === reqId) {
         chainReqSeqRef.current += 1;
+        loadingFocusIdRef.current = null;
       }
     };
   }, [clearIsolation, nodes, edges]);
@@ -338,34 +368,48 @@ function ReasoningDagCanvas({
     return () => window.removeEventListener("keydown", onKey);
   }, [chain, clearIsolation, escapeDisabled]);
 
-  const handleSelectNode = useCallback(async (nodeId: string) => {
-    const reqId = ++chainReqSeqRef.current;
-    setLoadingChainId(nodeId);
-    try {
-      const next = await api.getCausalChain(nodeId);
-      if (chainReqSeqRef.current !== reqId) return;
-      setChain(next);
-    } catch {
-      // ignore transient error
-    } finally {
-      if (chainReqSeqRef.current === reqId) {
-        setLoadingChainId(null);
+  const handleSelectNode = useCallback(
+    async (nodeId: string) => {
+      const reqId = ++chainReqSeqRef.current;
+      loadingFocusIdRef.current = nodeId;
+      setLoadingChainId(nodeId);
+      try {
+        const next = await api.getCausalChain(nodeId);
+        if (chainReqSeqRef.current !== reqId) return;
+        if (!nodesRef.current.some((n) => n.id === next.focus_node.id)) {
+          clearIsolation();
+          return;
+        }
+        setChain(next);
+      } catch {
+        // ignore transient error
+      } finally {
+        if (chainReqSeqRef.current === reqId) {
+          loadingFocusIdRef.current = null;
+          setLoadingChainId(null);
+        }
       }
-    }
-  }, []);
+    },
+    [clearIsolation],
+  );
+
+  const focusNode = useMemo(() => {
+    if (!chain) return null;
+    return nodes.find((n) => n.id === chain.focus_node.id) ?? null;
+  }, [chain, nodes]);
 
   const highlightedNodeIds = useMemo<Set<string> | null>(() => {
-    if (!chain) return null;
+    if (!chain || !focusNode) return null;
     const set = new Set<string>([chain.focus_node.id]);
     for (const a of chain.ancestors) set.add(a.id);
     for (const d of chain.dependents) set.add(d.id);
     return set;
-  }, [chain]);
+  }, [chain, focusNode]);
 
   const highlightedEdgeIds = useMemo<Set<string> | null>(() => {
-    if (!chain) return null;
+    if (!chain || !focusNode) return null;
     return new Set(chain.edges.map((e) => e.id));
-  }, [chain]);
+  }, [chain, focusNode]);
 
   const flowNodes = useMemo<FlowNode<GraftDagNodeData>[]>(() => {
     return nodes.map((node, idx) => {
@@ -375,15 +419,16 @@ function ReasoningDagCanvas({
       };
       const dimmed = highlightedNodeIds != null && !highlightedNodeIds.has(node.id);
       const isFocus = chain?.focus_node.id === node.id;
+      const display = getDisplayNodeText(node, translations, showOriginal);
       return {
         id: node.id,
         type: "graftBlueprint",
         position: pos,
         draggable: false,
-        data: { node, dimmed, isFocus },
+        data: { node, display, dimmed, isFocus },
       };
     });
-  }, [chain?.focus_node.id, highlightedNodeIds, nodes, positions]);
+  }, [chain?.focus_node.id, highlightedNodeIds, nodes, positions, showOriginal, translations]);
 
   const flowEdges = useMemo<FlowEdge[]>(() => {
     const validIds = new Set(nodes.map((n) => n.id));
@@ -433,10 +478,10 @@ function ReasoningDagCanvas({
       });
   }, [edges, highlightedEdgeIds, isDark, nodes]);
 
-  const focusNode = useMemo(() => {
-    if (!chain) return null;
-    return nodes.find((n) => n.id === chain.focus_node.id) ?? chain.focus_node;
-  }, [chain, nodes]);
+  const focusDisplay = useMemo(
+    () => (focusNode ? getDisplayNodeText(focusNode, translations, showOriginal) : null),
+    [focusNode, showOriginal, translations],
+  );
 
   if (nodes.length === 0) {
     return (
@@ -518,9 +563,24 @@ function ReasoningDagCanvas({
                 <span>下游 {chain.dependents.length}</span>
                 {loadingChainId === focusNode.id && <span>· 计算中</span>}
               </div>
-              <p className="mt-0.5 truncate text-[12px] font-medium text-[#111113] dark:text-[#F5F5F7]">
-                {focusNode.title}
-              </p>
+              <div className="mt-0.5 flex items-center gap-1.5">
+                <p className="truncate text-[12px] font-medium text-[#111113] dark:text-[#F5F5F7]">
+                  {focusDisplay?.title ?? focusNode.title}
+                </p>
+                {focusDisplay?.isTranslated && (
+                  <span
+                    title={`已译 · 原文: ${focusNode.title}`}
+                    className="shrink-0 rounded border border-black/[0.09] px-1 py-[0.5px] font-mono text-[8.5px] leading-none text-neutral-400 dark:border-white/[0.11] dark:text-neutral-500"
+                  >
+                    译
+                  </span>
+                )}
+              </div>
+              {focusDisplay?.verdictReason && (
+                <p className="mt-0.5 truncate font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
+                  {focusDisplay.verdictReason}
+                </p>
+              )}
             </div>
 
             <div className="flex shrink-0 items-center gap-1">

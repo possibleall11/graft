@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getDisplayNodeText, type DisplayNodeText } from "./lib/format";
 import { copyTextToClipboard, formatError } from "./lib/utils";
 import {
   GRAFT_EVENTS,
@@ -9,6 +10,7 @@ import {
   type AgentSource,
   type AppSettings,
   type CausalChain,
+  type ClearAutoNodesOutcome,
   type CliDistillerStatus,
   type CompiledBrief,
   type ConfigWriteResult,
@@ -27,6 +29,7 @@ import {
   type MainPanelMode,
   type McpToolTarget,
   type Node,
+  type NodeTranslation,
   type ProxyEvent,
   type ProxyStatus,
   type RedlineMatch,
@@ -36,11 +39,14 @@ import {
   type SessionSnapshot,
   type Topic,
   type TopicGraph,
+  type TranslateStats,
   type TurnDeltaEvent,
   type UpdateNodePayload,
   type WindowGeometry,
   type Workspace,
 } from "./types";
+
+export { getDisplayNodeText, type DisplayNodeText };
 
 /**
  * Returns true when running inside the Tauri 2 desktop WebView runtime.
@@ -92,11 +98,75 @@ interface MockStore {
   manualFoldPending: boolean;
   integrations: IntegrationsStatus;
   realApiKey: string | null;
+  translationsByLang: Record<string, Record<string, NodeTranslation>>;
   listeners: Map<MockEventName, Set<MockListener<MockEventName>>>;
 }
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function mockSourceHash(node: Node): string {
+  return `${node.title}\u0000${node.detail}\u0000${node.verdict_reason ?? ""}`;
+}
+
+function normalizeMockDisplayLangSetting(raw: string | null | undefined): string | null {
+  if (raw == null) return null;
+  if (raw.includes("\0") || /[\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error("display_language must not contain control characters");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "auto") return null;
+  const cleaned = trimmed.split(".")[0]?.replace(/_/g, "-") ?? "";
+  if (!/^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(cleaned)) {
+    throw new Error(`invalid display_language code: \`${trimmed}\``);
+  }
+  const lower = cleaned.toLowerCase();
+  if (lower === "zh" || lower === "zh-cn" || lower === "zh-hans") return "zh-CN";
+  if (lower === "zh-tw" || lower === "zh-hk" || lower === "zh-hant") return "zh-TW";
+  if (lower === "en" || lower.startsWith("en-")) return "en";
+  const parts = cleaned.split("-");
+  return parts
+    .map((p, idx) =>
+      idx === 0
+        ? p.toLowerCase()
+        : p.length === 2
+          ? p.toUpperCase()
+          : p.length === 4
+            ? p[0].toUpperCase() + p.slice(1).toLowerCase()
+            : p.toLowerCase(),
+    )
+    .join("-");
+}
+
+function isMockTextInLang(text: string, lang: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  const hasCjk = /[\u4E00-\u9FFF]/.test(trimmed);
+  if (lang === "zh-CN" || lang === "zh-TW") {
+    return hasCjk;
+  }
+  if (lang === "en") {
+    return !hasCjk;
+  }
+  return false;
+}
+
+function syncMockTranslations(mock: MockStore): void {
+  const lang = mock.state.display_language;
+  const bucket = mock.translationsByLang[lang] ?? {};
+  const visibleNodes = [
+    ...(mock.state.graph?.nodes ?? []),
+    ...mock.state.global_redlines,
+  ];
+  const fresh: Record<string, NodeTranslation> = {};
+  for (const node of visibleNodes) {
+    const tr = bucket[node.id];
+    if (tr && tr.source_hash === mockSourceHash(node)) {
+      fresh[node.id] = structuredClone(tr);
+    }
+  }
+  mock.state.translations = fresh;
 }
 
 function createInitialMockStore(): MockStore {
@@ -319,8 +389,8 @@ function createInitialMockStore(): MockStore {
       workspace_id: ws1Id,
       topic_id: topic1Id,
       kind: "proposal",
-      title: "人工否决节点后自动刷新当前 Epoch 前缀缓存",
-      detail: "订阅 topic_revision 变化，使新红线在下一轮请求立即生效。",
+      title: "Refresh current Epoch prefix cache automatically after human node rejection",
+      detail: "Subscribe to topic_revision bumps so new red-lines take effect on the very next turn.",
       status: "proposed",
       verdict_reason: null,
       verdict_by: "auto",
@@ -357,8 +427,8 @@ function createInitialMockStore(): MockStore {
       workspace_id: ws1Id,
       topic_id: topic1Id,
       kind: "gap",
-      title: "待实机确认 macOS 27 NSGlassEffectView 深色壁纸对比度",
-      detail: "需在亮/暗双色壁纸下实测 440px 树视图与 760px DAG 画布字重可读性。",
+      title: "Verify macOS 27 NSGlassEffectView text contrast over dark wallpapers",
+      detail: "Benchmark legibility for both 440px tree sidebar and 760px DAG canvas on light and dark desktop backdrops.",
       status: "proposed",
       verdict_reason: null,
       verdict_by: "auto",
@@ -370,6 +440,25 @@ function createInitialMockStore(): MockStore {
       confidence: 0.84,
       created_at: "2026-12-29T11:50:00.000000Z",
       updated_at: "2026-12-29T12:10:00.000000Z",
+    },
+    {
+      id: "n-prem-3",
+      workspace_id: ws1Id,
+      topic_id: topic1Id,
+      kind: "premise",
+      title: "SQLite WAL mode allows concurrent MCP reads during UI graph updates",
+      detail: "Measured <1ms read latency under sustained proxy telemetry writes.",
+      status: "proposed",
+      verdict_reason: null,
+      verdict_by: "auto",
+      is_global_redline: false,
+      human_locked: false,
+      source_tool: "codex",
+      source_session_id: "sess-cdx-1",
+      file_anchors: ["crates/graft-core/src/db.rs"],
+      confidence: 0.88,
+      created_at: "2026-12-29T11:55:00.000000Z",
+      updated_at: "2026-12-29T12:05:00.000000Z",
     },
   ];
 
@@ -466,6 +555,7 @@ function createInitialMockStore(): MockStore {
     bloat_threshold: 0.45,
     custom_openai_upstream_url: null,
     custom_anthropic_upstream_url: null,
+    display_language: null,
     distiller: {
       enabled: true,
       provider: "gemini_cli",
@@ -473,11 +563,25 @@ function createInitialMockStore(): MockStore {
       api_key: null,
       model: "",
       cli_path: "/opt/homebrew/bin/gemini",
+      display_language: null,
       debounce_ms: 3_000,
       max_wait_ms: null,
       max_delta_chars: 6_000,
       request_timeout_ms: 20_000,
       max_turns_per_batch: 4,
+    },
+  };
+
+  const prop1bNode = nodes.find((n) => n.id === "n-prop-1b")!;
+  const initialZhTranslations: Record<string, NodeTranslation> = {
+    "n-prop-1b": {
+      node_id: "n-prop-1b",
+      lang: "zh-CN",
+      source_hash: mockSourceHash(prop1bNode),
+      title: "人工否决节点后自动刷新当前 Epoch 前缀缓存",
+      detail: "订阅 topic_revision 变化，使新红线在下一轮请求立即生效。",
+      verdict_reason: null,
+      updated_at: "2026-12-29T11:46:00.000000Z",
     },
   };
 
@@ -571,6 +675,8 @@ function createInitialMockStore(): MockStore {
     settings,
     accessibility_granted: true,
     cli_distillers: structuredClone(cliDistillers),
+    display_language: "zh-CN",
+    translations: structuredClone(initialZhTranslations),
   };
 
   const integrations: IntegrationsStatus = {
@@ -660,6 +766,9 @@ function createInitialMockStore(): MockStore {
     manualFoldPending: false,
     integrations,
     realApiKey: null,
+    translationsByLang: {
+      "zh-CN": structuredClone(initialZhTranslations),
+    },
     listeners: new Map(),
   };
 }
@@ -790,7 +899,9 @@ export const api = {
     if (isTauriRuntime()) {
       return invokeCommand<DashboardState>("get_dashboard_state");
     }
-    return structuredClone(getMock().state);
+    const mock = getMock();
+    syncMockTranslations(mock);
+    return structuredClone(mock.state);
   },
 
   async listWorkspaces(): Promise<Workspace[]> {
@@ -1040,6 +1151,7 @@ export const api = {
     if (input.file_anchors !== undefined) node.file_anchors = input.file_anchors;
     if (input.confidence !== undefined) node.confidence = input.confidence;
     node.updated_at = nowIso();
+    syncMockTranslations(mock);
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: node.workspace_id,
       topic_id: node.topic_id,
@@ -1062,6 +1174,10 @@ export const api = {
     mock.state.graph.edges = mock.state.graph.edges.filter(
       (e) => e.from_id !== nodeId && e.to_id !== nodeId,
     );
+    for (const bucket of Object.values(mock.translationsByLang)) {
+      delete bucket[nodeId];
+    }
+    syncMockTranslations(mock);
     const deleted = mock.state.graph.nodes.length < before || true;
     mock.state.graph.topic.revision += 1;
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
@@ -1642,6 +1758,10 @@ export const api = {
       }
     }
 
+    const normalizedLang = normalizeMockDisplayLangSetting(next.display_language);
+    next.display_language = normalizedLang;
+    next.distiller.display_language = normalizedLang;
+
     if (next.distiller.api_key === REDACTED_SECRET_SENTINEL) {
       next.distiller.api_key = mock.realApiKey;
     } else {
@@ -1650,8 +1770,247 @@ export const api = {
     const redacted = structuredClone(next);
     redacted.distiller.api_key = mock.realApiKey ? REDACTED_SECRET_SENTINEL : null;
     mock.state.settings = redacted;
+    mock.state.display_language = normalizedLang ?? "zh-CN";
+    syncMockTranslations(mock);
     emitMock(GRAFT_EVENTS.SETTINGS_UPDATED, structuredClone(redacted));
     return structuredClone(redacted);
+  },
+
+  async translateTopicNow(params?: {
+    topicId?: string | null;
+    targetLang?: string | null;
+  }): Promise<TranslateStats> {
+    if (isTauriRuntime()) {
+      return invokeCommand<TranslateStats>("translate_topic_now", {
+        topicId: params?.topicId ?? undefined,
+        targetLang: params?.targetLang ?? undefined,
+      });
+    }
+
+    const mock = getMock();
+    const cfg = mock.state.settings.distiller;
+    if (!cfg.enabled) {
+      throw new Error(
+        "Distiller is disabled. Enable Gemini CLI, Antigravity CLI, or an API provider in Settings first.",
+      );
+    }
+
+    const isCli = cfg.provider === "gemini_cli" || cfg.provider === "agy_cli";
+    if (isCli) {
+      const cliEntry = mock.state.cli_distillers.find((c) => c.provider === cfg.provider);
+      const hasCustom = Boolean(cfg.cli_path?.trim());
+      if (!hasCustom && !cliEntry?.installed) {
+        throw new Error(
+          cfg.provider === "gemini_cli"
+            ? "Gemini CLI binary (`gemini`) was not found on PATH."
+            : "Antigravity CLI binary (`agy`) was not found.",
+        );
+      }
+    } else if (cfg.provider !== "ollama" && !mock.realApiKey) {
+      throw new Error(
+        `Distiller (${cfg.provider}) is incomplete: configure base_url, model, and api_key in Settings.`,
+      );
+    }
+
+    const resolvedTopicId = params?.topicId?.trim() || mock.state.active_topic_id;
+    if (!resolvedTopicId) {
+      throw new Error("no active topic found");
+    }
+
+    const explicitLang =
+      params?.targetLang !== undefined
+        ? normalizeMockDisplayLangSetting(params.targetLang)
+        : undefined;
+    const targetLang =
+      explicitLang !== undefined
+        ? (explicitLang ?? "zh-CN")
+        : (mock.state.settings.display_language ?? mock.state.display_language ?? "zh-CN");
+
+    await new Promise((resolve) => window.setTimeout(resolve, 260));
+
+    const bucket = (mock.translationsByLang[targetLang] ??= {});
+    const visibleNodes = [
+      ...(mock.state.graph?.topic.id === resolvedTopicId ? mock.state.graph.nodes : []),
+      ...mock.state.global_redlines,
+    ];
+
+    const cannedZh: Record<string, { title: string; detail: string }> = {
+      "n-gap-1": {
+        title: "待实机确认 macOS 27 NSGlassEffectView 深色壁纸对比度",
+        detail: "需在亮/暗双色壁纸下实测 440px 树视图与 760px DAG 画布字重可读性。",
+      },
+      "n-prem-3": {
+        title: "SQLite WAL 模式允许 UI 写图期间并发执行 MCP 只读查询",
+        detail: "在持续代理遥测写入下实测读取延迟 <1ms。",
+      },
+    };
+
+    let translated = 0;
+    let skippedAlreadyLocalized = 0;
+    const ts = nowIso();
+
+    for (const node of visibleNodes) {
+      const hash = mockSourceHash(node);
+      const existing = bucket[node.id];
+      if (existing && existing.source_hash === hash) {
+        continue;
+      }
+      if (isMockTextInLang(node.title, targetLang)) {
+        bucket[node.id] = {
+          node_id: node.id,
+          lang: targetLang,
+          source_hash: hash,
+          title: node.title,
+          detail: node.detail,
+          verdict_reason: node.verdict_reason,
+          updated_at: ts,
+        };
+        skippedAlreadyLocalized += 1;
+        continue;
+      }
+
+      const canned = targetLang.startsWith("zh") ? cannedZh[node.id] : undefined;
+      bucket[node.id] = {
+        node_id: node.id,
+        lang: targetLang,
+        source_hash: hash,
+        title: canned ? canned.title : `[${targetLang}] ${node.title}`,
+        detail: canned ? canned.detail : node.detail ? `[${targetLang}] ${node.detail}` : "",
+        verdict_reason: node.verdict_reason ? `[${targetLang}] ${node.verdict_reason}` : null,
+        updated_at: ts,
+      };
+      translated += 1;
+    }
+
+    syncMockTranslations(mock);
+    if (translated > 0) {
+      emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
+        workspace_id: mock.state.active_workspace_id,
+        topic_id: resolvedTopicId,
+        revision: mock.state.graph?.topic.revision ?? null,
+        reason: "translated",
+      });
+    }
+
+    return {
+      translated,
+      skipped_already_localized: skippedAlreadyLocalized,
+      skipped_errors: 0,
+      target_lang: targetLang,
+    };
+  },
+
+  async clearTopicAutoNodes(params?: {
+    topicId?: string | null;
+  }): Promise<ClearAutoNodesOutcome> {
+    if (isTauriRuntime()) {
+      return invokeCommand<ClearAutoNodesOutcome>("clear_topic_auto_nodes", {
+        topicId: params?.topicId ?? undefined,
+      });
+    }
+
+    const mock = getMock();
+    const resolvedTopicId = params?.topicId?.trim() || mock.state.active_topic_id;
+    if (!resolvedTopicId) {
+      throw new Error("no active topic found");
+    }
+    const topic = mock.state.topics.find((t) => t.id === resolvedTopicId);
+    if (!topic) {
+      throw new Error(`topic ${resolvedTopicId} not found`);
+    }
+
+    const graph = mock.state.graph;
+    if (!graph || graph.topic.id !== resolvedTopicId) {
+      return {
+        topic_id: resolvedTopicId,
+        deleted_count: 0,
+        preserved_human_locked_count: 0,
+        new_revision: topic.revision,
+      };
+    }
+
+    const deletedIds = new Set<string>();
+    const keptNodes: Node[] = [];
+    for (const node of graph.nodes) {
+      if (node.topic_id === resolvedTopicId && !node.human_locked && !node.is_global_redline) {
+        deletedIds.add(node.id);
+      } else {
+        keptNodes.push(node);
+      }
+    }
+
+    const deletedCount = deletedIds.size;
+    if (deletedCount > 0) {
+      graph.nodes = keptNodes;
+      graph.edges = graph.edges.filter(
+        (e) => !deletedIds.has(e.from_id) && !deletedIds.has(e.to_id),
+      );
+      for (const bucket of Object.values(mock.translationsByLang)) {
+        for (const id of deletedIds) {
+          delete bucket[id];
+        }
+      }
+      graph.topic.revision += 1;
+      topic.revision = graph.topic.revision;
+      syncMockTranslations(mock);
+      emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
+        workspace_id: topic.workspace_id,
+        topic_id: resolvedTopicId,
+        revision: topic.revision,
+        reason: "cleared_auto_nodes",
+      });
+    }
+
+    const preservedLocked = graph.nodes.filter(
+      (n) => n.topic_id === resolvedTopicId && n.human_locked,
+    ).length;
+
+    return {
+      topic_id: resolvedTopicId,
+      deleted_count: deletedCount,
+      preserved_human_locked_count: preservedLocked,
+      new_revision: topic.revision,
+    };
+  },
+
+  async listTopicTranslations(params: {
+    topicId: string;
+    targetLang?: string | null;
+  }): Promise<Record<string, NodeTranslation>> {
+    if (isTauriRuntime()) {
+      return invokeCommand<Record<string, NodeTranslation>>("list_topic_translations", {
+        topicId: params.topicId,
+        targetLang: params.targetLang ?? undefined,
+      });
+    }
+
+    const mock = getMock();
+    const cleanTopicId = params.topicId.trim();
+    if (!cleanTopicId) {
+      throw new Error("topic_id cannot be empty");
+    }
+    const explicitLang =
+      params.targetLang !== undefined
+        ? normalizeMockDisplayLangSetting(params.targetLang)
+        : undefined;
+    const targetLang =
+      explicitLang !== undefined
+        ? (explicitLang ?? "zh-CN")
+        : (mock.state.settings.display_language ?? mock.state.display_language ?? "zh-CN");
+
+    const bucket = mock.translationsByLang[targetLang] ?? {};
+    const visibleNodes = [
+      ...(mock.state.graph?.topic.id === cleanTopicId ? mock.state.graph.nodes : []),
+      ...mock.state.global_redlines,
+    ];
+    const result: Record<string, NodeTranslation> = {};
+    for (const node of visibleNodes) {
+      const tr = bucket[node.id];
+      if (tr && tr.source_hash === mockSourceHash(node)) {
+        result[node.id] = structuredClone(tr);
+      }
+    }
+    return result;
   },
 
   async detectCliDistillers(): Promise<CliDistillerStatus[]> {

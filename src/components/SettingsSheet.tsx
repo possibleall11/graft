@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   ExternalLink,
+  Languages,
   RefreshCw,
   ShieldCheck,
   X,
@@ -14,7 +15,7 @@ import {
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import { isCliDistillerProvider } from "../lib/format";
+import { formatDisplayLanguageLabel, isCliDistillerProvider } from "../lib/format";
 import { SPRING_SHEET, SPRING_SNAPPY } from "../lib/motion";
 import { copyTextToClipboard, formatError } from "../lib/utils";
 import {
@@ -40,6 +41,7 @@ interface SettingsSheetProps {
   proxyTelemetry: ProxyTelemetry;
   accessibilityGranted: boolean;
   cliDistillers: CliDistillerStatus[];
+  resolvedDisplayLanguage: string;
   onClose: () => void;
   onSettingsUpdated: (next: AppSettings) => void;
   onSawtoothUpdated: (next: SawtoothConfig) => void;
@@ -53,6 +55,13 @@ const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "proxy", label: "锯齿代理" },
   { id: "handoff", label: "无损交接" },
   { id: "distiller", label: "异步提炼" },
+];
+
+const DISPLAY_LANGUAGE_OPTIONS: Array<{ value: string | null; label: string }> = [
+  { value: null, label: "跟随系统 (自动)" },
+  { value: "zh-CN", label: "简体中文" },
+  { value: "zh-TW", label: "繁體中文" },
+  { value: "en", label: "English" },
 ];
 
 const CLI_PROVIDERS: Array<{
@@ -218,6 +227,7 @@ export function SettingsSheet({
   proxyTelemetry,
   accessibilityGranted,
   cliDistillers,
+  resolvedDisplayLanguage,
   onClose,
   onSettingsUpdated,
   onSawtoothUpdated,
@@ -568,11 +578,13 @@ export function SettingsSheet({
       payload: {
         ...draftSettings,
         proxy_port: validatedPort,
+        display_language: draftSettings.display_language,
         distiller: {
           ...draftSettings.distiller,
           base_url: sanitizedBaseUrl,
           model: trimmedModel,
           cli_path: normalizedCliPath,
+          display_language: draftSettings.display_language,
           api_key: resolvedApiKey,
         },
       },
@@ -1241,8 +1253,64 @@ export function SettingsSheet({
                     ]
                   : null;
 
+                const isPresetLang = DISPLAY_LANGUAGE_OPTIONS.some(
+                  (opt) => opt.value === draftSettings.display_language,
+                );
+
                 return (
                   <div className="flex flex-col gap-3.5">
+                    {/* Display Translation Layer Language Selector */}
+                    <div className="flex flex-col gap-1.5 border-b border-black/[0.08] pb-3 dark:border-white/[0.10]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[11.5px] font-medium">
+                          <Languages className="h-3.5 w-3.5 opacity-75" strokeWidth={1.25} />
+                          <span>显示语言（展示翻译层）</span>
+                        </span>
+                        <span className="truncate font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
+                          当前解析: {formatDisplayLanguageLabel(resolvedDisplayLanguage)} ({resolvedDisplayLanguage})
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1 rounded-md border border-black/[0.08] p-1 dark:border-white/[0.10]">
+                        {DISPLAY_LANGUAGE_OPTIONS.map((opt) => {
+                          const active = draftSettings.display_language === opt.value;
+                          return (
+                            <button
+                              key={opt.value ?? "auto"}
+                              type="button"
+                              onClick={() =>
+                                setDraftSettings((prev) => ({
+                                  ...prev,
+                                  display_language: opt.value,
+                                  distiller: {
+                                    ...prev.distiller,
+                                    display_language: opt.value,
+                                  },
+                                }))
+                              }
+                              className={`flex h-7 items-center justify-center rounded px-2 text-[11px] transition-colors ${
+                                active
+                                  ? "bg-neutral-900 font-medium text-white dark:bg-neutral-100 dark:text-neutral-950"
+                                  : "text-neutral-600 hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-white/[0.05] dark:hover:text-neutral-100"
+                              }`}
+                            >
+                              <span className="truncate">{opt.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {!isPresetLang && draftSettings.display_language && (
+                        <div className="font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
+                          当前自定义语言代码: {draftSettings.display_language}
+                        </div>
+                      )}
+
+                      <p className="text-[10.5px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                        仅翻译界面展示文本（保留图谱与简报原文）；保存后自动同步提炼语言并在后台翻译当前议题。
+                      </p>
+                    </div>
+
                     <div className="flex items-center justify-between border-b border-black/[0.08] pb-3 dark:border-white/[0.10]">
                       <div className="pr-3">
                         <div className="text-[12px] font-medium">启用后台防抖增量提炼</div>
@@ -1577,7 +1645,9 @@ export function SettingsSheet({
                     <button
                       type="button"
                       disabled={saving}
-                      onClick={() => void handleSaveSettingsOnly("异步提炼设置已保存并实时生效")}
+                      onClick={() =>
+                        void handleSaveSettingsOnly("异步提炼与显示语言配置已保存并实时生效")
+                      }
                       className="mt-1 h-8 rounded-md bg-neutral-900 text-[12px] font-medium text-white transition-all hover:bg-neutral-800 active:scale-[0.98] disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-neutral-200"
                     >
                       {saving ? "保存中…" : "保存提炼配置"}

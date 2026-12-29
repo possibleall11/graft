@@ -7,9 +7,12 @@ import {
   FoldVertical,
   FolderPlus,
   GitBranchPlus,
+  Languages,
   Loader2,
   Plus,
+  RotateCcw,
   SlidersHorizontal,
+  Trash2,
   X,
 } from "lucide-react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
@@ -28,6 +31,7 @@ const ReasoningDagView = lazy(() =>
 import {
   distillerShortLabel,
   formatCompactTokens,
+  formatDisplayLanguageLabel,
   isCliDistillerProvider,
   isDistillerConfigured,
   isSessionBloated,
@@ -62,10 +66,18 @@ import {
   type SessionView,
 } from "./types";
 
+interface StatusNoticeAction {
+  label: string;
+  onClick: () => void;
+  scopedWorkspaceId?: string | null;
+  scopedTopicId?: string | null;
+}
+
 interface StatusNotice {
   id: number;
   tone: "neutral" | "warn";
   text: string;
+  action?: StatusNoticeAction;
 }
 
 interface BackfillTarget {
@@ -95,6 +107,12 @@ export function App() {
   const [settingsTabNonce, setSettingsTabNonce] = useState(0);
 
   // Live transient UI states
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [translatingTopicId, setTranslatingTopicId] = useState<string | null>(null);
+  const translating = translatingTopicId !== null;
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [clearingAutoNodes, setClearingAutoNodes] = useState(false);
+  const [justClearedTopicId, setJustClearedTopicId] = useState<string | null>(null);
   const [manualFoldArmed, setManualFoldArmed] = useState(false);
   const [handoffBusy, setHandoffBusy] = useState(false);
   const [backfillTarget, setBackfillTarget] = useState<BackfillTarget | null>(null);
@@ -103,9 +121,12 @@ export function App() {
   const noticeTimerRef = useRef<number | null>(null);
   const refreshSeqRef = useRef<number>(0);
   const dashboardRef = useRef<DashboardState | null>(null);
+  const primarySessionRef = useRef<SessionView | null>(null);
   const settingsOpenRef = useRef(false);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
   const isMountedRef = useRef(true);
+  const translatingRef = useRef(false);
+  const clearingRef = useRef(false);
   const backfillingRef = useRef(false);
   const inFlightBackfillRef = useRef<BackfillTarget | null>(null);
   const recentBackfillRef = useRef<{ logPath: string; topicId: string; at: number } | null>(null);
@@ -113,16 +134,26 @@ export function App() {
   dashboardRef.current = dashboard;
   settingsOpenRef.current = settingsOpen;
 
-  const showNotice = useCallback((text: string, tone: "neutral" | "warn" = "neutral") => {
-    if (noticeTimerRef.current !== null) {
-      window.clearTimeout(noticeTimerRef.current);
-    }
-    setNotice({ id: Date.now(), tone, text });
-    noticeTimerRef.current = window.setTimeout(() => {
-      setNotice(null);
-      noticeTimerRef.current = null;
-    }, 4_200);
-  }, []);
+  const showNotice = useCallback(
+    (
+      text: string,
+      tone: "neutral" | "warn" = "neutral",
+      action?: StatusNoticeAction,
+    ) => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+      setNotice({ id: Date.now(), tone, text, action });
+      noticeTimerRef.current = window.setTimeout(
+        () => {
+          setNotice(null);
+          noticeTimerRef.current = null;
+        },
+        action ? 6_500 : 4_200,
+      );
+    },
+    [],
+  );
 
   const refreshDashboard = useCallback(async (): Promise<DashboardState | null> => {
     const seq = ++refreshSeqRef.current;
@@ -309,7 +340,11 @@ export function App() {
         });
 
         await register(GRAFT_EVENTS.SETTINGS_UPDATED, (settings: AppSettings) => {
+          const prevLang = dashboardRef.current?.settings.display_language ?? null;
           setDashboard((prev) => (prev ? { ...prev, settings } : prev));
+          if (prevLang !== (settings.display_language ?? null)) {
+            void refreshDashboard();
+          }
         });
       } catch {
         while (unlisteners.length > 0) {
@@ -323,6 +358,8 @@ export function App() {
     return () => {
       disposed = true;
       isMountedRef.current = false;
+      translatingRef.current = false;
+      clearingRef.current = false;
       backfillingRef.current = false;
       inFlightBackfillRef.current = null;
       recentBackfillRef.current = null;
@@ -418,6 +455,36 @@ export function App() {
   const topicNodes = dashboard?.graph?.nodes ?? [];
   const topicEdges = dashboard?.graph?.edges ?? [];
   const globalRedlines = dashboard?.global_redlines ?? [];
+  const translations = dashboard?.translations ?? {};
+  const resolvedDisplayLanguage = dashboard?.display_language ?? "zh-CN";
+
+  const unlockedAutoCount = useMemo(
+    () => topicNodes.filter((n) => !n.human_locked && !n.is_global_redline).length,
+    [topicNodes],
+  );
+
+  // Close inline clear confirmation cleanly on workspace/topic switch or when 0 auto nodes remain
+  useEffect(() => {
+    setClearConfirmOpen(false);
+  }, [dashboard?.active_workspace_id, dashboard?.active_topic_id]);
+
+  useEffect(() => {
+    if (unlockedAutoCount === 0) {
+      setClearConfirmOpen(false);
+    }
+  }, [unlockedAutoCount]);
+
+  useEffect(() => {
+    if (!clearConfirmOpen || rejectTarget || briefOpen || settingsOpen || openMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setClearConfirmOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [briefOpen, clearConfirmOpen, openMenu, rejectTarget, settingsOpen]);
 
   const visibleSessions = useMemo(() => {
     const all = dashboard?.sessions ?? [];
@@ -437,6 +504,7 @@ export function App() {
       ),
     [dashboard?.active_workspace_id, dashboard?.sessions],
   );
+  primarySessionRef.current = primarySession;
 
   const distillerConfig = dashboard?.settings.distiller ?? null;
   const distillerConfigured = useMemo(
@@ -496,6 +564,7 @@ export function App() {
   // Workspace & Topic CRUD handlers
   const handleSelectWorkspace = async (workspaceId: string) => {
     setOpenMenu(null);
+    setClearConfirmOpen(false);
     if (workspaceId === dashboard?.active_workspace_id) return;
     try {
       await api.setActiveWorkspace(workspaceId);
@@ -511,6 +580,7 @@ export function App() {
     e.preventDefault();
     const path = newWorkspacePath.trim();
     if (!path || menuBusy) return;
+    setClearConfirmOpen(false);
     setMenuBusy(true);
     try {
       await api.createWorkspace(path);
@@ -529,6 +599,7 @@ export function App() {
 
   const handleSelectTopic = async (topicId: string) => {
     setOpenMenu(null);
+    setClearConfirmOpen(false);
     if (!dashboard?.active_workspace_id || topicId === dashboard.active_topic_id) return;
     try {
       await api.setActiveTopic(dashboard.active_workspace_id, topicId);
@@ -544,6 +615,7 @@ export function App() {
     e.preventDefault();
     const title = newTopicTitle.trim();
     if (!title || !dashboard?.active_workspace_id || menuBusy) return;
+    setClearConfirmOpen(false);
     setMenuBusy(true);
     try {
       await api.createTopic(dashboard.active_workspace_id, title);
@@ -562,6 +634,7 @@ export function App() {
 
   const handleArchiveTopic = async (topicId: string) => {
     if (menuBusy) return;
+    setClearConfirmOpen(false);
     setMenuBusy(true);
     try {
       const archived = await api.archiveTopic(topicId);
@@ -619,6 +692,7 @@ export function App() {
     if (edgeLink) {
       await api.createEdge(payload.topic_id, created.id, edgeLink.targetId, edgeLink.kind);
     }
+    setJustClearedTopicId(null);
     await refreshDashboard();
   };
 
@@ -649,8 +723,13 @@ export function App() {
   };
 
   const handleBackfillSession = useCallback(
-    async (logPath?: string | null) => {
-      if (backfillingRef.current) return;
+    async (
+      logPath?: string | null,
+      options?: {
+        clearedSummary?: string;
+      },
+    ) => {
+      if (backfillingRef.current || clearingRef.current) return;
       const current = dashboardRef.current;
 
       if (!current?.active_workspace_id) {
@@ -680,7 +759,7 @@ export function App() {
         return;
       }
 
-      const resolvedLogPath = logPath ?? primarySession?.log_path ?? null;
+      const resolvedLogPath = logPath ?? primarySessionRef.current?.log_path ?? null;
       const targetTopicId = current.active_topic_id ?? null;
       const targetTopicTitle =
         current.topics.find((t) => t.id === targetTopicId)?.title ??
@@ -717,12 +796,33 @@ export function App() {
 
         if (!res.applied) {
           const skipText = res.message || "本次会话提炼已跳过";
-          showNotice(
-            switchedAway && resolvedTopicName
-              ? `议题「${resolvedTopicName}」：${skipText}`
-              : skipText,
-            "warn",
-          );
+          const clearedSummary = options?.clearedSummary;
+          if (clearedSummary) {
+            const prefix = switchedAway
+              ? resolvedTopicName
+                ? `议题「${resolvedTopicName}」：`
+                : "目标议题："
+              : "";
+            showNotice(
+              `${prefix}${clearedSummary}，但重新提炼已跳过：${skipText}`,
+              "warn",
+              !switchedAway
+                ? {
+                    label: "重试提炼",
+                    scopedWorkspaceId: res.workspace_id,
+                    scopedTopicId: res.topic_id,
+                    onClick: () => void handleBackfillSession(undefined, { clearedSummary }),
+                  }
+                : undefined,
+            );
+          } else {
+            showNotice(
+              switchedAway && resolvedTopicName
+                ? `议题「${resolvedTopicName}」：${skipText}`
+                : skipText,
+              "warn",
+            );
+          }
           return;
         }
 
@@ -735,6 +835,9 @@ export function App() {
         };
 
         const s = res.stats;
+        if (s.nodes_created > 0) {
+          setJustClearedTopicId(null);
+        }
         const parts: string[] = [];
         if (s.nodes_created > 0) parts.push(`+${s.nodes_created} 节点`);
         if (s.nodes_updated > 0) parts.push(`更新 ${s.nodes_updated}`);
@@ -766,14 +869,39 @@ export function App() {
       } catch (err) {
         if (!isMountedRef.current) return;
         const errMsg = formatError(err, "提炼当前会话失败");
+        const clearedSummary = options?.clearedSummary;
+        const latest = dashboardRef.current;
+        const switchedAwayOnErr =
+          latest?.active_workspace_id !== target.workspaceId ||
+          latest?.active_topic_id !== target.topicId;
+        const retryAction: StatusNoticeAction | undefined =
+          clearedSummary && !switchedAwayOnErr
+            ? {
+                label: "重试提炼",
+                scopedWorkspaceId: target.workspaceId,
+                scopedTopicId: target.topicId,
+                onClick: () => void handleBackfillSession(undefined, { clearedSummary }),
+              }
+            : undefined;
+
         if (
           isCliDistillerProvider(cfg.provider) &&
           /not found|not executable|disabled|incomplete/i.test(errMsg)
         ) {
-          showNotice(`本地 CLI 未就绪，请检查路径或安装指引：${errMsg}`, "warn");
+          showNotice(
+            clearedSummary
+              ? `${clearedSummary}，但本地 CLI 未就绪，重新提炼失败：${errMsg}`
+              : `本地 CLI 未就绪，请检查路径或安装指引：${errMsg}`,
+            "warn",
+            retryAction,
+          );
           openSettings("distiller");
         } else {
-          showNotice(errMsg, "warn");
+          showNotice(
+            clearedSummary ? `${clearedSummary}，但重新提炼失败：${errMsg}` : errMsg,
+            "warn",
+            retryAction,
+          );
         }
       } finally {
         backfillingRef.current = false;
@@ -783,7 +911,250 @@ export function App() {
         }
       }
     },
-    [openSettings, primarySession?.log_path, refreshDashboard, showNotice],
+    [openSettings, refreshDashboard, showNotice],
+  );
+
+  const handleTranslateTopicNow = useCallback(async () => {
+    if (translatingRef.current || clearingRef.current) return;
+    const current = dashboardRef.current;
+    const targetTopicId = current?.active_topic_id ?? null;
+    if (!targetTopicId) {
+      showNotice("当前暂无活跃议题可翻译", "warn");
+      return;
+    }
+
+    const cfg = current?.settings.distiller;
+    if (!cfg || !cfg.enabled) {
+      showNotice(
+        "异步提炼尚未开启，请先在「异步提炼」中启用本地 CLI 或配置模型 API 后再执行翻译",
+        "warn",
+      );
+      openSettings("distiller");
+      return;
+    }
+
+    if (
+      !isCliDistillerProvider(cfg.provider) &&
+      !isDistillerConfigured(cfg, current.cli_distillers)
+    ) {
+      showNotice(
+        cfg.provider === "ollama"
+          ? "Ollama 配置不完整，请先填写 Base URL 与模型名称后再执行翻译"
+          : "提炼模型配置不完整，请先配置 API Key 或切换为免 Key 的本地 CLI",
+        "warn",
+      );
+      openSettings("distiller");
+      return;
+    }
+
+    const targetTopicTitle =
+      current.topics.find((t) => t.id === targetTopicId)?.title ??
+      current.graph?.topic.title ??
+      null;
+
+    translatingRef.current = true;
+    setTranslatingTopicId(targetTopicId);
+    try {
+      const stats = await api.translateTopicNow({ topicId: targetTopicId });
+      if (!isMountedRef.current) return;
+
+      const latest = (await refreshDashboard()) ?? dashboardRef.current;
+      if (!isMountedRef.current) return;
+
+      const switchedAway = latest?.active_topic_id !== targetTopicId;
+      const topicPrefix = switchedAway
+        ? targetTopicTitle
+          ? `议题「${targetTopicTitle}」`
+          : "目标议题"
+        : "";
+      const langLabel = formatDisplayLanguageLabel(stats.target_lang);
+
+      if (stats.translated > 0) {
+        if (!switchedAway) {
+          setShowOriginal(false);
+        }
+        const errSuffix =
+          stats.skipped_errors > 0 ? `（${stats.skipped_errors} 个失败）` : "";
+        showNotice(`${topicPrefix}已翻译 ${stats.translated} 个节点${errSuffix}`);
+      } else if (stats.skipped_errors > 0) {
+        showNotice(
+          `${topicPrefix}翻译未完成（${stats.skipped_errors} 个节点失败，请稍后重试）`,
+          "warn",
+        );
+      } else {
+        if (!switchedAway) {
+          setShowOriginal(false);
+        }
+        showNotice(`${topicPrefix}全部节点已是${langLabel}`);
+      }
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const errMsg = formatError(err, "翻译当前议题失败");
+      if (
+        isCliDistillerProvider(cfg.provider) &&
+        /not found|not executable|disabled|incomplete/i.test(errMsg)
+      ) {
+        showNotice(`本地 CLI 未就绪，请检查路径或安装指引：${errMsg}`, "warn");
+        openSettings("distiller");
+      } else {
+        showNotice(errMsg, "warn");
+      }
+    } finally {
+      translatingRef.current = false;
+      if (isMountedRef.current) {
+        setTranslatingTopicId(null);
+      }
+    }
+  }, [openSettings, refreshDashboard, showNotice]);
+
+  const handleConfirmClearAutoNodes = useCallback(
+    async (andRebackfill: boolean) => {
+      if (clearingRef.current || backfillingRef.current) return;
+      const current = dashboardRef.current;
+      const targetWorkspaceId = current?.active_workspace_id ?? null;
+      const targetTopicId = current?.active_topic_id ?? null;
+      if (!targetTopicId) {
+        setClearConfirmOpen(false);
+        return;
+      }
+
+      const targetTopicTitle =
+        current?.topics.find((t) => t.id === targetTopicId)?.title ??
+        current?.graph?.topic.title ??
+        null;
+      const cfg = current?.settings.distiller ?? null;
+      const sessionAtStart = primarySessionRef.current;
+
+      if (andRebackfill) {
+        if (!sessionAtStart) {
+          showNotice("当前工作区暂无可重新提炼的活跃会话", "warn");
+          return;
+        }
+        if (!cfg || !cfg.enabled) {
+          showNotice(
+            "异步提炼尚未开启，请先在「异步提炼」中启用提炼后端后再执行清空并重提炼",
+            "warn",
+          );
+          openSettings("distiller");
+          return;
+        }
+        if (
+          !isCliDistillerProvider(cfg.provider) &&
+          !isDistillerConfigured(cfg, current?.cli_distillers)
+        ) {
+          showNotice(
+            cfg.provider === "ollama"
+              ? "Ollama 提炼配置不完整，请先填写 Base URL 与模型名称"
+              : "提炼模型配置不完整，请先配置 API Key 或切换为免 Key 的本地 CLI",
+            "warn",
+          );
+          openSettings("distiller");
+          return;
+        }
+      }
+
+      clearingRef.current = true;
+      setClearingAutoNodes(true);
+      let clearedSummaryForBackfill: string | null = null;
+      let backfillLogPath: string | null = null;
+      try {
+        // Pre-flight live CLI probe before destructive clear when CLI provider isn't detected yet
+        if (
+          andRebackfill &&
+          cfg &&
+          isCliDistillerProvider(cfg.provider) &&
+          !isDistillerConfigured(cfg, current?.cli_distillers)
+        ) {
+          const freshCli = await api.detectCliDistillers();
+          if (!isMountedRef.current) return;
+          setDashboard((prev) => (prev ? { ...prev, cli_distillers: freshCli } : prev));
+          if (!isDistillerConfigured(cfg, freshCli)) {
+            showNotice(
+              `未检测到本地 ${distillerShortLabel(cfg.provider)}，已取消清空；请先安装本地 CLI、配置路径或切换提炼后端`,
+              "warn",
+            );
+            openSettings("distiller");
+            return;
+          }
+          // Abort before clearing if the user switched workspace/topic while probing CLI
+          if (
+            dashboardRef.current?.active_workspace_id !== targetWorkspaceId ||
+            dashboardRef.current?.active_topic_id !== targetTopicId
+          ) {
+            setClearConfirmOpen(false);
+            return;
+          }
+        }
+
+        const res = await api.clearTopicAutoNodes({ topicId: targetTopicId });
+        if (!isMountedRef.current) return;
+
+        setClearConfirmOpen(false);
+        if (res.deleted_count > 0) {
+          setJustClearedTopicId(res.topic_id);
+        }
+
+        const latest = (await refreshDashboard()) ?? dashboardRef.current;
+        if (!isMountedRef.current) return;
+
+        const switchedAway =
+          latest?.active_workspace_id !== targetWorkspaceId ||
+          latest?.active_topic_id !== res.topic_id;
+        const resolvedTopicName =
+          latest?.topics.find((t) => t.id === res.topic_id)?.title ?? targetTopicTitle;
+
+        if (!switchedAway) {
+          setBriefFocusNodeId(null);
+          setRejectTarget(null);
+        }
+
+        const summary = `已清空 ${res.deleted_count} 个自动节点，保留 ${res.preserved_human_locked_count} 个人工节点`;
+        const liveSession = primarySessionRef.current;
+
+        if (switchedAway) {
+          const prefix = resolvedTopicName ? `议题「${resolvedTopicName}」` : "目标议题";
+          showNotice(`${prefix}${summary}`);
+        } else if (andRebackfill && (liveSession?.log_path ?? sessionAtStart?.log_path)) {
+          clearedSummaryForBackfill = summary;
+          backfillLogPath = liveSession?.log_path ?? sessionAtStart?.log_path ?? null;
+          showNotice(`${summary} · 正在重新提炼当前会话…`);
+        } else {
+          showNotice(
+            summary,
+            "neutral",
+            liveSession
+              ? {
+                  label: "重新提炼当前会话",
+                  scopedWorkspaceId: targetWorkspaceId,
+                  scopedTopicId: res.topic_id,
+                  onClick: () => void handleBackfillSession(),
+                }
+              : undefined,
+          );
+        }
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        showNotice(formatError(err, "清空自动节点失败"), "warn");
+      } finally {
+        clearingRef.current = false;
+        if (isMountedRef.current) {
+          setClearingAutoNodes(false);
+        }
+      }
+
+      if (
+        clearedSummaryForBackfill &&
+        backfillLogPath &&
+        isMountedRef.current &&
+        dashboardRef.current?.active_workspace_id === targetWorkspaceId &&
+        dashboardRef.current?.active_topic_id === targetTopicId
+      ) {
+        void handleBackfillSession(backfillLogPath, {
+          clearedSummary: clearedSummaryForBackfill,
+        });
+      }
+    },
+    [handleBackfillSession, openSettings, refreshDashboard, showNotice],
   );
 
   const isBrowser = !isTauriRuntime();
@@ -1066,6 +1437,28 @@ export function App() {
                 )}
               </div>
 
+              {activeTopic && unlockedAutoCount > 0 && (
+                <div className="mt-1.5 border-t border-black/[0.08] pt-1.5 dark:border-white/[0.10]">
+                  <button
+                    type="button"
+                    disabled={clearingAutoNodes || backfilling}
+                    onClick={() => {
+                      setOpenMenu(null);
+                      setClearConfirmOpen(true);
+                    }}
+                    className="flex h-7 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-[11px] text-neutral-600 transition-colors hover:bg-black/[0.04] hover:text-neutral-950 disabled:opacity-40 dark:text-neutral-300 dark:hover:bg-white/[0.05] dark:hover:text-neutral-100"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Trash2 className="h-3 w-3 opacity-70" strokeWidth={1.25} />
+                      <span>清空自动节点</span>
+                    </span>
+                    <span className="font-mono text-[10px] tabular-nums text-neutral-400">
+                      {unlockedAutoCount}
+                    </span>
+                  </button>
+                </div>
+              )}
+
               <form
                 onSubmit={(e) => void handleCreateTopic(e)}
                 className="mt-1.5 flex items-center gap-1 border-t border-black/[0.08] pt-1.5 dark:border-white/[0.10]"
@@ -1175,7 +1568,7 @@ export function App() {
 
             <button
               type="button"
-              disabled={backfilling || !primarySession}
+              disabled={backfilling || clearingAutoNodes || !primarySession}
               onClick={() => void handleBackfillSession(primarySession?.log_path)}
               title={
                 backfilling
@@ -1253,6 +1646,153 @@ export function App() {
         </div>
       </section>
 
+      {/* ==================================================================== */}
+      {/* COMPACT DISPLAY LANGUAGE & CLEANUP TOOLBAR (30px, fits 440px clean)  */}
+      {/* ==================================================================== */}
+      <div className="flex h-[30px] shrink-0 items-center justify-between gap-2 border-b border-black/[0.08] px-3 dark:border-white/[0.10]">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="truncate font-mono text-[10px] tabular-nums text-neutral-500 dark:text-neutral-400">
+            {topicNodes.length} 节点 ·{" "}
+            {showOriginal ? "原语言" : formatDisplayLanguageLabel(resolvedDisplayLanguage)}
+          </span>
+
+          {activeTopic && unlockedAutoCount > 0 && (
+            <button
+              type="button"
+              disabled={clearingAutoNodes || backfilling}
+              onClick={() => setClearConfirmOpen((o) => !o)}
+              title="清空本议题未锁定的自动提炼节点（保留人工锁定与全局红线）"
+              className={`flex h-5 shrink-0 items-center gap-1 rounded border px-1.5 text-[10px] transition-colors disabled:opacity-40 ${
+                clearConfirmOpen
+                  ? "border-amber-600/40 text-amber-800 dark:border-amber-400/40 dark:text-amber-300"
+                  : "border-black/[0.08] text-neutral-500 hover:bg-black/[0.04] hover:text-neutral-900 dark:border-white/[0.10] dark:text-neutral-400 dark:hover:bg-white/[0.05] dark:hover:text-neutral-100"
+              }`}
+            >
+              <Trash2 className="h-2.5 w-2.5" strokeWidth={1.25} />
+              <span>清空自动</span>
+              <span className="font-mono text-[9.5px] tabular-nums opacity-75">
+                {unlockedAutoCount}
+              </span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {/* Instant `译 | 原` Micro-Toggle (zero IPC) */}
+          <div
+            role="group"
+            aria-label="切换译文或原文显示"
+            className="flex items-center rounded border border-black/[0.09] p-[1.5px] dark:border-white/[0.11]"
+          >
+            {(
+              [
+                { orig: false, label: "译", title: `显示译文 (${formatDisplayLanguageLabel(resolvedDisplayLanguage)})` },
+                { orig: true, label: "原", title: "显示节点原文" },
+              ] as const
+            ).map((opt) => {
+              const active = showOriginal === opt.orig;
+              return (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={() => setShowOriginal(opt.orig)}
+                  title={opt.title}
+                  className={`relative rounded-[3px] px-1.5 py-[1px] font-mono text-[10px] leading-none transition-colors ${
+                    active
+                      ? "font-medium text-[#111113] dark:text-[#F5F5F7]"
+                      : "text-neutral-400 hover:text-neutral-800 dark:text-neutral-500 dark:hover:text-neutral-200"
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="display-lang-toggle"
+                      transition={SPRING_SNAPPY}
+                      className="absolute inset-0 rounded-[3px] bg-black/[0.08] dark:bg-white/[0.12]"
+                    />
+                  )}
+                  <span className="relative z-10">{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 1-Click `翻译` Action */}
+          <button
+            type="button"
+            disabled={
+              translating ||
+              clearingAutoNodes ||
+              !activeTopic ||
+              (topicNodes.length === 0 && globalRedlines.length === 0)
+            }
+            onClick={() => void handleTranslateTopicNow()}
+            title={`将当前议题节点翻译为${formatDisplayLanguageLabel(resolvedDisplayLanguage)}（仅翻译展示层）`}
+            className="flex h-5 shrink-0 items-center gap-1 rounded border border-black/[0.10] px-1.5 text-[10.5px] font-medium text-neutral-700 transition-all hover:bg-black/[0.05] hover:text-neutral-950 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/[0.12] dark:text-neutral-200 dark:hover:bg-white/[0.06] dark:hover:text-white"
+          >
+            {translating ? (
+              <Loader2 className="h-3 w-3 animate-spin" strokeWidth={1.25} />
+            ) : (
+              <Languages className="h-3 w-3" strokeWidth={1.25} />
+            )}
+            <span>{translating ? "翻译中…" : "翻译"}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Inline 2-Step Confirmation Strip for Safe Auto-Node Cleanup */}
+      <AnimatePresence initial={false}>
+        {clearConfirmOpen && unlockedAutoCount > 0 && (
+          <motion.div
+            key="clear-auto-confirm"
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
+            className="shrink-0 overflow-hidden border-b border-black/[0.08] dark:border-white/[0.10]"
+          >
+            <div className="flex flex-col gap-1.5 border-l-2 border-amber-600/80 px-3 py-2 dark:border-amber-400/75">
+              <p className="text-[11px] leading-snug text-neutral-700 dark:text-neutral-200">
+                确认清空{" "}
+                <span className="font-mono font-medium tabular-nums">{unlockedAutoCount}</span>{" "}
+                个自动节点？（保留人工锁定与全局红线）
+              </p>
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  disabled={clearingAutoNodes}
+                  onClick={() => setClearConfirmOpen(false)}
+                  className="h-6 rounded px-2 text-[10.5px] text-neutral-500 transition-colors hover:bg-black/[0.05] hover:text-neutral-900 disabled:opacity-40 dark:text-neutral-400 dark:hover:bg-white/[0.06] dark:hover:text-neutral-100"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingAutoNodes || backfilling}
+                  onClick={() => void handleConfirmClearAutoNodes(false)}
+                  className="flex h-6 items-center gap-1 rounded border border-black/[0.12] px-2 text-[10.5px] font-medium text-neutral-800 transition-colors hover:bg-black/[0.05] active:scale-[0.97] disabled:opacity-45 dark:border-white/[0.14] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
+                >
+                  {clearingAutoNodes && (
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" strokeWidth={1.25} />
+                  )}
+                  <span>确认清空</span>
+                </button>
+                {primarySession && (
+                  <button
+                    type="button"
+                    disabled={clearingAutoNodes || backfilling}
+                    onClick={() => void handleConfirmClearAutoNodes(true)}
+                    className="flex h-6 items-center gap-1 rounded bg-neutral-900 px-2 text-[10.5px] font-medium text-white transition-all hover:bg-neutral-800 active:scale-[0.97] disabled:opacity-45 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-neutral-200"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" strokeWidth={1.25} />
+                    <span>清空并重提炼</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Ephemeral Hairline Notice Strip */}
       <AnimatePresence>
         {notice && (
@@ -1262,7 +1802,7 @@ export function App() {
             animate={BLUR_SWAP_ANIMATE}
             exit={BLUR_SWAP_EXIT}
             transition={BLUR_SWAP_TRANSITION}
-            className={`flex shrink-0 items-start justify-between gap-2 border-b px-3 py-1.5 text-[11px] ${
+            className={`flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] ${
               notice.tone === "warn"
                 ? "border-amber-600/20 text-amber-800 dark:border-amber-400/25 dark:text-amber-300"
                 : "border-black/[0.07] text-neutral-600 dark:border-white/[0.08] dark:text-neutral-300"
@@ -1274,14 +1814,35 @@ export function App() {
             >
               {notice.text}
             </span>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              aria-label="关闭提示"
-              className="mt-0.5 shrink-0 opacity-60 hover:opacity-100"
-            >
-              <X className="h-3 w-3" strokeWidth={1.5} />
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {notice.action &&
+                (!notice.action.scopedWorkspaceId ||
+                  notice.action.scopedWorkspaceId === (dashboard?.active_workspace_id ?? null)) &&
+                (!notice.action.scopedTopicId ||
+                  notice.action.scopedTopicId === (dashboard?.active_topic_id ?? null)) && (
+                  <button
+                    type="button"
+                    disabled={backfilling || clearingAutoNodes}
+                    onClick={() => {
+                      const cb = notice.action?.onClick;
+                      setNotice(null);
+                      cb?.();
+                    }}
+                    className="inline-flex h-5 items-center gap-1 rounded border border-black/[0.12] px-1.5 text-[10px] font-medium text-neutral-800 transition-colors hover:bg-black/[0.05] disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/[0.14] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" strokeWidth={1.25} />
+                    <span>{notice.action.label}</span>
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                aria-label="关闭提示"
+                className="opacity-60 hover:opacity-100"
+              >
+                <X className="h-3 w-3" strokeWidth={1.5} />
+              </button>
+            </div>
           </motion.div>
         )}
       </AnimatePresence>
@@ -1298,9 +1859,12 @@ export function App() {
           <ReasoningTreeView
             workspaceId={dashboard?.active_workspace_id ?? null}
             topicId={dashboard?.active_topic_id ?? null}
+            topicTitle={activeTopic?.title ?? null}
             nodes={topicNodes}
             globalRedlines={globalRedlines}
             edges={topicEdges}
+            translations={translations}
+            showOriginal={showOriginal}
             activeSession={primarySession}
             backfilling={backfilling}
             backfillBusyLabel={
@@ -1311,6 +1875,10 @@ export function App() {
                     ? `后台提炼「${backfillTarget.topicTitle}」中…`
                     : "后台提炼其他议题中…"
                 : undefined
+            }
+            justClearedAutoNodes={
+              justClearedTopicId !== null &&
+              justClearedTopicId === (dashboard?.active_topic_id ?? null)
             }
             distillerConfigured={distillerConfigured}
             distillerStatusLabel={distillerStatusLabel}
@@ -1337,7 +1905,11 @@ export function App() {
             <ReasoningDagView
               nodes={topicNodes}
               edges={topicEdges}
-              escapeDisabled={Boolean(rejectTarget || briefOpen || settingsOpen || openMenu)}
+              translations={translations}
+              showOriginal={showOriginal}
+              escapeDisabled={Boolean(
+                rejectTarget || briefOpen || settingsOpen || openMenu || clearConfirmOpen,
+              )}
               onAccept={handleAcceptNode}
               onRequestReject={(node) => setRejectTarget(node)}
               onFocusBrief={(nodeId) => {
@@ -1353,6 +1925,8 @@ export function App() {
         <RejectTray
           node={rejectTarget}
           downstreamCount={rejectDownstreamCount}
+          translations={translations}
+          showOriginal={showOriginal}
           onClose={() => setRejectTarget(null)}
           onConfirm={handleConfirmReject}
         />
@@ -1363,6 +1937,8 @@ export function App() {
           workspaceId={dashboard?.active_workspace_id ?? null}
           topicId={dashboard?.active_topic_id ?? null}
           focusNode={focusNode}
+          translations={translations}
+          showOriginal={showOriginal}
           defaultBudget={dashboard?.settings.default_brief_token_budget ?? 1_800}
           revision={activeTopic?.revision ?? 0}
           onClearFocus={() => setBriefFocusNodeId(null)}
@@ -1380,9 +1956,14 @@ export function App() {
             proxyTelemetry={dashboard.proxy_telemetry}
             accessibilityGranted={dashboard.accessibility_granted}
             cliDistillers={dashboard.cli_distillers ?? []}
+            resolvedDisplayLanguage={resolvedDisplayLanguage}
             onClose={() => setSettingsOpen(false)}
             onSettingsUpdated={(nextSettings) => {
+              const prevLang = dashboardRef.current?.settings.display_language ?? null;
               setDashboard((prev) => (prev ? { ...prev, settings: nextSettings } : prev));
+              if (prevLang !== (nextSettings.display_language ?? null)) {
+                void refreshDashboard();
+              }
             }}
             onSawtoothUpdated={(nextSawtooth: SawtoothConfig) => {
               setDashboard((prev) => (prev ? { ...prev, sawtooth_config: nextSawtooth } : prev));

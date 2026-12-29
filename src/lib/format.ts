@@ -3,11 +3,87 @@ import {
   type CliDistillerStatus,
   type DistillerConfig,
   type DistillerProvider,
+  type Node,
   type NodeKind,
   type NodeStatus,
+  type NodeTranslation,
   type SessionView,
   type ToolKind,
 } from "../types";
+
+export interface DisplayNodeText {
+  title: string;
+  detail: string;
+  verdictReason: string | null;
+  isTranslated: boolean;
+}
+
+/**
+ * Resolves the display-layer text for a reasoning node using cached hash-fresh translations.
+ * When `showOriginal` is true or no differing cached translation exists, returns canonical node fields.
+ */
+export function getDisplayNodeText(
+  node: Node,
+  translations: Record<string, NodeTranslation> | null | undefined,
+  showOriginal: boolean,
+): DisplayNodeText {
+  if (showOriginal || !translations) {
+    return {
+      title: node.title,
+      detail: node.detail,
+      verdictReason: node.verdict_reason,
+      isTranslated: false,
+    };
+  }
+
+  const tr = translations[node.id];
+  if (!tr) {
+    return {
+      title: node.title,
+      detail: node.detail,
+      verdictReason: node.verdict_reason,
+      isTranslated: false,
+    };
+  }
+
+  const title = tr.title.trim().length > 0 ? tr.title : node.title;
+  const detail =
+    node.detail.trim().length === 0
+      ? ""
+      : tr.detail.trim().length > 0
+        ? tr.detail
+        : node.detail;
+  const verdictReason =
+    node.verdict_reason && node.verdict_reason.trim().length > 0
+      ? tr.verdict_reason && tr.verdict_reason.trim().length > 0
+        ? tr.verdict_reason
+        : node.verdict_reason
+      : null;
+
+  const isTranslated =
+    title !== node.title ||
+    detail !== node.detail ||
+    verdictReason !== node.verdict_reason;
+
+  return {
+    title,
+    detail,
+    verdictReason,
+    isTranslated,
+  };
+}
+
+export function formatDisplayLanguageLabel(lang: string | null | undefined): string {
+  const normalized = (lang ?? "").trim();
+  if (!normalized) return "简体中文";
+  const lower = normalized.toLowerCase();
+  if (lower === "zh-cn" || lower === "zh-hans" || lower === "zh") return "简体中文";
+  if (lower === "zh-tw" || lower === "zh-hk" || lower === "zh-hant") return "繁體中文";
+  if (lower === "en" || lower.startsWith("en-")) return "English";
+  if (lower === "ja" || lower.startsWith("ja-")) return "日本語";
+  if (lower === "ko" || lower.startsWith("ko-")) return "한국어";
+  return normalized;
+}
 
 export interface CompactTokenParts {
   value: number;

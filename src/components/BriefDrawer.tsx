@@ -11,16 +11,18 @@ import {
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import { shortenPath } from "../lib/format";
+import { getDisplayNodeText, shortenPath } from "../lib/format";
 import { SPRING_SHEET } from "../lib/motion";
 import { copyTextToClipboard, formatError } from "../lib/utils";
-import type { CompiledBrief, ExportResult, Node } from "../types";
+import type { CompiledBrief, ExportResult, Node, NodeTranslation } from "../types";
 
 interface BriefDrawerProps {
   open: boolean;
   workspaceId: string | null;
   topicId: string | null;
   focusNode: Node | null;
+  translations?: Record<string, NodeTranslation>;
+  showOriginal?: boolean;
   defaultBudget: number;
   revision: number;
   onClearFocus: () => void;
@@ -34,6 +36,8 @@ export function BriefDrawer({
   workspaceId,
   topicId,
   focusNode,
+  translations,
+  showOriginal = false,
   defaultBudget,
   revision,
   onClearFocus,
@@ -254,7 +258,7 @@ export function BriefDrawer({
                   <span className="flex min-w-0 items-center gap-1.5">
                     <Target className="h-3 w-3 shrink-0 opacity-65" strokeWidth={1.5} />
                     <span className="truncate text-neutral-700 dark:text-neutral-300">
-                      聚焦: {focusNode.title}
+                      聚焦: {getDisplayNodeText(focusNode, translations, showOriginal).title}
                     </span>
                   </span>
                   <button

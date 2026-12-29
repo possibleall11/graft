@@ -1,7 +1,7 @@
 import { AlertTriangle, Ban, Check, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
-import { nodeKindCode } from "../lib/format";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { getDisplayNodeText, nodeKindCode } from "../lib/format";
 import {
   BLUR_SWAP_ANIMATE,
   BLUR_SWAP_EXIT,
@@ -10,11 +10,13 @@ import {
   SPRING_SHEET,
 } from "../lib/motion";
 import { formatError } from "../lib/utils";
-import type { Node, RejectionOutcome } from "../types";
+import type { Node, NodeTranslation, RejectionOutcome } from "../types";
 
 interface RejectTrayProps {
   node: Node | null;
   downstreamCount: number;
+  translations: Record<string, NodeTranslation>;
+  showOriginal: boolean;
   onClose: () => void;
   onConfirm: (
     nodeId: string,
@@ -31,6 +33,8 @@ interface RejectTrayProps {
 export function RejectTray({
   node,
   downstreamCount,
+  translations,
+  showOriginal,
   onClose,
   onConfirm,
 }: RejectTrayProps) {
@@ -41,6 +45,14 @@ export function RejectTray({
   const [outcome, setOutcome] = useState<RejectionOutcome | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const reasonDirtyRef = useRef(false);
+
+  const display = useMemo(
+    () => (node ? getDisplayNodeText(node, translations, showOriginal) : null),
+    [node, showOriginal, translations],
+  );
+  const displayRef = useRef(display);
+  displayRef.current = display;
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current !== null) {
@@ -61,7 +73,12 @@ export function RejectTray({
     // Only pre-fill an existing rationale when re-editing an already-rejected node;
     // never pre-fill an acceptance rationale as a rejection reason, and never default
     // `promoteGlobal` to true (Rust forbids promoting a RedLine node while rejecting it).
-    setReason(node.status === "rejected" ? (node.verdict_reason ?? "") : "");
+    reasonDirtyRef.current = false;
+    setReason(
+      node.status === "rejected"
+        ? (displayRef.current?.verdictReason ?? node.verdict_reason ?? "")
+        : "",
+    );
     setPromoteGlobal(false);
     setSubmitting(false);
     setError(null);
@@ -74,6 +91,12 @@ export function RejectTray({
       clearCloseTimer();
     };
   }, [node]);
+
+  // Keep pristine pre-filled rejection rationale synced if user flips `译 | 原` before typing
+  useEffect(() => {
+    if (!node || reasonDirtyRef.current || node.status !== "rejected") return;
+    setReason(display?.verdictReason ?? node.verdict_reason ?? "");
+  }, [display?.verdictReason, node]);
 
   useEffect(() => {
     if (!node) return;
@@ -195,9 +218,26 @@ export function RejectTray({
                           </span>
                         )}
                       </div>
-                      <p className="mt-0.5 truncate text-[12px] font-medium text-neutral-900 dark:text-neutral-100">
-                        {node.title}
-                      </p>
+                      <div className="mt-0.5 flex items-center gap-1.5">
+                        <p className="truncate text-[12px] font-medium text-neutral-900 dark:text-neutral-100">
+                          {display?.title ?? node.title}
+                        </p>
+                        {display?.isTranslated && (
+                          <span
+                            title={`已译 · 原文: ${node.title}`}
+                            className="shrink-0 rounded border border-black/[0.09] px-1 py-[0.5px] font-mono text-[8.5px] leading-none text-neutral-400 dark:border-white/[0.11] dark:text-neutral-500"
+                          >
+                            译
+                          </span>
+                        )}
+                      </div>
+                      {display?.verdictReason && (
+                        <p className="mt-0.5 truncate font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
+                          {node.status === "rejected"
+                            ? `当前否决理由: ${display.verdictReason}`
+                            : `当前备注: ${display.verdictReason}`}
+                        </p>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -217,6 +257,7 @@ export function RejectTray({
                       type="text"
                       value={reason}
                       onChange={(e) => {
+                        reasonDirtyRef.current = true;
                         setReason(e.target.value);
                         if (error) setError(null);
                       }}
