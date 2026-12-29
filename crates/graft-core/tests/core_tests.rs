@@ -1,0 +1,2634 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Instant;
+
+use graft_core::config_bridge::{
+    default_claude_mcp_config_path, detect_codex_upstream, preview_antigravity_mcp_at,
+    preview_claude_mcp_at, preview_codex_graft_profile_at, preview_codex_mcp_at,
+    register_antigravity_mcp_at, register_claude_mcp_at, register_codex_graft_profile_at,
+    register_codex_mcp_at, resolve_antigravity_mcp_config_path_in, restore_backup,
+    unregister_antigravity_mcp_at, unregister_claude_mcp_at, unregister_codex_graft_profile_at,
+    unregister_codex_mcp_at, CodexProfileOptions,
+};
+use graft_core::{
+    estimate_tokens, AutoNodeInput, AutoUpsertResult, CreateNodeInput, EdgeKind, GraftError,
+    GraftStore, NodeKind, NodeStatus, ToolKind, TopicGraph, TopicStatus, UpdateNodeInput,
+    UpsertSessionInput, VerdictBy,
+};
+use uuid::Uuid;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("graft-core-test-{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn test_on_disk_store_wal_persistence_and_pragmas() {
+    let dir = TempDir::new("wal");
+    let db_path = dir.path().join("nested").join("graft.db");
+    let project_dir = dir.path().join("repo");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    {
+        let store = GraftStore::open(&db_path).expect("open on-disk store");
+        let ws = store
+            .get_or_create_workspace(&project_dir, Some("demo-repo"))
+            .unwrap();
+        let topic = store
+            .create_topic(&ws.id, "Storage Architecture", "Verify WAL persistence", true)
+            .unwrap();
+        let mut goal = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Goal, "Zero repo pollution");
+        goal.status = NodeStatus::Accepted;
+        goal.verdict_by = Some(VerdictBy::Human);
+        store.create_node(goal).unwrap();
+        store.set_setting("proxy_fold_trigger", "45000").unwrap();
+    }
+
+    // Reopen and verify WAL journal mode, foreign_keys, FTS5 integrity, and persisted state.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')", [])
+        .expect("FTS5 index passes integrity-check");
+    drop(conn);
+
+    // Compile-time check that GraftStore is Send (for Mutex<GraftStore> in Tauri/proxy/watcher).
+    fn assert_send<T: Send>() {}
+    assert_send::<GraftStore>();
+
+    let store = GraftStore::open(&db_path).expect("reopen on-disk store");
+    let ws = store
+        .find_workspace_by_path(&project_dir)
+        .unwrap()
+        .expect("workspace persisted");
+    assert_eq!(ws.name, "demo-repo");
+    let topic = store.get_active_topic(&ws.id).unwrap().expect("active topic");
+    assert_eq!(topic.title, "Storage Architecture");
+    assert_eq!(store.list_nodes(&topic.id).unwrap().len(), 1);
+    assert_eq!(
+        store.get_setting("proxy_fold_trigger").unwrap().as_deref(),
+        Some("45000")
+    );
+}
+
+#[test]
+fn test_workspace_canonicalization_and_ancestor_lookup() {
+    let dir = TempDir::new("canon");
+    let repo = dir.path().join("my-project");
+    let nested = repo.join("crates").join("engine");
+    fs::create_dir_all(&nested).unwrap();
+
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws1 = store.get_or_create_workspace(&repo, None).unwrap();
+    let dotdot_path = repo.join("crates").join("..");
+    let ws2 = store.get_or_create_workspace(&dotdot_path, None).unwrap();
+    assert_eq!(ws1.id, ws2.id);
+    assert_eq!(ws1.root_path, ws2.root_path);
+    assert_eq!(ws1.name, "my-project");
+
+    // Ancestor resolution from a deeply nested path inside the repo.
+    let found = store
+        .find_workspace_for_path(nested.join("src").join("lib.rs"))
+        .unwrap()
+        .expect("resolve ancestor workspace");
+    assert_eq!(found.id, ws1.id);
+}
+
+#[test]
+fn test_topics_switching_archiving_and_monotonic_revision() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store
+        .get_or_create_workspace("/tmp/graft-topic-test", Some("graft-test"))
+        .unwrap();
+
+    let t1 = store.create_topic(&ws.id, "Topic One", "Initial", true).unwrap();
+    assert_eq!(t1.revision, 1);
+    assert_eq!(store.get_active_topic(&ws.id).unwrap().unwrap().id, t1.id);
+
+    let t2 = store.create_topic(&ws.id, "Topic Two", "Second", false).unwrap();
+    assert_eq!(store.get_active_topic(&ws.id).unwrap().unwrap().id, t1.id);
+
+    store.set_active_topic(&ws.id, &t2.id).unwrap();
+    assert_eq!(store.get_active_topic(&ws.id).unwrap().unwrap().id, t2.id);
+
+    let t2_updated = store
+        .update_topic(&t2.id, Some("Topic Two Renamed"), Some("Updated summary"))
+        .unwrap();
+    assert!(t2_updated.revision > t2.revision);
+
+    // Archiving active Topic Two should automatically switch active topic back to Topic One.
+    let archived = store.archive_topic(&t2.id).unwrap();
+    assert_eq!(archived.status, TopicStatus::Archived);
+    assert!(archived.revision > t2_updated.revision);
+    assert_eq!(store.get_active_topic(&ws.id).unwrap().unwrap().id, t1.id);
+
+    let active_only = store.list_topics(&ws.id, false).unwrap();
+    assert_eq!(active_only.len(), 1);
+    assert_eq!(store.list_topics(&ws.id, true).unwrap().len(), 2);
+}
+
+#[test]
+fn test_edge_dag_cycle_detection_and_idempotency() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-dag", None).unwrap();
+    let topic = store.create_topic(&ws.id, "DAG", "", true).unwrap();
+
+    let a = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Premise, "A"))
+        .unwrap();
+    let b = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "B"))
+        .unwrap();
+    let c = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "C"))
+        .unwrap();
+
+    // Self-loop rejected.
+    assert!(matches!(
+        store.create_edge(&topic.id, &a.id, &a.id, EdgeKind::BasedOn),
+        Err(GraftError::CycleDetected { .. })
+    ));
+
+    // Valid chain: C --BasedOn--> B --PartOf--> A.
+    let e1 = store
+        .create_edge(&topic.id, &b.id, &a.id, EdgeKind::PartOf)
+        .unwrap();
+    // Idempotent duplicate returns same edge ID.
+    let e1_dup = store
+        .create_edge(&topic.id, &b.id, &a.id, EdgeKind::PartOf)
+        .unwrap();
+    assert_eq!(e1.id, e1_dup.id);
+
+    store
+        .create_edge(&topic.id, &c.id, &b.id, EdgeKind::BasedOn)
+        .unwrap();
+
+    // Closing the cycle A --BasedOn--> C must fail.
+    assert!(matches!(
+        store.create_edge(&topic.id, &a.id, &c.id, EdgeKind::BasedOn),
+        Err(GraftError::CycleDetected { .. })
+    ));
+    // Mixed direct cycle A --BasedOn--> B must also fail.
+    assert!(matches!(
+        store.create_edge(&topic.id, &a.id, &b.id, EdgeKind::BasedOn),
+        Err(GraftError::CycleDetected { .. })
+    ));
+
+    // Non-DAG edges (`Refutes`, `Blocks`, `Supersedes`) are permitted freely.
+    store
+        .create_edge(&topic.id, &a.id, &c.id, EdgeKind::Refutes)
+        .unwrap();
+}
+
+#[test]
+fn test_sessions_upsert_cursor_updates_and_kv_settings() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-sess", None).unwrap();
+    let topic = store.create_topic(&ws.id, "Sessions", "", true).unwrap();
+
+    let log_path = "/tmp/fake-codex/rollout-001.jsonl";
+    let s1 = store
+        .upsert_session(UpsertSessionInput {
+            workspace_id: Some(ws.id.clone()),
+            topic_id: Some(topic.id.clone()),
+            tool: ToolKind::Codex,
+            external_session_id: Some("codex-001".to_string()),
+            log_path: log_path.to_string(),
+            cwd: Some(ws.root_path.clone()),
+            input_tokens: 12_000,
+            output_tokens: 800,
+            cached_tokens: 9_000,
+            total_tokens: 12_800,
+            byte_offset: 4096,
+            line_cursor: 24,
+            epoch: 0,
+            is_active: true,
+            last_event_at: None,
+        })
+        .unwrap();
+
+    // Upserting same log_path updates in place (preserving session row id).
+    let s2 = store
+        .upsert_session(UpsertSessionInput {
+            workspace_id: Some(ws.id.clone()),
+            topic_id: Some(topic.id.clone()),
+            tool: ToolKind::Codex,
+            external_session_id: None,
+            log_path: log_path.to_string(),
+            cwd: None,
+            input_tokens: 46_500,
+            output_tokens: 2_100,
+            cached_tokens: 30_000,
+            total_tokens: 48_600,
+            byte_offset: 16_384,
+            line_cursor: 88,
+            epoch: 1,
+            is_active: true,
+            last_event_at: None,
+        })
+        .unwrap();
+    assert_eq!(s1.id, s2.id);
+    assert_eq!(s2.external_session_id.as_deref(), Some("codex-001"));
+    assert_eq!(s2.input_tokens, 46_500);
+    assert_eq!(s2.epoch, 1);
+
+    let updated = store
+        .update_session_usage(log_path, 15_200, 900, 11_000, 16_100, 20_000, 102)
+        .unwrap();
+    assert_eq!(updated.input_tokens, 15_200);
+    assert_eq!(updated.byte_offset, 20_000);
+    assert_eq!(updated.line_cursor, 102);
+
+    store.set_session_epoch(log_path, 2).unwrap();
+    store.set_session_active(log_path, false).unwrap();
+
+    assert!(store.list_sessions(Some(&ws.id), true, 10).unwrap().is_empty());
+    let recent = store.list_sessions(Some(&ws.id), false, 10).unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].epoch, 2);
+
+    // kv_settings typed JSON roundtrip
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct ProxyCfg {
+        trigger: u64,
+        target: u64,
+    }
+    let cfg = ProxyCfg {
+        trigger: 45_000,
+        target: 15_000,
+    };
+    store.set_setting_json("sawtooth_cfg", &cfg).unwrap();
+    assert_eq!(store.get_setting_json::<ProxyCfg>("sawtooth_cfg").unwrap(), Some(cfg));
+    assert!(store.delete_setting("sawtooth_cfg").unwrap());
+    assert!(store.get_setting("sawtooth_cfg").unwrap().is_none());
+}
+
+#[test]
+fn test_partial_rejection_cascade_stale_and_sibling_preservation() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-reject", None).unwrap();
+    let topic = store.create_topic(&ws.id, "Partial Reject", "", true).unwrap();
+
+    // Parent proposal P with two PartOf sub-proposals: S1 (to reject) and S2 (sibling).
+    let mut parent_in = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Proxy Architecture");
+    parent_in.status = NodeStatus::Accepted;
+    let parent = store.create_node(parent_in).unwrap();
+
+    let mut s1_in = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Premise, "Rewrite user custom provider");
+    s1_in.status = NodeStatus::Accepted;
+    let s1 = store.create_node(s1_in).unwrap();
+
+    let mut s2_in = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Keep SSE passthrough zero-copy");
+    s2_in.status = NodeStatus::Accepted;
+    let s2 = store.create_node(s2_in).unwrap();
+
+    store.create_edge(&topic.id, &s1.id, &parent.id, EdgeKind::PartOf).unwrap();
+    store.create_edge(&topic.id, &s2.id, &parent.id, EdgeKind::PartOf).unwrap();
+
+    // Transitive BasedOn chain from S1: D1 (Accepted) -> S1, D2 (Proposed) -> D1.
+    let mut d1_in = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Patch ~/.codex/config.toml root provider");
+    d1_in.status = NodeStatus::Accepted;
+    let d1 = store.create_node(d1_in).unwrap();
+
+    let d2 = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Auto-restart codex with overwritten root"))
+        .unwrap();
+
+    // Downstream Completed and already-Rejected nodes must stay intact!
+    let mut d_done_in = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Already shipped telemetry");
+    d_done_in.status = NodeStatus::Completed;
+    let d_done = store.create_node(d_done_in).unwrap();
+
+    let mut d_rej_in = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Previously discarded hack");
+    d_rej_in.status = NodeStatus::Rejected;
+    let d_rej = store.create_node(d_rej_in).unwrap();
+
+    // Branch depending on sibling S2 must stay untouched!
+    let mut d_sib_in = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Stream SSE chunks verbatim");
+    d_sib_in.status = NodeStatus::Accepted;
+    let d_sib = store.create_node(d_sib_in).unwrap();
+
+    store.create_edge(&topic.id, &d1.id, &s1.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &d2.id, &d1.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &d_done.id, &d1.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &d_rej.id, &d1.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &d_sib.id, &s2.id, EdgeKind::BasedOn).unwrap();
+
+    let rev_before = store.get_topic(&topic.id).unwrap().revision;
+    let outcome = store
+        .reject_node(
+            &s1.id,
+            "Never mutate user's existing custom provider",
+            VerdictBy::Human,
+            false,
+        )
+        .unwrap();
+
+    assert_eq!(outcome.rejected_node.status, NodeStatus::Rejected);
+    assert_eq!(
+        outcome.rejected_node.verdict_reason.as_deref(),
+        Some("Never mutate user's existing custom provider")
+    );
+    assert_eq!(outcome.rejected_node.verdict_by, Some(VerdictBy::Human));
+    assert!(outcome.rejected_node.human_locked);
+    assert!(outcome.global_redline.is_none());
+    assert_eq!(outcome.topic_revision, rev_before + 1);
+
+    // Transitive BasedOn dependents D1 and D2 cascaded to Stale.
+    assert_eq!(outcome.staled_node_ids.len(), 2);
+    assert!(outcome.staled_node_ids.contains(&d1.id));
+    assert!(outcome.staled_node_ids.contains(&d2.id));
+    assert_eq!(store.get_node(&d1.id).unwrap().status, NodeStatus::Stale);
+    assert_eq!(store.get_node(&d2.id).unwrap().status, NodeStatus::Stale);
+
+    // Sibling S2, sibling dependent D_sib, and PartOf parent remain untouched!
+    assert_eq!(outcome.untouched_sibling_ids, vec![s2.id.clone()]);
+    assert_eq!(store.get_node(&parent.id).unwrap().status, NodeStatus::Accepted);
+    assert_eq!(store.get_node(&s2.id).unwrap().status, NodeStatus::Accepted);
+    assert_eq!(store.get_node(&d_sib.id).unwrap().status, NodeStatus::Accepted);
+
+    // Already Completed and Rejected nodes stay intact!
+    assert_eq!(store.get_node(&d_done.id).unwrap().status, NodeStatus::Completed);
+    assert_eq!(store.get_node(&d_rej.id).unwrap().status, NodeStatus::Rejected);
+}
+
+#[test]
+fn test_accept_node_restores_direct_stale_dependents_only_when_all_parents_accepted() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-accept", None).unwrap();
+    let topic = store.create_topic(&ws.id, "Accept Restore", "", true).unwrap();
+
+    let p1 = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Premise, "Premise 1"))
+        .unwrap();
+    let p2 = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Premise, "Premise 2"))
+        .unwrap();
+    let child = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Child Proposal"))
+        .unwrap();
+    let grandchild = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Grandchild"))
+        .unwrap();
+
+    store.create_edge(&topic.id, &child.id, &p1.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &child.id, &p2.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &grandchild.id, &child.id, EdgeKind::BasedOn).unwrap();
+
+    // Reject p1 -> child and grandchild become Stale.
+    store.reject_node(&p1.id, "temp doubt", VerdictBy::Human, false).unwrap();
+    assert_eq!(store.get_node(&child.id).unwrap().status, NodeStatus::Stale);
+    assert_eq!(store.get_node(&grandchild.id).unwrap().status, NodeStatus::Stale);
+
+    // Accept p1 while p2 is still Proposed -> child must remain Stale!
+    let a1 = store
+        .accept_node(&p1.id, Some("verified benchmark"), VerdictBy::Human)
+        .unwrap();
+    assert_eq!(a1.accepted_node.status, NodeStatus::Accepted);
+    assert!(a1.accepted_node.human_locked);
+    assert!(a1.restored_node_ids.is_empty());
+    assert_eq!(store.get_node(&child.id).unwrap().status, NodeStatus::Stale);
+
+    // Accept p2 -> now ALL BasedOn parents of child are Accepted -> child restores to Proposed!
+    let a2 = store.accept_node(&p2.id, None, VerdictBy::Human).unwrap();
+    assert_eq!(a2.restored_node_ids, vec![child.id.clone()]);
+    assert_eq!(store.get_node(&child.id).unwrap().status, NodeStatus::Proposed);
+    // Grandchild stays Stale until child itself is Accepted.
+    assert_eq!(store.get_node(&grandchild.id).unwrap().status, NodeStatus::Stale);
+
+    // Accepting child now restores grandchild to Proposed.
+    let a3 = store.accept_node(&child.id, None, VerdictBy::Human).unwrap();
+    assert_eq!(a3.restored_node_ids, vec![grandchild.id.clone()]);
+    assert_eq!(store.get_node(&grandchild.id).unwrap().status, NodeStatus::Proposed);
+}
+
+#[test]
+fn test_global_redline_cross_topic_propagation_and_deduplication() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-global-rl", Some("Graft")).unwrap();
+
+    let topic_a = store.create_topic(&ws.id, "Topic A — Proxy", "", true).unwrap();
+    let topic_b = store.create_topic(&ws.id, "Topic B — MCP", "", false).unwrap();
+    let topic_c = store.create_topic(&ws.id, "Topic C — Archived", "", false).unwrap();
+    store.archive_topic(&topic_c.id).unwrap();
+
+    let prop_a = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic_a.id,
+            NodeKind::Proposal,
+            "Write SQLite inside target git repository",
+        ))
+        .unwrap();
+    let prop_b = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic_b.id,
+            NodeKind::Proposal,
+            "Store runtime DB in repo root",
+        ))
+        .unwrap();
+
+    let rev_a_before = store.get_topic(&topic_a.id).unwrap().revision;
+    let rev_b_before = store.get_topic(&topic_b.id).unwrap().revision;
+    let rev_c_before = store.get_topic(&topic_c.id).unwrap().revision;
+
+    // Reject in Topic A with promote_global_redline = true.
+    let out_a = store
+        .reject_node(
+            &prop_a.id,
+            "Zero repo pollution: store state only in ~/.graft/graft.db",
+            VerdictBy::Human,
+            true,
+        )
+        .unwrap();
+
+    assert!(out_a.global_redline_created);
+    let global_rl = out_a.global_redline.expect("global redline created");
+    assert!(global_rl.is_global_redline);
+    assert_eq!(global_rl.kind, NodeKind::RedLine);
+    assert_eq!(global_rl.status, NodeStatus::Accepted);
+    assert!(global_rl.human_locked);
+
+    // Refutes edge exists: global_rl --Refutes--> prop_a.
+    let edges_a = store.list_edges(&topic_a.id).unwrap();
+    assert!(edges_a
+        .iter()
+        .any(|e| e.from_id == global_rl.id && e.to_id == prop_a.id && e.kind == EdgeKind::Refutes));
+
+    // Both active Topic A and active Topic B bumped; archived Topic C untouched!
+    assert_eq!(store.get_topic(&topic_a.id).unwrap().revision, rev_a_before + 1);
+    assert_eq!(store.get_topic(&topic_b.id).unwrap().revision, rev_b_before + 1);
+    assert_eq!(store.get_topic(&topic_c.id).unwrap().revision, rev_c_before);
+
+    // Cross-topic propagation: Topic B brief and check_redlines immediately surface the global RedLine!
+    let brief_b = store.compile_brief(&ws.id, &topic_b.id, None, 1200).unwrap();
+    assert!(brief_b.rendered_markdown.contains("[GLOBAL RED-LINE]"));
+    assert!(brief_b
+        .rendered_markdown
+        .contains("Zero repo pollution: store state only in ~/.graft/graft.db"));
+
+    let hits_b = store
+        .check_redlines(&ws.id, Some(&topic_b.id), "Store graft.db inside git repo", 5)
+        .unwrap();
+    assert!(!hits_b.is_empty());
+    assert!(hits_b[0].is_global);
+    assert_eq!(hits_b[0].node.id, global_rl.id);
+
+    // Deduplication: rejecting in Topic B with same rationale reuses the existing global RedLine.
+    let out_b = store
+        .reject_node(
+            &prop_b.id,
+            "  zero repo pollution:   store state only in ~/.graft/graft.db ",
+            VerdictBy::Human,
+            true,
+        )
+        .unwrap();
+    assert!(!out_b.global_redline_created);
+    assert_eq!(out_b.global_redline.unwrap().id, global_rl.id);
+    assert_eq!(store.list_global_redlines(&ws.id).unwrap().len(), 1);
+}
+
+#[test]
+fn test_human_authority_lock_blocks_auto_and_agent_overwrites() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-lock", None).unwrap();
+    let topic = store.create_topic(&ws.id, "Authority Lock", "", true).unwrap();
+
+    // 1. Human creates and locks a Proposal.
+    let mut human_in = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Proposal,
+        "Use Isolated Codex Profile",
+    );
+    human_in.detail = "Strictly isolate via [profiles.graft]".to_string();
+    human_in.status = NodeStatus::Accepted;
+    human_in.verdict_by = Some(VerdictBy::Human);
+    human_in.human_locked = true;
+    let human_node = store.create_node(human_in).unwrap();
+    let rev_after_human = store.get_topic(&topic.id).unwrap().revision;
+
+    // 2. Auto upsert matching by normalized (topic_id, kind, title) is BLOCKED.
+    let blocked_by_title = store
+        .upsert_auto_node(AutoNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "  use   isolated   codex profile ",
+            "Agent wants to overwrite this!",
+        ))
+        .unwrap();
+    match blocked_by_title {
+        AutoUpsertResult::BlockedByHumanLock { existing_node, .. } => {
+            assert_eq!(existing_node.id, human_node.id);
+        }
+        other => panic!("expected BlockedByHumanLock, got {other:?}"),
+    }
+
+    // 3. Auto upsert matching by explicit ID (even with different title) is BLOCKED.
+    let mut by_id = AutoNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Proposal,
+        "Totally different title",
+        "Overwrite attempt",
+    );
+    by_id.id = Some(human_node.id.clone());
+    assert!(matches!(
+        store.upsert_auto_node(by_id).unwrap(),
+        AutoUpsertResult::BlockedByHumanLock { .. }
+    ));
+
+    // Verify DB and revision were untouched.
+    let reloaded = store.get_node(&human_node.id).unwrap();
+    assert_eq!(reloaded.detail, "Strictly isolate via [profiles.graft]");
+    assert_eq!(store.get_topic(&topic.id).unwrap().revision, rev_after_human);
+
+    // 4. Non-human reject_node, accept_node, and update_node are also rejected.
+    assert!(matches!(
+        store.reject_node(&human_node.id, "agent disagrees", VerdictBy::Agent, false),
+        Err(GraftError::HumanLocked { .. })
+    ));
+    assert!(matches!(
+        store.accept_node(&human_node.id, Some("auto"), VerdictBy::Auto),
+        Err(GraftError::HumanLocked { .. })
+    ));
+    assert!(matches!(
+        store.update_node(
+            &human_node.id,
+            UpdateNodeInput {
+                detail: Some("hijack".to_string()),
+                actor: Some(VerdictBy::Agent),
+                ..Default::default()
+            }
+        ),
+        Err(GraftError::HumanLocked { .. })
+    ));
+
+    // 5. Unlocked auto node can be created and updated smoothly, merging file anchors.
+    let mut auto_in = AutoNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Premise,
+        "SSE stream uses text/event-stream",
+        "Initial auto detail",
+    );
+    auto_in.source_tool = Some(ToolKind::Codex);
+    auto_in.file_anchors = vec!["crates/graft-proxy/src/lib.rs".to_string()];
+    let created = store.upsert_auto_node(auto_in).unwrap();
+    let auto_id = match created {
+        AutoUpsertResult::Created { node, .. } => {
+            assert!(!node.human_locked);
+            node.id
+        }
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    let mut auto_upd = AutoNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Premise,
+        "sse stream uses text/event-stream",
+        "Refined auto detail",
+    );
+    auto_upd.file_anchors = vec![
+        "crates/graft-proxy/src/lib.rs".to_string(),
+        "crates/graft-proxy/src/sse.rs".to_string(),
+    ];
+    match store.upsert_auto_node(auto_upd).unwrap() {
+        AutoUpsertResult::Updated { node, .. } => {
+            assert_eq!(node.id, auto_id);
+            assert_eq!(node.detail, "Refined auto detail");
+            assert_eq!(node.file_anchors.len(), 2);
+        }
+        other => panic!("expected Updated, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_cjk_and_english_redline_detection_plus_fts5_safety() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-redlines", None).unwrap();
+    let topic = store.create_topic(&ws.id, "Bilingual Redlines", "", true).unwrap();
+
+    // Global CJK + English RedLine
+    let mut rl_cjk = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::RedLine,
+        "禁止修改用户 custom 配置",
+    );
+    rl_cjk.detail = "必须使用独立 profiles.graft，严禁覆盖现有 provider 配置".to_string();
+    rl_cjk.status = NodeStatus::Accepted;
+    rl_cjk.is_global_redline = true;
+    rl_cjk.human_locked = true;
+    let rl_cjk = store.create_node(rl_cjk).unwrap();
+
+    // Topic English Rejected proposal
+    let prop_en = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "Call synchronous LLM during handoff",
+        ))
+        .unwrap();
+    store
+        .reject_node(
+            &prop_en.id,
+            "Violates 50ms latency budget; brief compiler must stay deterministic",
+            VerdictBy::Human,
+            false,
+        )
+        .unwrap();
+
+    // Topic pure CJK Rejected proposal
+    let prop_zh = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "把数据库文件写入目标业务仓库",
+        ))
+        .unwrap();
+    store
+        .reject_node(
+            &prop_zh.id,
+            "严禁污染业务仓库的 git status",
+            VerdictBy::Human,
+            false,
+        )
+        .unwrap();
+
+    // 1. Pure Chinese proposal hits CJK global redline.
+    let zh_hits = store
+        .check_redlines(&ws.id, Some(&topic.id), "直接覆盖现有配置文件来接入代理", 5)
+        .unwrap();
+    assert!(!zh_hits.is_empty());
+    assert_eq!(zh_hits[0].node.id, rl_cjk.id);
+
+    // 2. Short 2-char Chinese phrase hits pure CJK rejected node.
+    let short_zh_hits = store
+        .check_redlines(&ws.id, Some(&topic.id), "污染仓库", 5)
+        .unwrap();
+    assert!(short_zh_hits.iter().any(|m| m.node.id == prop_zh.id));
+
+    // 3. Mixed Chinese+English without spaces hits cleanly.
+    let mixed_hits = store
+        .check_redlines(&ws.id, Some(&topic.id), "修改custom配置", 5)
+        .unwrap();
+    assert!(!mixed_hits.is_empty());
+    assert_eq!(mixed_hits[0].node.id, rl_cjk.id);
+
+    // 4. English proposal hits English rejected node.
+    let en_hits = store
+        .check_redlines(
+            &ws.id,
+            Some(&topic.id),
+            "Use synchronous LLM summarization in brief compiler",
+            5,
+        )
+        .unwrap();
+    assert!(!en_hits.is_empty());
+    assert_eq!(en_hits[0].node.id, prop_en.id);
+
+    // 5. Hostile FTS5 punctuation / operators never error and still match safely.
+    let hostile = r#"custom: (provider*) "unclosed OR NOT AND -^~ [brackets]"#;
+    let hostile_hits = store
+        .check_redlines(&ws.id, Some(&topic.id), hostile, 5)
+        .unwrap();
+    assert!(hostile_hits.iter().any(|m| m.node.id == rl_cjk.id));
+
+    // 6. General search_nodes works on both CJK and hostile queries, and survives updates/deletes.
+    let search_zh = store
+        .search_nodes(&ws.id, Some(&topic.id), "污染业务仓库", 10)
+        .unwrap();
+    assert!(search_zh.iter().any(|n| n.id == prop_zh.id));
+    let _ = store.search_nodes(&ws.id, Some(&topic.id), hostile, 10).unwrap();
+
+    // Verify FTS5 stays clean across update (verdict_reason Some -> None) and delete.
+    store
+        .update_node(
+            &prop_zh.id,
+            UpdateNodeInput {
+                verdict_reason: Some(None),
+                actor: Some(VerdictBy::Human),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(store.delete_node(&prop_zh.id, VerdictBy::Human).unwrap());
+
+    // 7. Unrelated text returns empty.
+    let none = store
+        .check_redlines(&ws.id, Some(&topic.id), "quantum banana smoothie", 5)
+        .unwrap();
+    assert!(none.is_empty());
+}
+
+#[test]
+fn test_get_causal_chain_ancestors_dependents_and_edges() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-chain", None).unwrap();
+    let topic = store.create_topic(&ws.id, "Causal Chain", "", true).unwrap();
+
+    let goal = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Goal, "Root Goal"))
+        .unwrap();
+    let parent = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Parent Proposal"))
+        .unwrap();
+    let premise = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Premise, "Core Premise"))
+        .unwrap();
+    let focus = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Focus Subproposal"))
+        .unwrap();
+    let downstream = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Downstream Impl"))
+        .unwrap();
+    let unrelated = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Gap, "Unrelated Gap"))
+        .unwrap();
+
+    store.create_edge(&topic.id, &parent.id, &goal.id, EdgeKind::PartOf).unwrap();
+    store.create_edge(&topic.id, &focus.id, &parent.id, EdgeKind::PartOf).unwrap();
+    store.create_edge(&topic.id, &focus.id, &premise.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &downstream.id, &focus.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &unrelated.id, &goal.id, EdgeKind::Blocks).unwrap();
+
+    let chain = store.get_causal_chain(&focus.id).unwrap();
+    assert_eq!(chain.focus_node.id, focus.id);
+
+    let anc_ids: Vec<&str> = chain.ancestors.iter().map(|n| n.id.as_str()).collect();
+    assert!(anc_ids.contains(&parent.id.as_str()));
+    assert!(anc_ids.contains(&goal.id.as_str()));
+    assert!(anc_ids.contains(&premise.id.as_str()));
+    assert!(!anc_ids.contains(&unrelated.id.as_str()));
+
+    let dep_ids: Vec<&str> = chain.dependents.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(dep_ids, vec![downstream.id.as_str()]);
+
+    // Exactly the 4 edges internal to {goal, parent, premise, focus, downstream}.
+    assert_eq!(chain.edges.len(), 4);
+    assert!(!chain
+        .edges
+        .iter()
+        .any(|e| e.from_id == unrelated.id || e.to_id == unrelated.id));
+}
+
+#[test]
+fn test_cjk_aware_token_estimator_and_compiler_priority_and_budget() {
+    assert_eq!(estimate_tokens(""), 0);
+    let en = "Hello world from Graft compiler";
+    let zh = "禁止修改用户的现有自定义代理配置";
+    // 16 CJK chars -> 24 tokens (not 4 tokens as naive chars/4 would estimate!).
+    assert!(estimate_tokens(zh) >= 20);
+    assert!(estimate_tokens(en) >= 7 && estimate_tokens(en) <= 12);
+
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-compiler", Some("Graft")).unwrap();
+    let topic = store
+        .create_topic(&ws.id, "Sawtooth Proxy", "Keep prompt cache byte-identical", true)
+        .unwrap();
+
+    let mut goal_in = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Goal, "Sub-50ms lossless handoff");
+    goal_in.status = NodeStatus::Accepted;
+    goal_in.verdict_by = Some(VerdictBy::Human);
+    store.create_node(goal_in).unwrap();
+
+    let mut gl_rl = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::RedLine,
+        "禁止覆盖用户 ~/.codex/config.toml 默认 provider",
+    );
+    gl_rl.verdict_reason = Some("Must only add isolated [profiles.graft]".to_string());
+    gl_rl.status = NodeStatus::Accepted;
+    gl_rl.is_global_redline = true;
+    gl_rl.human_locked = true;
+    store.create_node(gl_rl).unwrap();
+
+    let bad_premise = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Premise,
+            "Compress prompt using GPT-4o mini synchronously",
+        ))
+        .unwrap();
+    let stale_child = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "Wait for LLM summary before opening Antigravity",
+        ))
+        .unwrap();
+    store
+        .create_edge(&topic.id, &stale_child.id, &bad_premise.id, EdgeKind::BasedOn)
+        .unwrap();
+    store
+        .reject_node(
+            &bad_premise.id,
+            "Adds 2s latency and violates 0-LLM deterministic rule",
+            VerdictBy::Human,
+            false,
+        )
+        .unwrap();
+
+    // Accepted spine: one focus branch node with file anchors, plus filler nodes.
+    let mut focus_acc = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Premise,
+        "Epoch-anchored prefix keeps KV cache warm",
+    );
+    focus_acc.status = NodeStatus::Accepted;
+    focus_acc.file_anchors = vec!["crates/graft-proxy/src/epoch.rs".to_string()];
+    let focus_acc = store.create_node(focus_acc).unwrap();
+
+    let focus_prop = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "Implement tool_call/tool_output pair preserving trim",
+        ))
+        .unwrap();
+    store
+        .create_edge(&topic.id, &focus_prop.id, &focus_acc.id, EdgeKind::BasedOn)
+        .unwrap();
+
+    for i in 0..12 {
+        let mut p = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            format!("Background accepted component #{i}"),
+        );
+        p.detail = "Additional architectural detail for budget pressure testing.".to_string();
+        p.status = NodeStatus::Accepted;
+        store.create_node(p).unwrap();
+    }
+
+    store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Gap,
+            "Verify macOS Accessibility fallback behavior",
+        ))
+        .unwrap();
+
+    // Full compile checks exact section ordering, stale causal citation, focus prioritization, & determinism.
+    let full1 = store
+        .compile_brief(&ws.id, &topic.id, Some(&focus_prop.id), 2_000)
+        .unwrap();
+    let full2 = store
+        .compile_brief(&ws.id, &topic.id, Some(&focus_prop.id), 2_000)
+        .unwrap();
+    assert_eq!(full1.rendered_markdown, full2.rendered_markdown);
+    assert!(full1.estimated_tokens <= 2_000);
+
+    let md = &full1.rendered_markdown;
+    let idx_goal = md.find("## [GOAL]").expect("[GOAL] missing");
+    let idx_rl = md
+        .find("## [REJECTED & RED-LINES — DO NOT RE-PROPOSE]")
+        .expect("[REJECTED & RED-LINES] missing");
+    let idx_acc = md.find("## [ACCEPTED SPINE]").expect("[ACCEPTED SPINE] missing");
+    let idx_stale = md
+        .find("## [STALE — NEEDS RE-THINK]")
+        .expect("[STALE] missing");
+    let idx_open = md
+        .find("## [OPEN FRONTIER — NEXT FOCUS]")
+        .expect("[OPEN FRONTIER] missing");
+    assert!(idx_goal < idx_rl && idx_rl < idx_acc && idx_acc < idx_stale && idx_stale < idx_open);
+
+    // Stale item cites exact rejected upstream title and reason.
+    assert!(md.contains("Compress prompt using GPT-4o mini synchronously"));
+    assert!(md.contains("Adds 2s latency and violates 0-LLM deterministic rule"));
+    // Focus accepted node includes file anchor and appears before background nodes.
+    let idx_focus_acc = md.find("Epoch-anchored prefix keeps KV cache warm").unwrap();
+    let idx_bg = md.find("Background accepted component #").unwrap();
+    assert!(idx_focus_acc < idx_bg);
+    assert!(md.contains("`crates/graft-proxy/src/epoch.rs`"));
+
+    // Tight budget compile: retains GOAL + REJECTED & RED-LINES over lower-priority sections!
+    let tight = store
+        .compile_brief(&ws.id, &topic.id, Some(&focus_prop.id), 240)
+        .unwrap();
+    assert!(
+        tight.estimated_tokens <= 240,
+        "estimated {} exceeded budget 240",
+        tight.estimated_tokens
+    );
+    assert!(tight.truncated_count > 0);
+    assert!(tight.rendered_markdown.contains("## [GOAL]"));
+    assert!(tight
+        .rendered_markdown
+        .contains("## [REJECTED & RED-LINES — DO NOT RE-PROPOSE]"));
+    assert!(tight
+        .rendered_markdown
+        .contains("禁止覆盖用户 ~/.codex/config.toml 默认 provider"));
+}
+
+#[test]
+fn test_compiler_500_nodes_under_50ms_and_deterministic() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-perf", Some("PerfRepo")).unwrap();
+    let topic = store.create_topic(&ws.id, "500-Node Stress Graph", "", true).unwrap();
+
+    let mut goal = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Goal, "Deliver sub-50ms deterministic brief");
+    goal.status = NodeStatus::Accepted;
+    goal.human_locked = true;
+    store.create_node(goal).unwrap();
+
+    let mut rejected_ids = Vec::new();
+    for i in 0..10 {
+        let mut r = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Premise,
+            format!("Rejected assumption #{i} — 废弃方案"),
+        );
+        r.status = NodeStatus::Rejected;
+        r.verdict_reason = Some(format!("Failed verification benchmark #{i}"));
+        r.human_locked = true;
+        rejected_ids.push(store.create_node(r).unwrap().id);
+    }
+
+    let mut global_rl = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::RedLine,
+        "Never block UI thread with synchronous LLM calls",
+    );
+    global_rl.status = NodeStatus::Accepted;
+    global_rl.is_global_redline = true;
+    global_rl.human_locked = true;
+    store.create_node(global_rl).unwrap();
+
+    // Populate remaining nodes up to 500 total.
+    let mut focus_id = String::new();
+    for i in 0..488 {
+        let (kind, status) = match i % 5 {
+            0 => (NodeKind::Premise, NodeStatus::Accepted),
+            1 => (NodeKind::Proposal, NodeStatus::Accepted),
+            2 => (NodeKind::Proposal, NodeStatus::Stale),
+            3 => (NodeKind::Proposal, NodeStatus::Proposed),
+            _ => (NodeKind::Gap, NodeStatus::Proposed),
+        };
+        let mut inp = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            kind,
+            format!("Reasoning node #{i} — 推理节点说明"),
+        );
+        inp.detail = format!("Detailed rationale and constraints for node #{i} in the reasoning graph.");
+        inp.status = status;
+        if i % 3 == 0 {
+            inp.file_anchors = vec![format!("crates/graft-core/src/mod_{}.rs", i % 20)];
+        }
+        let n = store.create_node(inp).unwrap();
+        if status == NodeStatus::Stale {
+            let parent = &rejected_ids[i % rejected_ids.len()];
+            store
+                .create_edge(&topic.id, &n.id, parent, EdgeKind::BasedOn)
+                .unwrap();
+        }
+        if i == 100 {
+            focus_id = n.id;
+        }
+    }
+
+    assert_eq!(store.list_nodes(&topic.id).unwrap().len(), 500);
+
+    let t0 = Instant::now();
+    let b1 = store
+        .compile_brief(&ws.id, &topic.id, Some(&focus_id), 1_800)
+        .unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    let b2 = store
+        .compile_brief(&ws.id, &topic.id, Some(&focus_id), 1_800)
+        .unwrap();
+
+    assert!(
+        elapsed_ms < 50,
+        "compile_brief on 500 nodes took {elapsed_ms}ms (must be < 50ms)"
+    );
+    assert!(b1.estimated_tokens <= 1_800);
+    assert!(b1.truncated_count > 0);
+    assert_eq!(b1.rendered_markdown, b2.rendered_markdown);
+}
+
+#[test]
+fn test_export_to_project_is_explicit_and_atomic() {
+    let repo_dir = TempDir::new("export-repo");
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace(repo_dir.path(), Some("CleanRepo")).unwrap();
+    let topic = store.create_topic(&ws.id, "Export Check", "", true).unwrap();
+
+    let mut n = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Goal, "Keep repo clean until export");
+    n.status = NodeStatus::Accepted;
+    store.create_node(n).unwrap();
+    store.compile_brief(&ws.id, &topic.id, None, 1000).unwrap();
+
+    // Target repo must remain untouched before explicit export!
+    assert!(!repo_dir.path().join(".graft").exists());
+
+    let res = store
+        .export_to_project(&ws.id, &topic.id, repo_dir.path())
+        .unwrap();
+    let brief_path = PathBuf::from(&res.brief_path);
+    let graph_path = PathBuf::from(&res.graph_path);
+    assert!(brief_path.exists());
+    assert!(graph_path.exists());
+    assert_eq!(res.node_count, 1);
+
+    let brief_md = fs::read_to_string(&brief_path).unwrap();
+    assert!(brief_md.contains("Keep repo clean until export"));
+
+    let graph_raw = fs::read_to_string(&graph_path).unwrap();
+    let parsed_graph: TopicGraph = serde_json::from_str(&graph_raw).unwrap();
+    assert_eq!(parsed_graph.topic.id, topic.id);
+    assert_eq!(parsed_graph.nodes.len(), 1);
+
+    // No leftover temp files in .graft/
+    let entries: Vec<String> = fs::read_dir(repo_dir.path().join(".graft"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries.len(), 2);
+}
+
+#[test]
+fn test_config_bridge_antigravity_and_claude_json_atomic_and_rollback() {
+    let dir = TempDir::new("json-bridge");
+
+    for is_claude in [false, true] {
+        let cfg_path = dir.path().join(if is_claude {
+            "settings.json"
+        } else {
+            "mcp_config.json"
+        });
+        let original = r#"{
+  "theme": "system",
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem"]
+    }
+  }
+}
+"#;
+        fs::write(&cfg_path, original).unwrap();
+
+        let args = vec!["--stdio".to_string()];
+        let preview_before = if is_claude {
+            preview_claude_mcp_at(&cfg_path, "graft-mcp", &args).unwrap()
+        } else {
+            preview_antigravity_mcp_at(&cfg_path, "graft-mcp", &args).unwrap()
+        };
+        assert!(!preview_before.already_configured);
+        assert!(preview_before.snippet.contains("graft-mcp"));
+
+        let reg = if is_claude {
+            register_claude_mcp_at(&cfg_path, "graft-mcp", &args).unwrap()
+        } else {
+            register_antigravity_mcp_at(&cfg_path, "graft-mcp", &args).unwrap()
+        };
+        assert!(reg.changed);
+        let bak = reg.backup_path.expect("timestamped backup created");
+        assert!(bak.exists());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), original);
+
+        // Verify existing keys & other MCP servers preserved.
+        let val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(val["theme"], "system");
+        assert_eq!(val["mcpServers"]["filesystem"]["command"], "npx");
+        assert_eq!(val["mcpServers"]["graft"]["command"], "graft-mcp");
+
+        // Idempotent second call creates no backup and reports changed == false.
+        let reg2 = if is_claude {
+            register_claude_mcp_at(&cfg_path, "graft-mcp", &args).unwrap()
+        } else {
+            register_antigravity_mcp_at(&cfg_path, "graft-mcp", &args).unwrap()
+        };
+        assert!(!reg2.changed);
+        assert!(reg2.backup_path.is_none());
+
+        // Unregister removes only `graft`.
+        let unreg = if is_claude {
+            unregister_claude_mcp_at(&cfg_path).unwrap()
+        } else {
+            unregister_antigravity_mcp_at(&cfg_path).unwrap()
+        };
+        assert!(unreg.changed);
+        let after_unreg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(after_unreg["mcpServers"].get("graft").is_none());
+        assert_eq!(after_unreg["mcpServers"]["filesystem"]["command"], "npx");
+
+        // Rollback from initial .bak restores exact original text.
+        restore_backup(&bak, &cfg_path).unwrap();
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original);
+    }
+
+    // Invalid JSON must error without corrupting the file.
+    let broken_path = dir.path().join("broken.json");
+    fs::write(&broken_path, "{ not valid json").unwrap();
+    assert!(register_antigravity_mcp_at(&broken_path, "graft-mcp", &[]).is_err());
+    assert_eq!(fs::read_to_string(&broken_path).unwrap(), "{ not valid json");
+}
+
+#[test]
+fn test_config_bridge_codex_isolated_profile_preserves_comments_and_providers() {
+    let dir = TempDir::new("codex-bridge");
+    let cfg_path = dir.path().join("config.toml");
+
+    let original = r#"# Personal Codex configuration — DO NOT OVERWRITE
+model_provider = "custom" # active default provider
+model = "gpt-5.4"
+
+# Existing custom relay provider
+[model_providers.custom]
+name = "Custom Relay"
+base_url = "https://relay.example.com/v1"
+wire_api = "responses"
+env_key = "CUSTOM_API_KEY"
+experimental_bearer_token = "sk-secret-must-never-be-copied"
+
+[model_providers.OpenAI]
+name = "Official OpenAI"
+base_url = "https://api.openai.com/v1"
+wire_api = "responses"
+
+[profiles.fast]
+model = "gpt-5.4-mini"
+
+[mcp_servers.docs]
+command = "docs-mcp"
+args = []
+"#;
+    fs::write(&cfg_path, original).unwrap();
+
+    // 1. Safe upstream detection never exposes secret tokens.
+    let upstream = detect_codex_upstream(&cfg_path).unwrap();
+    assert_eq!(upstream.active_provider, "custom");
+    assert_eq!(
+        upstream.base_url.as_deref(),
+        Some("https://relay.example.com/v1")
+    );
+    assert_eq!(upstream.wire_api, "responses");
+    assert_eq!(upstream.env_key.as_deref(), Some("CUSTOM_API_KEY"));
+    assert_eq!(upstream.model.as_deref(), Some("gpt-5.4"));
+    assert!(upstream.is_custom);
+    let upstream_json = serde_json::to_string(&upstream).unwrap();
+    assert!(!upstream_json.contains("sk-secret-must-never-be-copied"));
+
+    // 2. Preview read-only before writing.
+    let prev_mcp = preview_codex_mcp_at(&cfg_path, "graft-mcp", &[]).unwrap();
+    assert!(!prev_mcp.already_configured);
+    assert!(prev_mcp.snippet.contains("[mcp_servers.graft]"));
+
+    let opts = CodexProfileOptions::default();
+    let prev_prof = preview_codex_graft_profile_at(&cfg_path, 7788, &opts).unwrap();
+    assert!(!prev_prof.already_configured);
+    assert!(prev_prof.snippet.contains("[profiles.graft]"));
+    assert!(prev_prof
+        .snippet
+        .contains("http://127.0.0.1:7788/v1"));
+
+    // 3. Register isolated Codex profile & Codex MCP.
+    let prof_res = register_codex_graft_profile_at(&cfg_path, 7788, &opts).unwrap();
+    assert!(prof_res.changed);
+    let first_bak = prof_res.backup_path.expect("profile backup created");
+    assert_eq!(fs::read_to_string(&first_bak).unwrap(), original);
+
+    // Idempotent second profile register produces no spurious diff or backup.
+    let prof_res2 = register_codex_graft_profile_at(&cfg_path, 7788, &opts).unwrap();
+    assert!(!prof_res2.changed);
+    assert!(prof_res2.backup_path.is_none());
+
+    let mcp_res = register_codex_mcp_at(&cfg_path, "graft-mcp", &[]).unwrap();
+    assert!(mcp_res.changed);
+    assert!(mcp_res.backup_path.is_some());
+
+    // Verify comments, existing providers, existing profiles, and root model_provider are 100% preserved!
+    let updated_raw = fs::read_to_string(&cfg_path).unwrap();
+    assert!(updated_raw.contains("# Personal Codex configuration — DO NOT OVERWRITE"));
+    assert!(updated_raw.contains("# active default provider"));
+    assert!(updated_raw.contains("# Existing custom relay provider"));
+
+    let parsed: toml_edit::DocumentMut = updated_raw.parse().unwrap();
+    assert_eq!(parsed["model_provider"].as_str(), Some("custom"));
+    assert_eq!(parsed["model"].as_str(), Some("gpt-5.4"));
+    assert_eq!(
+        parsed["model_providers"]["custom"]["base_url"].as_str(),
+        Some("https://relay.example.com/v1")
+    );
+    assert_eq!(
+        parsed["model_providers"]["OpenAI"]["base_url"].as_str(),
+        Some("https://api.openai.com/v1")
+    );
+    assert_eq!(parsed["profiles"]["fast"]["model"].as_str(), Some("gpt-5.4-mini"));
+    assert_eq!(
+        parsed["model_providers"]["graft_sawtooth"]["base_url"].as_str(),
+        Some("http://127.0.0.1:7788/v1")
+    );
+    assert_eq!(
+        parsed["model_providers"]["graft_sawtooth"]["wire_api"].as_str(),
+        Some("responses")
+    );
+    assert_eq!(
+        parsed["model_providers"]["graft_sawtooth"]["env_key"].as_str(),
+        Some("CUSTOM_API_KEY")
+    );
+    assert!(parsed["model_providers"]["graft_sawtooth"]
+        .get("experimental_bearer_token")
+        .is_none());
+    assert_eq!(
+        parsed["profiles"]["graft"]["model_provider"].as_str(),
+        Some("graft_sawtooth")
+    );
+    assert_eq!(parsed["mcp_servers"]["docs"]["command"].as_str(), Some("docs-mcp"));
+    assert_eq!(parsed["mcp_servers"]["graft"]["command"].as_str(), Some("graft-mcp"));
+
+    // 4. Unregister removes ONLY Graft sections while preserving all user config & comments.
+    assert!(unregister_codex_graft_profile_at(&cfg_path).unwrap().changed);
+    assert!(unregister_codex_mcp_at(&cfg_path).unwrap().changed);
+
+    let after_unreg_raw = fs::read_to_string(&cfg_path).unwrap();
+    assert!(after_unreg_raw.contains("# Personal Codex configuration — DO NOT OVERWRITE"));
+    let parsed_after: toml_edit::DocumentMut = after_unreg_raw.parse().unwrap();
+    assert_eq!(parsed_after["model_provider"].as_str(), Some("custom"));
+    assert!(parsed_after["profiles"].get("graft").is_none());
+    assert!(parsed_after["model_providers"].get("graft_sawtooth").is_none());
+    assert!(parsed_after["mcp_servers"].get("graft").is_none());
+    assert_eq!(
+        parsed_after["model_providers"]["custom"]["base_url"].as_str(),
+        Some("https://relay.example.com/v1")
+    );
+    assert_eq!(
+        parsed_after["model_providers"]["OpenAI"]["base_url"].as_str(),
+        Some("https://api.openai.com/v1")
+    );
+    assert_eq!(
+        parsed_after["mcp_servers"]["docs"]["command"].as_str(),
+        Some("docs-mcp")
+    );
+
+    // 5. Rollback restores original config.toml byte-for-byte.
+    restore_backup(&first_bak, &cfg_path).unwrap();
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original);
+}
+
+#[test]
+fn test_detect_codex_upstream_missing_file_and_openai_provider() {
+    let dir = TempDir::new("codex-upstream");
+    let missing = dir.path().join("does-not-exist.toml");
+    let def = detect_codex_upstream(&missing).unwrap();
+    assert_eq!(def.active_provider, "openai");
+    assert_eq!(def.base_url.as_deref(), Some("https://api.openai.com/v1"));
+    assert_eq!(def.wire_api, "responses");
+    assert_eq!(def.env_key.as_deref(), Some("OPENAI_API_KEY"));
+    assert!(!def.is_custom);
+
+    let openai_cfg = dir.path().join("openai.toml");
+    fs::write(
+        &openai_cfg,
+        r#"
+model_provider = "OpenAI"
+model = "o3"
+
+[model_providers.OpenAI]
+wire_api = "chat"
+"#,
+    )
+    .unwrap();
+    let info = detect_codex_upstream(&openai_cfg).unwrap();
+    assert_eq!(info.active_provider, "OpenAI");
+    assert_eq!(info.base_url.as_deref(), Some("https://api.openai.com/v1"));
+    assert_eq!(info.wire_api, "chat");
+    assert_eq!(info.model.as_deref(), Some("o3"));
+    assert!(!info.is_custom);
+}
+
+// =============================================================================
+// Round 1 Audit Regression Tests
+// =============================================================================
+
+#[test]
+fn test_concurrent_multi_connection_wal_writes_no_sqlite_busy() {
+    let dir = TempDir::new("wal-concurrency");
+    let db_path = dir.path().join("concurrent.db");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let thread_count = 6;
+    let ops_per_thread = 15;
+    let barrier = Arc::new(Barrier::new(thread_count));
+    let mut handles = Vec::new();
+
+    for tid in 0..thread_count {
+        let db = db_path.clone();
+        let repo = repo_dir.clone();
+        let bar = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            let store = GraftStore::open(&db).expect("concurrent open with busy_timeout");
+            let ws = store
+                .get_or_create_workspace(&repo, Some("shared-repo"))
+                .expect("concurrent get_or_create_workspace");
+            let topic = store
+                .ensure_active_topic(&ws.id, "Shared Topic")
+                .expect("concurrent ensure_active_topic");
+
+            for i in 0..ops_per_thread {
+                let n = store
+                    .create_node(CreateNodeInput::new(
+                        &ws.id,
+                        &topic.id,
+                        NodeKind::Proposal,
+                        format!("Thread {tid} node {i}"),
+                    ))
+                    .expect("concurrent create_node must not SQLITE_BUSY");
+                if i % 3 == 0 {
+                    store
+                        .reject_node(&n.id, "contention check", VerdictBy::Agent, false)
+                        .expect("concurrent reject_node");
+                    store
+                        .accept_node(&n.id, None, VerdictBy::Agent)
+                        .expect("concurrent accept_node");
+                }
+                if i % 5 == 0 {
+                    let brief = store
+                        .compile_brief(&ws.id, &topic.id, None, 600)
+                        .expect("concurrent compile_brief");
+                    assert!(brief.estimated_tokens <= 600);
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+
+    let store = GraftStore::open(&db_path).unwrap();
+    let ws = store.find_workspace_by_path(&repo_dir).unwrap().unwrap();
+    let topic = store.get_active_topic(&ws.id).unwrap().unwrap();
+    let nodes = store.list_nodes(&topic.id).unwrap();
+    assert_eq!(nodes.len(), thread_count * ops_per_thread);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_config_bridge_symlink_preservation_dangling_permissions_and_claude_json() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = TempDir::new("symlinks-perms");
+
+    // 1. Default Antigravity path resolution rules under a mock home directory.
+    let mock_home = dir.path().join("home");
+    let config_mcp = mock_home.join(".gemini").join("config").join("mcp_config.json");
+    let agy_mcp = mock_home
+        .join(".gemini")
+        .join("antigravity")
+        .join("mcp_config.json");
+    fs::create_dir_all(config_mcp.parent().unwrap()).unwrap();
+    fs::write(&config_mcp, "{\n  \"mcpServers\": {}\n}\n").unwrap();
+    fs::set_permissions(&config_mcp, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Only config/mcp_config.json exists -> falls back to it.
+    assert_eq!(
+        resolve_antigravity_mcp_config_path_in(&mock_home),
+        config_mcp
+    );
+
+    // Create symlink antigravity/mcp_config.json -> config/mcp_config.json.
+    fs::create_dir_all(agy_mcp.parent().unwrap()).unwrap();
+    symlink(&config_mcp, &agy_mcp).unwrap();
+    assert_eq!(resolve_antigravity_mcp_config_path_in(&mock_home), agy_mcp);
+
+    // Register through symlink: symlink MUST remain a symlink, real target updated with 0600!
+    let res = register_antigravity_mcp_at(&agy_mcp, "graft-mcp", &[]).unwrap();
+    assert!(res.changed);
+    assert!(
+        fs::symlink_metadata(&agy_mcp)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "atomic write must NEVER clobber symlink"
+    );
+    let real_target_raw = fs::read_to_string(&config_mcp).unwrap();
+    assert!(real_target_raw.contains("graft-mcp"));
+    assert_eq!(
+        fs::metadata(&config_mcp).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let bak = res.backup_path.expect("backup created next to real target");
+    assert_eq!(bak.parent(), config_mcp.parent());
+    assert_eq!(
+        fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Restore backup through symlink keeps symlink intact and restores original target.
+    restore_backup(&bak, &agy_mcp).unwrap();
+    assert!(fs::symlink_metadata(&agy_mcp)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!fs::read_to_string(&config_mcp).unwrap().contains("graft-mcp"));
+
+    // 2. Dangling symlink: creates target file cleanly while preserving symlink!
+    let dangling_target = dir.path().join("future_dir").join("mcp_config.json");
+    let dangling_link = dir.path().join("dangling_mcp_config.json");
+    symlink(&dangling_target, &dangling_link).unwrap();
+    assert!(!dangling_target.exists());
+
+    let dangling_res = register_antigravity_mcp_at(&dangling_link, "graft-mcp", &[]).unwrap();
+    assert!(dangling_res.changed);
+    assert!(dangling_res.backup_path.is_none());
+    assert!(fs::symlink_metadata(&dangling_link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(dangling_target.exists());
+    assert!(fs::read_to_string(&dangling_target)
+        .unwrap()
+        .contains("graft-mcp"));
+    assert_eq!(
+        fs::metadata(&dangling_target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 3. Claude Code default path is ~/.claude.json, preserving all top-level keys + "type": "stdio".
+    let default_claude = default_claude_mcp_config_path().unwrap();
+    assert_eq!(
+        default_claude.file_name().and_then(|n| n.to_str()),
+        Some(".claude.json")
+    );
+
+    let claude_json = dir.path().join(".claude.json");
+    let claude_orig = r#"{
+  "numStartups": 42,
+  "projects": {
+    "/Users/demo/app": { "allowedTools": ["Read"] }
+  },
+  "mcpServers": {
+    "existing": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "example-mcp"]
+    }
+  }
+}
+"#;
+    fs::write(&claude_json, claude_orig).unwrap();
+    fs::set_permissions(&claude_json, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let claude_res = register_claude_mcp_at(&claude_json, "graft-mcp", &[]).unwrap();
+    assert!(claude_res.changed);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+    assert_eq!(parsed["numStartups"], 42);
+    assert_eq!(
+        parsed["projects"]["/Users/demo/app"]["allowedTools"][0],
+        "Read"
+    );
+    assert_eq!(parsed["mcpServers"]["existing"]["command"], "npx");
+    assert_eq!(parsed["mcpServers"]["graft"]["type"], "stdio");
+    assert_eq!(parsed["mcpServers"]["graft"]["command"], "graft-mcp");
+    assert_eq!(
+        fs::metadata(&claude_json).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 4. Codex inline tables (`profiles = {}`, `mcp_servers = {}`) work consistently across preview/register/unregister.
+    let inline_codex = dir.path().join("inline_config.toml");
+    fs::write(
+        &inline_codex,
+        r#"model_provider = "openai"
+profiles = { fast = { model = "gpt-5.4-mini" } }
+model_providers = {}
+mcp_servers = {}
+"#,
+    )
+    .unwrap();
+    assert!(!preview_codex_mcp_at(&inline_codex, "graft-mcp", &[])
+        .unwrap()
+        .already_configured);
+    assert!(register_codex_mcp_at(&inline_codex, "graft-mcp", &[])
+        .unwrap()
+        .changed);
+    assert!(
+        register_codex_graft_profile_at(&inline_codex, 7788, &CodexProfileOptions::default())
+            .unwrap()
+            .changed
+    );
+    let inline_after: toml_edit::DocumentMut =
+        fs::read_to_string(&inline_codex).unwrap().parse().unwrap();
+    assert_eq!(
+        inline_after["profiles"]["graft"]["model_provider"].as_str(),
+        Some("graft_sawtooth")
+    );
+    assert_eq!(
+        inline_after["profiles"]["fast"]["model"].as_str(),
+        Some("gpt-5.4-mini")
+    );
+    assert!(unregister_codex_graft_profile_at(&inline_codex)
+        .unwrap()
+        .changed);
+    assert!(unregister_codex_mcp_at(&inline_codex).unwrap().changed);
+}
+
+#[test]
+fn test_cross_topic_and_cross_workspace_edge_and_node_invariants() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws1 = store.get_or_create_workspace("/tmp/graft-edge-ws1", None).unwrap();
+    let ws2 = store.get_or_create_workspace("/tmp/graft-edge-ws2", None).unwrap();
+
+    let t1 = store.create_topic(&ws1.id, "Topic 1", "", true).unwrap();
+    let t2 = store.create_topic(&ws1.id, "Topic 2", "", false).unwrap();
+    let t_other_ws = store.create_topic(&ws2.id, "Other WS Topic", "", true).unwrap();
+
+    let n1 = store
+        .create_node(CreateNodeInput::new(&ws1.id, &t1.id, NodeKind::Proposal, "N1"))
+        .unwrap();
+    let n2 = store
+        .create_node(CreateNodeInput::new(&ws1.id, &t2.id, NodeKind::Proposal, "N2"))
+        .unwrap();
+    let n_ws2 = store
+        .create_node(CreateNodeInput::new(
+            &ws2.id,
+            &t_other_ws.id,
+            NodeKind::Proposal,
+            "Other WS Node",
+        ))
+        .unwrap();
+
+    let mut global_rl_in = CreateNodeInput::new(
+        &ws1.id,
+        &t1.id,
+        NodeKind::RedLine,
+        "Workspace Global Invariant",
+    );
+    global_rl_in.status = NodeStatus::Accepted;
+    global_rl_in.is_global_redline = true;
+    let global_rl = store.create_node(global_rl_in).unwrap();
+
+    // Cross-workspace edges must fail.
+    assert!(matches!(
+        store.create_edge(&t1.id, &n1.id, &n_ws2.id, EdgeKind::BasedOn),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.create_edge(&t1.id, &global_rl.id, &n_ws2.id, EdgeKind::Refutes),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // Cross-topic BasedOn / PartOf / Supersedes must fail.
+    for kind in [EdgeKind::BasedOn, EdgeKind::PartOf, EdgeKind::Supersedes] {
+        assert!(matches!(
+            store.create_edge(&t1.id, &n1.id, &n2.id, kind),
+            Err(GraftError::InvalidInput(_))
+        ));
+    }
+
+    // Cross-topic Refutes/Blocks with a regular (non-global-redline) node must fail.
+    assert!(matches!(
+        store.create_edge(&t2.id, &n1.id, &n2.id, EdgeKind::Refutes),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.create_edge(&t2.id, &n1.id, &n2.id, EdgeKind::Blocks),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // Cross-topic Refutes from workspace global RedLine into Topic 2 MUST succeed!
+    let refutes_edge = store
+        .create_edge(&t2.id, &global_rl.id, &n2.id, EdgeKind::Refutes)
+        .unwrap();
+    assert_eq!(refutes_edge.topic_id, t2.id);
+
+    // Non-RedLine node cannot be marked is_global_redline (create, update, auto upsert).
+    let mut bad_global = CreateNodeInput::new(&ws1.id, &t1.id, NodeKind::Proposal, "Bad global");
+    bad_global.is_global_redline = true;
+    assert!(matches!(
+        store.create_node(bad_global),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.update_node(
+            &n1.id,
+            UpdateNodeInput {
+                is_global_redline: Some(true),
+                actor: Some(VerdictBy::Human),
+                ..Default::default()
+            }
+        ),
+        Err(GraftError::InvalidInput(_))
+    ));
+    let mut bad_auto = AutoNodeInput::new(&ws1.id, &t1.id, NodeKind::Premise, "Bad auto", "");
+    bad_auto.is_global_redline = true;
+    assert!(matches!(
+        store.upsert_auto_node(bad_auto),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // Archived topic cannot be set active.
+    store.archive_topic(&t2.id).unwrap();
+    assert!(matches!(
+        store.set_active_topic(&ws1.id, &t2.id),
+        Err(GraftError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn test_compile_brief_tiny_budgets_and_huge_cjk_redline_utf8_safety() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store
+        .get_or_create_workspace(
+            "/tmp/graft-tiny-budget",
+            Some("超长中文项目工作区名称用于测试极小预算截断安全性"),
+        )
+        .unwrap();
+    let topic = store
+        .create_topic(
+            &ws.id,
+            "超长中文议题标题测试确定性简报编译器在极限预算下永不超限且绝不触发UTF8边界崩溃",
+            "超长摘要内容说明",
+            true,
+        )
+        .unwrap();
+
+    // Huge CJK Goal (attempts to starve redlines if goal_allowance is broken).
+    let mut goal = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Goal,
+        "实现毫秒级确定性无损交接并支持跨工具状态同步与自动防压缩锯齿折叠代理引擎架构目标超长描述文本",
+    );
+    goal.detail = "目标详细说明：".repeat(25);
+    goal.status = NodeStatus::Accepted;
+    goal.human_locked = true;
+    store.create_node(goal).unwrap();
+
+    // Huge single CJK global RedLine (>200 tokens raw).
+    let mut huge_rl = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::RedLine,
+        "严禁在任何情况下直接覆写用户原有配置文件中的默认模型提供方与鉴权密钥字段并且必须严格隔离到独立配置文件节中",
+    );
+    huge_rl.verdict_reason = Some(
+        "必须通过带时间戳的原子备份和独立隔离配置节实现零风险回滚，绝对禁止破坏用户已有的生产环境自定义代理路由配置。".repeat(3),
+    );
+    huge_rl.status = NodeStatus::Accepted;
+    huge_rl.is_global_redline = true;
+    huge_rl.human_locked = true;
+    store.create_node(huge_rl).unwrap();
+
+    // Evidence node with multiline file anchor to test badge + anchor sanitization.
+    let mut ev_node = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Premise,
+        "Benchmark verified sub-10ms compile",
+    );
+    ev_node.status = NodeStatus::Accepted;
+    ev_node.verdict_by = Some(VerdictBy::Evidence);
+    ev_node.file_anchors = vec!["crates/graft-core/src/compiler.rs\nline 42".to_string()];
+    store.create_node(ev_node).unwrap();
+
+    // Strict `estimated_tokens <= token_budget` for ALL budgets including 0, 1, 20, 50, 80, 120!
+    for budget in [0_usize, 1, 20, 50, 80, 120, 200] {
+        let brief = store.compile_brief(&ws.id, &topic.id, None, budget).unwrap();
+        assert!(
+            brief.estimated_tokens <= budget,
+            "budget={budget} violated: estimated_tokens={} md={:?}",
+            brief.estimated_tokens,
+            brief.rendered_markdown
+        );
+        if budget == 0 {
+            assert!(brief.rendered_markdown.is_empty());
+            assert_eq!(brief.included_node_ids.len(), 0);
+            assert_eq!(brief.truncated_count, 3);
+        }
+        // Even on tight budgets (80, 120, 200) with a huge CJK goal AND huge CJK redline,
+        // the redline section MUST survive via char-boundary-safe dynamic truncation!
+        if budget >= 80 {
+            assert!(
+                brief
+                    .rendered_markdown
+                    .contains("## [REJECTED & RED-LINES — DO NOT RE-PROPOSE]"),
+                "budget={budget} dropped all redlines! md={}",
+                brief.rendered_markdown
+            );
+            assert!(
+                brief.rendered_markdown.contains("严禁"),
+                "budget={budget} failed to retain truncated CJK redline content"
+            );
+        }
+    }
+
+    // Verify [evidence] badge and sanitized single-line anchor at generous budget.
+    let generous = store.compile_brief(&ws.id, &topic.id, None, 2_000).unwrap();
+    assert!(generous.rendered_markdown.contains("[evidence]"));
+    assert!(generous
+        .rendered_markdown
+        .contains("`crates/graft-core/src/compiler.rs line 42`"));
+}
+
+#[test]
+fn test_diamond_dag_non_human_lock_cascade_and_accept_edge_cases() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-diamond", None).unwrap();
+    let topic = store.create_topic(&ws.id, "Diamond & Locks", "", true).unwrap();
+
+    // 1. Diamond DAG: Bottom -> {Left, Right} -> Root.
+    let root = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Premise, "Root"))
+        .unwrap();
+    let left = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Left"))
+        .unwrap();
+    let right = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Right"))
+        .unwrap();
+    let bottom = store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Bottom"))
+        .unwrap();
+
+    store.create_edge(&topic.id, &left.id, &root.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &right.id, &root.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &bottom.id, &left.id, EdgeKind::BasedOn).unwrap();
+    store.create_edge(&topic.id, &bottom.id, &right.id, EdgeKind::BasedOn).unwrap();
+
+    let diamond_out = store
+        .reject_node(&root.id, "root assumption disproven", VerdictBy::Human, false)
+        .unwrap();
+    assert_eq!(diamond_out.staled_node_ids.len(), 3);
+    assert_eq!(store.get_node(&left.id).unwrap().status, NodeStatus::Stale);
+    assert_eq!(store.get_node(&right.id).unwrap().status, NodeStatus::Stale);
+    assert_eq!(store.get_node(&bottom.id).unwrap().status, NodeStatus::Stale);
+
+    // Re-accepting Root with `reason = None` MUST clear the stale rejection verdict_reason!
+    let reaccepted = store.accept_node(&root.id, None, VerdictBy::Human).unwrap();
+    assert_eq!(reaccepted.accepted_node.status, NodeStatus::Accepted);
+    assert_eq!(reaccepted.accepted_node.verdict_reason, None);
+    assert_eq!(reaccepted.restored_node_ids.len(), 2); // Left and Right restored
+
+    // Mark Left = Completed and accept Right -> Bottom MUST restore because Completed is a ready co-parent!
+    store
+        .update_node(
+            &left.id,
+            UpdateNodeInput {
+                status: Some(NodeStatus::Completed),
+                actor: Some(VerdictBy::Human),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let right_acc = store.accept_node(&right.id, None, VerdictBy::Human).unwrap();
+    assert_eq!(right_acc.restored_node_ids, vec![bottom.id.clone()]);
+    assert_eq!(store.get_node(&bottom.id).unwrap().status, NodeStatus::Proposed);
+
+    // 2. Non-human reject_node must NOT stale human_locked downstream or cascade past it.
+    let unlocked_base = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Premise,
+            "Auto Premise",
+        ))
+        .unwrap();
+    let mut locked_mid_in = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Proposal,
+        "Human Locked Mid",
+    );
+    locked_mid_in.status = NodeStatus::Accepted;
+    locked_mid_in.human_locked = true;
+    let locked_mid = store.create_node(locked_mid_in).unwrap();
+
+    let unlocked_leaf = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "Leaf Behind Human Lock",
+        ))
+        .unwrap();
+
+    store
+        .create_edge(&topic.id, &locked_mid.id, &unlocked_base.id, EdgeKind::BasedOn)
+        .unwrap();
+    store
+        .create_edge(&topic.id, &unlocked_leaf.id, &locked_mid.id, EdgeKind::BasedOn)
+        .unwrap();
+
+    let agent_rej = store
+        .reject_node(&unlocked_base.id, "agent re-eval", VerdictBy::Agent, false)
+        .unwrap();
+    assert!(agent_rej.staled_node_ids.is_empty());
+    assert_eq!(
+        store.get_node(&locked_mid.id).unwrap().status,
+        NodeStatus::Accepted
+    );
+    assert_eq!(
+        store.get_node(&unlocked_leaf.id).unwrap().status,
+        NodeStatus::Proposed
+    );
+
+    // 3. Non-human accept_node must NOT mutate a human_locked Stale dependent.
+    // First have Human mark locked_mid Stale, then let Agent accept unlocked_base.
+    store
+        .update_node(
+            &locked_mid.id,
+            UpdateNodeInput {
+                status: Some(NodeStatus::Stale),
+                actor: Some(VerdictBy::Human),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let agent_acc = store
+        .accept_node(&unlocked_base.id, None, VerdictBy::Agent)
+        .unwrap();
+    assert!(agent_acc.restored_node_ids.is_empty());
+    assert_eq!(
+        store.get_node(&locked_mid.id).unwrap().status,
+        NodeStatus::Stale
+    );
+}
+
+#[test]
+fn test_upsert_auto_node_duplicate_title_lock_precedence_and_guards() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-auto-guards", None).unwrap();
+    let t1 = store.create_topic(&ws.id, "Topic 1", "", true).unwrap();
+    let t2 = store.create_topic(&ws.id, "Topic 2", "", false).unwrap();
+
+    // Create an older UNLOCKED node and a newer HUMAN-LOCKED node with identical normalized title.
+    let _older_unlocked = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &t1.id,
+            NodeKind::Proposal,
+            "Duplicate Title",
+        ))
+        .unwrap();
+    let mut newer_locked_in = CreateNodeInput::new(
+        &ws.id,
+        &t1.id,
+        NodeKind::Proposal,
+        "  duplicate   title ",
+    );
+    newer_locked_in.human_locked = true;
+    let newer_locked = store.create_node(newer_locked_in).unwrap();
+
+    // upsert_auto_node MUST select the human-locked duplicate and return BlockedByHumanLock!
+    match store
+        .upsert_auto_node(AutoNodeInput::new(
+            &ws.id,
+            &t1.id,
+            NodeKind::Proposal,
+            "DUPLICATE TITLE",
+            "Should be blocked",
+        ))
+        .unwrap()
+    {
+        AutoUpsertResult::BlockedByHumanLock { existing_node, .. } => {
+            assert_eq!(existing_node.id, newer_locked.id);
+        }
+        other => panic!("expected BlockedByHumanLock, got {other:?}"),
+    }
+
+    // Explicit `input.id` belonging to another topic MUST be rejected with InvalidInput.
+    let n_in_t2 = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &t2.id,
+            NodeKind::Proposal,
+            "Topic 2 Node",
+        ))
+        .unwrap();
+    let mut cross_topic = AutoNodeInput::new(
+        &ws.id,
+        &t1.id,
+        NodeKind::Proposal,
+        "Attempt hijack",
+        "detail",
+    );
+    cross_topic.id = Some(n_in_t2.id.clone());
+    assert!(matches!(
+        store.upsert_auto_node(cross_topic),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // Spoofing VerdictBy::Human in upsert_auto_node MUST be rejected.
+    let mut spoof = AutoNodeInput::new(&ws.id, &t1.id, NodeKind::Premise, "Spoof", "detail");
+    spoof.verdict_by = VerdictBy::Human;
+    assert!(matches!(
+        store.upsert_auto_node(spoof),
+        Err(GraftError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn test_revoking_existing_global_redline_bumps_active_topics_and_clears_enforcement() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-revoke-rl", None).unwrap();
+    let t_home = store.create_topic(&ws.id, "Home Topic", "", true).unwrap();
+    let t_peer = store.create_topic(&ws.id, "Peer Active Topic", "", false).unwrap();
+    let t_arch = store.create_topic(&ws.id, "Archived Topic", "", false).unwrap();
+    store.archive_topic(&t_arch.id).unwrap();
+
+    let mut gr_in = CreateNodeInput::new(
+        &ws.id,
+        &t_home.id,
+        NodeKind::RedLine,
+        "Forbid WebSockets in companion app",
+    );
+    gr_in.detail = "Avoid WebSockets transport".to_string();
+    gr_in.status = NodeStatus::Accepted;
+    gr_in.is_global_redline = true;
+    gr_in.human_locked = true;
+    let gr = store.create_node(gr_in).unwrap();
+
+    let rev_home_before = store.get_topic(&t_home.id).unwrap().revision;
+    let rev_peer_before = store.get_topic(&t_peer.id).unwrap().revision;
+    let rev_arch_before = store.get_topic(&t_arch.id).unwrap().revision;
+
+    // Revoke (reject) the existing global RedLine without promoting another.
+    let out = store
+        .reject_node(
+            &gr.id,
+            "Requirements changed: WebSockets are now permitted",
+            VerdictBy::Human,
+            false,
+        )
+        .unwrap();
+
+    // Both active topics MUST bump revision; archived topic unchanged.
+    assert_eq!(store.get_topic(&t_home.id).unwrap().revision, rev_home_before + 1);
+    assert_eq!(store.get_topic(&t_peer.id).unwrap().revision, rev_peer_before + 1);
+    assert_eq!(store.get_topic(&t_arch.id).unwrap().revision, rev_arch_before);
+    assert!(out.bumped_topic_ids.contains(&t_home.id));
+    assert!(out.bumped_topic_ids.contains(&t_peer.id));
+    assert!(store.list_global_redlines(&ws.id).unwrap().is_empty());
+
+    // Neither home topic nor peer topic should enforce the revoked RedLine or label it [GLOBAL RED-LINE].
+    let brief_home = store.compile_brief(&ws.id, &t_home.id, None, 1_500).unwrap();
+    let brief_peer = store.compile_brief(&ws.id, &t_peer.id, None, 1_500).unwrap();
+    assert!(!brief_home.rendered_markdown.contains("[GLOBAL RED-LINE]"));
+    assert!(!brief_home.rendered_markdown.contains("Forbid WebSockets"));
+    assert!(!brief_peer.rendered_markdown.contains("[GLOBAL RED-LINE]"));
+
+    assert!(store
+        .check_redlines(&ws.id, Some(&t_home.id), "Add WebSockets transport", 5)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .check_redlines(&ws.id, Some(&t_peer.id), "Add WebSockets transport", 5)
+        .unwrap()
+        .is_empty());
+}
+
+// =============================================================================
+// Round 2 Cold-Audit Regression Tests
+// =============================================================================
+
+#[cfg(unix)]
+#[test]
+fn test_export_to_project_refuses_symlinks_and_invalid_targets() {
+    use std::os::unix::fs::symlink;
+
+    let store = GraftStore::open_in_memory().unwrap();
+    let dir = TempDir::new("export-sec");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let ws = store.get_or_create_workspace(&repo, Some("SecRepo")).unwrap();
+    let topic = store.create_topic(&ws.id, "Sec", "", true).unwrap();
+    store
+        .create_node(CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Goal, "Safe export"))
+        .unwrap();
+
+    // 1. Empty, whitespace, nonexistent, or non-dir targets must be rejected.
+    assert!(matches!(
+        store.export_to_project(&ws.id, &topic.id, ""),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.export_to_project(&ws.id, &topic.id, "   "),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.export_to_project(&ws.id, &topic.id, dir.path().join("does-not-exist")),
+        Err(GraftError::InvalidInput(_))
+    ));
+    let regular_file = dir.path().join("not_a_dir.txt");
+    fs::write(&regular_file, "hello").unwrap();
+    assert!(matches!(
+        store.export_to_project(&ws.id, &topic.id, &regular_file),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // 2. Symlinked `.graft/graph.json -> ../outside_secret.txt` refuses export without writing BRIEF.md or secret.
+    let outside_secret = dir.path().join("outside_secret.txt");
+    fs::write(&outside_secret, "TOP SECRET").unwrap();
+    let dot_graft = repo.join(".graft");
+    fs::create_dir_all(&dot_graft).unwrap();
+    symlink(&outside_secret, dot_graft.join("graph.json")).unwrap();
+
+    assert!(matches!(
+        store.export_to_project(&ws.id, &topic.id, &repo),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert_eq!(fs::read_to_string(&outside_secret).unwrap(), "TOP SECRET");
+    assert!(
+        !dot_graft.join("BRIEF.md").exists(),
+        "must not partially write BRIEF.md when graph.json is a symlink"
+    );
+
+    // 3. Symlinked `.graft/BRIEF.md -> ../outside_secret.txt` also refused.
+    fs::remove_file(dot_graft.join("graph.json")).unwrap();
+    symlink(&outside_secret, dot_graft.join("BRIEF.md")).unwrap();
+    assert!(matches!(
+        store.export_to_project(&ws.id, &topic.id, &repo),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert_eq!(fs::read_to_string(&outside_secret).unwrap(), "TOP SECRET");
+
+    // 4. Symlinked `.graft -> ../outside_dir` refused.
+    fs::remove_dir_all(&dot_graft).unwrap();
+    let outside_dir = dir.path().join("outside_dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    symlink(&outside_dir, &dot_graft).unwrap();
+    assert!(matches!(
+        store.export_to_project(&ws.id, &topic.id, &repo),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert_eq!(fs::read_dir(&outside_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn test_update_delete_and_auto_upsert_lock_and_stale_cascade_invariants() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-inv-r2", None).unwrap();
+    let topic = store.create_topic(&ws.id, "Invariants", "", true).unwrap();
+
+    let unlocked = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Premise,
+            "Base Premise",
+        ))
+        .unwrap();
+
+    // Non-human actors CANNOT spoof human_locked = true or VerdictBy::Human via update_node.
+    assert!(matches!(
+        store.update_node(
+            &unlocked.id,
+            UpdateNodeInput {
+                human_locked: Some(true),
+                actor: Some(VerdictBy::Agent),
+                ..Default::default()
+            }
+        ),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.update_node(
+            &unlocked.id,
+            UpdateNodeInput {
+                verdict_by: Some(Some(VerdictBy::Human)),
+                actor: Some(VerdictBy::Auto),
+                ..Default::default()
+            }
+        ),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // Dependent nodes: one unlocked, one human-locked.
+    let mut dep_unlocked_in = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Proposal,
+        "Unlocked Dependent",
+    );
+    dep_unlocked_in.status = NodeStatus::Accepted;
+    let dep_unlocked = store.create_node(dep_unlocked_in).unwrap();
+
+    let mut dep_locked_in = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Proposal,
+        "Locked Dependent",
+    );
+    dep_locked_in.status = NodeStatus::Accepted;
+    dep_locked_in.human_locked = true;
+    let dep_locked = store.create_node(dep_locked_in).unwrap();
+
+    store
+        .create_edge(&topic.id, &dep_unlocked.id, &unlocked.id, EdgeKind::BasedOn)
+        .unwrap();
+    store
+        .create_edge(&topic.id, &dep_locked.id, &unlocked.id, EdgeKind::BasedOn)
+        .unwrap();
+
+    // delete_node enforces human_locked for non-human actors.
+    assert!(matches!(
+        store.delete_node(&dep_locked.id, VerdictBy::Agent),
+        Err(GraftError::HumanLocked { .. })
+    ));
+    assert!(store.get_node(&dep_locked.id).is_ok());
+
+    // update_node transitioning unlocked -> Rejected cascades Stale to dep_unlocked,
+    // while non-human actor preserves dep_locked!
+    store
+        .update_node(
+            &unlocked.id,
+            UpdateNodeInput {
+                status: Some(NodeStatus::Rejected),
+                actor: Some(VerdictBy::Agent),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.get_node(&dep_unlocked.id).unwrap().status,
+        NodeStatus::Stale
+    );
+    assert_eq!(
+        store.get_node(&dep_locked.id).unwrap().status,
+        NodeStatus::Accepted
+    );
+
+    // Same invariant via upsert_auto_node transitioning an unlocked node to Rejected.
+    let base2 = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Premise,
+            "Auto Rejectable Base",
+        ))
+        .unwrap();
+    let mut child2_in = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Proposal, "Child 2");
+    child2_in.status = NodeStatus::Accepted;
+    let child2 = store.create_node(child2_in).unwrap();
+    store
+        .create_edge(&topic.id, &child2.id, &base2.id, EdgeKind::BasedOn)
+        .unwrap();
+
+    let mut auto_rej = AutoNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Premise,
+        "Auto Rejectable Base",
+        "Auto marked rejected",
+    );
+    auto_rej.status = Some(NodeStatus::Rejected);
+    store.upsert_auto_node(auto_rej).unwrap();
+    assert_eq!(store.get_node(&child2.id).unwrap().status, NodeStatus::Stale);
+
+    // Human can delete a human_locked node cleanly.
+    assert!(store.delete_node(&dep_locked.id, VerdictBy::Human).unwrap());
+    assert!(matches!(
+        store.get_node(&dep_locked.id),
+        Err(GraftError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn test_check_redlines_no_false_positives_on_do_not_and_cjk_prohibition_prefixes() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-fp-check", None).unwrap();
+    let topic = store.create_topic(&ws.id, "Precision Check", "", true).unwrap();
+
+    // Promote an English global redline (auto-synthesizes `"Do not: ..."` prefix).
+    let prop = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "Rewrite user custom provider",
+        ))
+        .unwrap();
+    let out = store
+        .reject_node(
+            &prop.id,
+            "Isolate via profiles.graft instead",
+            VerdictBy::Human,
+            true,
+        )
+        .unwrap();
+    let en_rl = out.global_redline.unwrap();
+    assert!(en_rl.title.starts_with("Do not: "));
+
+    // Create a CJK global redline with `"不要"` prefix.
+    let mut zh_rl_in = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::RedLine,
+        "不要修改用户主目录默认设置",
+    );
+    zh_rl_in.detail = "禁止覆盖原有环境变量脚本".to_string();
+    zh_rl_in.status = NodeStatus::Accepted;
+    zh_rl_in.is_global_redline = true;
+    let zh_rl = store.create_node(zh_rl_in).unwrap();
+
+    // Unrelated proposals containing `"do"`, `"not"`, `"avoid"`, `"禁止"`, `"不要"` MUST NOT false-match!
+    for benign in [
+        "Ensure the sidebar animation does not flicker during resize",
+        "Do refactor button padding and spacing",
+        "Never avoid clean typography",
+        "避免动画卡顿，不要让窗口闪烁，禁止掉帧",
+    ] {
+        let hits = store
+            .check_redlines(&ws.id, Some(&topic.id), benign, 10)
+            .unwrap();
+        assert!(
+            hits.is_empty(),
+            "benign proposal `{benign}` falsely matched redlines: {hits:?}"
+        );
+    }
+
+    // Real matching proposals still hit accurately.
+    let real_en = store
+        .check_redlines(
+            &ws.id,
+            Some(&topic.id),
+            "Directly rewrite custom provider config",
+            5,
+        )
+        .unwrap();
+    assert!(real_en.iter().any(|m| m.node.id == en_rl.id));
+
+    let real_zh = store
+        .check_redlines(&ws.id, Some(&topic.id), "修改默认设置", 5)
+        .unwrap();
+    assert!(real_zh.iter().any(|m| m.node.id == zh_rl.id));
+}
+
+#[test]
+fn test_canonicalize_workspace_path_parent_dir_and_empty_rejection() {
+    let dir = TempDir::new("canon-dotdot");
+    let real_sub = dir.path().join("real_sub");
+    fs::create_dir_all(&real_sub).unwrap();
+
+    let expected_root = fs::canonicalize(dir.path()).unwrap();
+    let expected_sub = fs::canonicalize(&real_sub).unwrap();
+
+    assert_eq!(
+        graft_core::canonicalize_workspace_path(dir.path().join("nonexistent").join("..")),
+        expected_root
+    );
+    assert_eq!(
+        graft_core::canonicalize_workspace_path(
+            dir.path().join("nonexistent").join("..").join("real_sub")
+        ),
+        expected_sub
+    );
+    assert_eq!(
+        graft_core::canonicalize_workspace_path(
+            dir.path()
+                .join("nonexistent")
+                .join("..")
+                .join("still_missing")
+        ),
+        expected_root.join("still_missing")
+    );
+
+    let store = GraftStore::open_in_memory().unwrap();
+    assert!(matches!(
+        store.get_or_create_workspace("", None),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.get_or_create_workspace("   ", None),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert_eq!(store.find_workspace_by_path("").unwrap(), None);
+    assert_eq!(store.find_workspace_for_path("").unwrap(), None);
+}
+
+#[test]
+fn test_global_redline_dedup_upgrades_proposed_status_and_blocks_invalid_redline_promote_and_self_loops() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-rl-upgrade", None).unwrap();
+    let t1 = store.create_topic(&ws.id, "T1", "", true).unwrap();
+    let t2 = store.create_topic(&ws.id, "T2", "", false).unwrap();
+
+    // Existing global RedLine starts as `Proposed` and unlocked.
+    let mut existing_rl_in = CreateNodeInput::new(
+        &ws.id,
+        &t1.id,
+        NodeKind::RedLine,
+        "Do not: Mutate default provider",
+    );
+    existing_rl_in.detail = "Keep provider isolated".to_string();
+    existing_rl_in.status = NodeStatus::Proposed;
+    existing_rl_in.is_global_redline = true;
+    let existing_rl = store.create_node(existing_rl_in).unwrap();
+    assert_eq!(existing_rl.status, NodeStatus::Proposed);
+
+    let prop = store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &t1.id,
+            NodeKind::Proposal,
+            "Mutate default provider",
+        ))
+        .unwrap();
+
+    let rev_t2_before = store.get_topic(&t2.id).unwrap().revision;
+    let out = store
+        .reject_node(&prop.id, "Keep provider isolated", VerdictBy::Human, true)
+        .unwrap();
+    assert!(!out.global_redline_created);
+    let deduped = out.global_redline.unwrap();
+    assert_eq!(deduped.id, existing_rl.id);
+    assert_eq!(deduped.status, NodeStatus::Accepted);
+    assert!(deduped.human_locked);
+    // Active peer topic MUST bump revision because global redline status/lock changed!
+    assert_eq!(store.get_topic(&t2.id).unwrap().revision, rev_t2_before + 1);
+
+    // Rejecting a RedLine with promote_global_redline = true MUST be rejected.
+    assert!(matches!(
+        store.reject_node(&existing_rl.id, "allow now", VerdictBy::Human, true),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // Self-loops on non-DAG edge kinds MUST be rejected.
+    for kind in [EdgeKind::Refutes, EdgeKind::Supersedes, EdgeKind::Blocks] {
+        assert!(matches!(
+            store.create_edge(&t1.id, &prop.id, &prop.id, kind),
+            Err(GraftError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn test_compile_brief_primary_goal_priority_and_long_anchor_retention() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-goal-retry", Some("G")).unwrap();
+    let topic = store.create_topic(&ws.id, "T", "", true).unwrap();
+
+    // Primary human-locked goal (verbose) + tiny secondary proposed goal "Sub".
+    let mut g1 = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Goal,
+        "Primary Human Locked Objective With Very Detailed Architectural Specification",
+    );
+    g1.status = NodeStatus::Accepted;
+    g1.human_locked = true;
+    store.create_node(g1).unwrap();
+
+    let g2 = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Goal, "Sub");
+    store.create_node(g2).unwrap();
+
+    // At tight budgets (15, 25, 40), primary Goal #1 must NEVER be skipped in favor of secondary "Sub".
+    for b in [15_usize, 25, 40] {
+        let tight = store.compile_brief(&ws.id, &topic.id, None, b).unwrap();
+        assert!(tight.estimated_tokens <= b);
+        if tight.rendered_markdown.contains("## [GOAL]") {
+            assert!(
+                tight.rendered_markdown.contains("Primary"),
+                "budget={b}: secondary goal emitted without primary goal: {}",
+                tight.rendered_markdown
+            );
+        }
+    }
+
+    // Accepted human-locked premise with a 550-char file anchor MUST survive budget = 150!
+    let mut acc = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Premise,
+        "Critical Accepted Premise",
+    );
+    acc.status = NodeStatus::Accepted;
+    acc.human_locked = true;
+    acc.file_anchors = vec![format!("crates/{}/lib.rs", "deep_nested_segment/".repeat(28))];
+    store.create_node(acc).unwrap();
+
+    let brief = store.compile_brief(&ws.id, &topic.id, None, 150).unwrap();
+    assert!(brief.estimated_tokens <= 150);
+    assert!(
+        brief.rendered_markdown.contains("Critical Accepted Premise"),
+        "long anchor caused accepted premise to be dropped: {}",
+        brief.rendered_markdown
+    );
+}
+
+#[test]
+fn test_config_bridge_trimming_openai_origin_preview_parity_and_raw_bytes_restore() {
+    let dir = TempDir::new("bridge-r2");
+
+    // 1. Trimmed CodexProfileOptions in both preview and register.
+    let codex_cfg = dir.path().join("config.toml");
+    fs::write(&codex_cfg, "model_provider = \"openai\"\n").unwrap();
+    let messy_opts = CodexProfileOptions {
+        wire_api: Some("  responses  ".to_string()),
+        env_key: Some("  MY_API_KEY  ".to_string()),
+        model: Some("  gpt-5.4  ".to_string()),
+    };
+    let prev = preview_codex_graft_profile_at(&codex_cfg, 7788, &messy_opts).unwrap();
+    assert!(prev.snippet.contains("wire_api = \"responses\""));
+    assert!(prev.snippet.contains("env_key = \"MY_API_KEY\""));
+    assert!(prev.snippet.contains("model = \"gpt-5.4\""));
+
+    let reg = register_codex_graft_profile_at(&codex_cfg, 7788, &messy_opts).unwrap();
+    assert!(reg.changed);
+    let parsed: toml_edit::DocumentMut = fs::read_to_string(&codex_cfg).unwrap().parse().unwrap();
+    assert_eq!(
+        parsed["model_providers"]["graft_sawtooth"]["wire_api"].as_str(),
+        Some("responses")
+    );
+    assert_eq!(
+        parsed["model_providers"]["graft_sawtooth"]["env_key"].as_str(),
+        Some("MY_API_KEY")
+    );
+    assert_eq!(parsed["profiles"]["graft"]["model"].as_str(), Some("gpt-5.4"));
+
+    // 2. Exact OpenAI origin check: spoofed prefix domain MUST be flagged `is_custom = true`.
+    let evil_cfg = dir.path().join("evil.toml");
+    fs::write(
+        &evil_cfg,
+        r#"
+model_provider = "openai"
+
+[model_providers.openai]
+base_url = "https://api.openai.com.evil.example/v1"
+wire_api = "responses"
+"#,
+    )
+    .unwrap();
+    let evil_up = detect_codex_upstream(&evil_cfg).unwrap();
+    assert!(evil_up.is_custom);
+
+    // 3. Preview/register validation parity.
+    let arr_json = dir.path().join("arr.json");
+    fs::write(&arr_json, "[]").unwrap();
+    assert!(preview_antigravity_mcp_at(&arr_json, "graft-mcp", &[]).is_err());
+
+    let bad_servers = dir.path().join("bad_servers.json");
+    fs::write(&bad_servers, r#"{"mcpServers": 123}"#).unwrap();
+    assert!(preview_claude_mcp_at(&bad_servers, "graft-mcp", &[]).is_err());
+    assert!(preview_claude_mcp_at(&dir.path().join("missing.json"), "   ", &[]).is_err());
+    assert!(preview_codex_mcp_at(&codex_cfg, "   ", &[]).is_err());
+    assert!(preview_codex_graft_profile_at(&codex_cfg, 0, &CodexProfileOptions::default()).is_err());
+
+    // 4. restore_backup preserves raw non-UTF-8 bytes faithfully.
+    let raw_bak = dir.path().join("raw.bak");
+    let raw_target = dir.path().join("raw.bin");
+    let raw_bytes: &[u8] = &[0xFF, 0xFE, 0x00, 0x42, 0x80];
+    fs::write(&raw_bak, raw_bytes).unwrap();
+    restore_backup(&raw_bak, &raw_target).unwrap();
+    assert_eq!(fs::read(&raw_target).unwrap(), raw_bytes);
+}
+
+#[test]
+fn test_input_validation_whitespace_id_bump_topic_check_and_limit_bounds() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws1 = store.get_or_create_workspace("/tmp/graft-val-1", None).unwrap();
+    let ws2 = store.get_or_create_workspace("/tmp/graft-val-2", None).unwrap();
+    let t1 = store.create_topic(&ws1.id, "T1", "", true).unwrap();
+    let t2 = store.create_topic(&ws2.id, "T2", "", true).unwrap();
+
+    // Whitespace explicit node IDs rejected in both create_node and upsert_auto_node.
+    let mut bad_create = CreateNodeInput::new(&ws1.id, &t1.id, NodeKind::Proposal, "Title");
+    bad_create.id = Some("   ".to_string());
+    assert!(matches!(
+        store.create_node(bad_create),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    let mut bad_auto = AutoNodeInput::new(&ws1.id, &t1.id, NodeKind::Proposal, "Title", "");
+    bad_auto.id = Some("\t\n".to_string());
+    assert!(matches!(
+        store.upsert_auto_node(bad_auto),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // bump_active_topics_revision validates `always_include_topic_id`.
+    assert!(matches!(
+        store.bump_active_topics_revision(&ws1.id, Some("nonexistent-topic")),
+        Err(GraftError::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.bump_active_topics_revision(&ws1.id, Some(&t2.id)),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // Huge `usize::MAX` limits clamp safely without wrapping negative in SQLite.
+    store
+        .create_node(CreateNodeInput::new(
+            &ws1.id,
+            &t1.id,
+            NodeKind::Premise,
+            "Searchable Limit Test",
+        ))
+        .unwrap();
+    let found = store
+        .search_nodes(&ws1.id, Some(&t1.id), "Searchable", usize::MAX)
+        .unwrap();
+    assert_eq!(found.len(), 1);
+
+    let sessions = store.list_sessions(Some(&ws1.id), false, usize::MAX).unwrap();
+    assert!(sessions.is_empty());
+}
+
+// =============================================================================
+// Round 3 Cold-Audit Regression Tests
+// =============================================================================
+
+#[test]
+fn test_compile_brief_huge_budgets_no_arithmetic_overflow() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store.get_or_create_workspace("/tmp/graft-huge-budget", Some("Graft")).unwrap();
+    let topic = store.create_topic(&ws.id, "Huge Budget", "Overflow check", true).unwrap();
+
+    let mut goal = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::Goal, "No overflow on usize::MAX");
+    goal.status = NodeStatus::Accepted;
+    goal.human_locked = true;
+    store.create_node(goal).unwrap();
+
+    let mut rl = CreateNodeInput::new(&ws.id, &topic.id, NodeKind::RedLine, "Avoid integer overflow");
+    rl.status = NodeStatus::Accepted;
+    rl.is_global_redline = true;
+    rl.human_locked = true;
+    store.create_node(rl).unwrap();
+
+    for budget in [usize::MAX, usize::MAX / 30 + 1, usize::MAX / 60 + 1] {
+        let brief = store.compile_brief(&ws.id, &topic.id, None, budget).unwrap();
+        assert!(brief.estimated_tokens <= budget);
+        assert_eq!(brief.truncated_count, 0);
+        assert!(brief.rendered_markdown.contains("No overflow on usize::MAX"));
+        assert!(brief.rendered_markdown.contains("Avoid integer overflow"));
+    }
+}
+
+#[test]
+fn test_failed_export_leaves_target_repo_completely_clean() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let dir = TempDir::new("clean-failed-export");
+    let clean_repo = dir.path().join("clean-repo");
+    fs::create_dir_all(&clean_repo).unwrap();
+
+    let ws1 = store.get_or_create_workspace(&clean_repo, Some("CleanRepo")).unwrap();
+    let ws2 = store.get_or_create_workspace("/tmp/graft-other-ws", Some("Other")).unwrap();
+    let other_topic = store.create_topic(&ws2.id, "Other Topic", "", true).unwrap();
+
+    // Nonexistent topic must fail WITHOUT creating `<clean_repo>/.graft`.
+    assert!(matches!(
+        store.export_to_project(&ws1.id, "nonexistent-topic", &clean_repo),
+        Err(GraftError::NotFound { .. })
+    ));
+    assert!(
+        !clean_repo.join(".graft").exists(),
+        "failed export with missing topic polluted repo with .graft/"
+    );
+
+    // Cross-workspace topic must fail WITHOUT creating `<clean_repo>/.graft`.
+    assert!(matches!(
+        store.export_to_project(&ws1.id, &other_topic.id, &clean_repo),
+        Err(GraftError::InvalidInput(_))
+    ));
+    assert!(
+        !clean_repo.join(".graft").exists(),
+        "failed export with cross-workspace topic polluted repo with .graft/"
+    );
+}
