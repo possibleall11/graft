@@ -6,6 +6,8 @@ import {
   FileText,
   FoldVertical,
   FolderPlus,
+  GitBranchPlus,
+  Loader2,
   Plus,
   SlidersHorizontal,
   X,
@@ -18,14 +20,18 @@ import { GraftMark } from "./components/GraftMark";
 import { ReasoningTreeView } from "./components/ReasoningTreeView";
 import { RejectTray } from "./components/RejectTray";
 import { SawtoothSparkline } from "./components/SawtoothSparkline";
-import { SettingsSheet } from "./components/SettingsSheet";
+import { SettingsSheet, type SettingsTab } from "./components/SettingsSheet";
 
 const ReasoningDagView = lazy(() =>
   import("./components/ReasoningDagView").then((m) => ({ default: m.ReasoningDagView })),
 );
 import {
+  distillerShortLabel,
   formatCompactTokens,
+  isCliDistillerProvider,
+  isDistillerConfigured,
   isSessionBloated,
+  selectBackfillSession,
   shortenPath,
   toCompactTokenParts,
   toolBadge,
@@ -62,6 +68,13 @@ interface StatusNotice {
   text: string;
 }
 
+interface BackfillTarget {
+  workspaceId: string | null;
+  topicId: string | null;
+  topicTitle: string | null;
+  logPath: string | null;
+}
+
 export function App() {
   const [dashboard, setDashboard] = useState<DashboardState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -78,17 +91,27 @@ export function App() {
   const [briefOpen, setBriefOpen] = useState(false);
   const [briefFocusNodeId, setBriefFocusNodeId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("integrations");
+  const [settingsTabNonce, setSettingsTabNonce] = useState(0);
 
   // Live transient UI states
   const [manualFoldArmed, setManualFoldArmed] = useState(false);
   const [handoffBusy, setHandoffBusy] = useState(false);
+  const [backfillTarget, setBackfillTarget] = useState<BackfillTarget | null>(null);
+  const backfilling = backfillTarget !== null;
   const [notice, setNotice] = useState<StatusNotice | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const refreshSeqRef = useRef<number>(0);
   const dashboardRef = useRef<DashboardState | null>(null);
+  const settingsOpenRef = useRef(false);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const isMountedRef = useRef(true);
+  const backfillingRef = useRef(false);
+  const inFlightBackfillRef = useRef<BackfillTarget | null>(null);
+  const recentBackfillRef = useRef<{ logPath: string; topicId: string; at: number } | null>(null);
 
   dashboardRef.current = dashboard;
+  settingsOpenRef.current = settingsOpen;
 
   const showNotice = useCallback((text: string, tone: "neutral" | "warn" = "neutral") => {
     if (noticeTimerRef.current !== null) {
@@ -101,15 +124,18 @@ export function App() {
     }, 4_200);
   }, []);
 
-  const refreshDashboard = useCallback(async () => {
+  const refreshDashboard = useCallback(async (): Promise<DashboardState | null> => {
     const seq = ++refreshSeqRef.current;
     try {
       const next = await api.getDashboardState();
-      if (refreshSeqRef.current !== seq) return;
+      if (refreshSeqRef.current !== seq) return null;
+      dashboardRef.current = next;
       setDashboard(next);
+      return next;
     } catch (err) {
-      if (refreshSeqRef.current !== seq) return;
+      if (refreshSeqRef.current !== seq) return null;
       showNotice(`读取状态失败: ${formatError(err, "未知错误")}`, "warn");
+      return null;
     } finally {
       if (refreshSeqRef.current === seq) {
         setLoading(false);
@@ -119,6 +145,7 @@ export function App() {
 
   // Initial load + live Tauri event subscriptions
   useEffect(() => {
+    isMountedRef.current = true;
     void refreshDashboard();
     void api
       .getProxyStatus()
@@ -200,15 +227,29 @@ export function App() {
         });
 
         await register(GRAFT_EVENTS.DISTILL_COMPLETED, (ev: DistillCompletedEvent) => {
-          const totalChanged =
-            ev.stats.nodes_created +
-            ev.stats.nodes_updated +
-            ev.stats.nodes_accepted +
-            ev.stats.nodes_rejected;
-          if (totalChanged > 0) {
-            showNotice(
-              `后台提炼入图 · 新增 ${ev.stats.nodes_created} / 更新 ${ev.stats.nodes_updated} (已保护 ${ev.stats.skipped_human_locked} 个锁定节点)`,
-            );
+          const inFlight = inFlightBackfillRef.current;
+          const recent = recentBackfillRef.current;
+          const matchesInFlight =
+            inFlight !== null &&
+            (inFlight.logPath === null || inFlight.logPath === ev.log_path) &&
+            (inFlight.topicId === null || inFlight.topicId === ev.topic_id);
+          const matchesRecent =
+            recent !== null &&
+            Date.now() - recent.at < 800 &&
+            recent.topicId === ev.topic_id &&
+            recent.logPath === ev.log_path;
+
+          if (!matchesInFlight && !matchesRecent) {
+            const totalChanged =
+              ev.stats.nodes_created +
+              ev.stats.nodes_updated +
+              ev.stats.nodes_accepted +
+              ev.stats.nodes_rejected;
+            if (totalChanged > 0) {
+              showNotice(
+                `后台提炼入图 · 新增 ${ev.stats.nodes_created} / 更新 ${ev.stats.nodes_updated} (已保护 ${ev.stats.skipped_human_locked} 个锁定节点)`,
+              );
+            }
           }
           void refreshDashboard();
         });
@@ -281,6 +322,10 @@ export function App() {
 
     return () => {
       disposed = true;
+      isMountedRef.current = false;
+      backfillingRef.current = false;
+      inFlightBackfillRef.current = null;
+      recentBackfillRef.current = null;
       refreshSeqRef.current += 1;
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
       for (const unlisten of unlisteners) unlisten();
@@ -340,7 +385,13 @@ export function App() {
         e.preventDefault();
         setOpenMenu(null);
         setBriefOpen(false);
-        setSettingsOpen((o) => !o);
+        if (settingsOpenRef.current) {
+          setSettingsOpen(false);
+        } else {
+          setSettingsTab("integrations");
+          setSettingsTabNonce((n) => n + 1);
+          setSettingsOpen(true);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -377,6 +428,40 @@ export function App() {
     const active = pool.filter((s) => s.is_active);
     return (active.length > 0 ? active : pool).slice(0, 3);
   }, [dashboard?.active_workspace_id, dashboard?.sessions]);
+
+  const primarySession = useMemo(
+    () =>
+      selectBackfillSession(
+        dashboard?.sessions ?? [],
+        dashboard?.active_workspace_id ?? null,
+      ),
+    [dashboard?.active_workspace_id, dashboard?.sessions],
+  );
+
+  const distillerConfig = dashboard?.settings.distiller ?? null;
+  const distillerConfigured = useMemo(
+    () => isDistillerConfigured(distillerConfig, dashboard?.cli_distillers),
+    [dashboard?.cli_distillers, distillerConfig],
+  );
+  const distillerStatusLabel = useMemo(() => {
+    if (!distillerConfig || !distillerConfig.enabled) return "提炼未开";
+    return distillerShortLabel(distillerConfig.provider);
+  }, [distillerConfig]);
+
+  const openSettings = useCallback((initial: SettingsTab = "integrations") => {
+    setOpenMenu(null);
+    setBriefOpen(false);
+    setSettingsTab(initial);
+    setSettingsTabNonce((n) => n + 1);
+    setSettingsOpen(true);
+  }, []);
+
+  const backfillingCurrentTopic = Boolean(
+    backfillTarget &&
+      backfillTarget.workspaceId === (dashboard?.active_workspace_id ?? null) &&
+      (backfillTarget.topicId === null ||
+        backfillTarget.topicId === (dashboard?.active_topic_id ?? null)),
+  );
 
   const focusNode = useMemo(
     () => (briefFocusNodeId ? topicNodes.find((n) => n.id === briefFocusNodeId) ?? null : null),
@@ -563,6 +648,144 @@ export function App() {
     }
   };
 
+  const handleBackfillSession = useCallback(
+    async (logPath?: string | null) => {
+      if (backfillingRef.current) return;
+      const current = dashboardRef.current;
+
+      if (!current?.active_workspace_id) {
+        showNotice("请先在左上角绑定项目工作区，再执行会话提炼", "warn");
+        setOpenMenu("workspace");
+        return;
+      }
+
+      const cfg = current.settings.distiller;
+      if (!cfg.enabled) {
+        showNotice(
+          "异步提炼尚未开启，请先在「异步提炼」中启用 Gemini CLI / Antigravity CLI 或配置模型 API",
+          "warn",
+        );
+        openSettings("distiller");
+        return;
+      }
+
+      if (!isCliDistillerProvider(cfg.provider) && !isDistillerConfigured(cfg, current.cli_distillers)) {
+        showNotice(
+          cfg.provider === "ollama"
+            ? "Ollama 提炼配置不完整，请先填写 Base URL 与模型名称"
+            : "提炼模型配置不完整，请先配置 API Key 或切换为免 Key 的本地 CLI",
+          "warn",
+        );
+        openSettings("distiller");
+        return;
+      }
+
+      const resolvedLogPath = logPath ?? primarySession?.log_path ?? null;
+      const targetTopicId = current.active_topic_id ?? null;
+      const targetTopicTitle =
+        current.topics.find((t) => t.id === targetTopicId)?.title ??
+        current.graph?.topic.title ??
+        null;
+
+      const target: BackfillTarget = {
+        workspaceId: current.active_workspace_id,
+        topicId: targetTopicId,
+        topicTitle: targetTopicTitle,
+        logPath: resolvedLogPath,
+      };
+
+      backfillingRef.current = true;
+      inFlightBackfillRef.current = target;
+      setBackfillTarget(target);
+      try {
+        const res = await api.distillSessionNow({
+          logPath: resolvedLogPath,
+          workspaceId: target.workspaceId ?? undefined,
+          topicId: target.topicId ?? undefined,
+        });
+        if (!isMountedRef.current) return;
+
+        const latest = (await refreshDashboard()) ?? dashboardRef.current;
+        if (!isMountedRef.current) return;
+
+        const switchedAway =
+          latest?.active_workspace_id !== res.workspace_id ||
+          latest?.active_topic_id !== res.topic_id;
+        const resolvedTopicName =
+          latest?.topics.find((t) => t.id === res.topic_id)?.title ??
+          target.topicTitle;
+
+        if (!res.applied) {
+          const skipText = res.message || "本次会话提炼已跳过";
+          showNotice(
+            switchedAway && resolvedTopicName
+              ? `议题「${resolvedTopicName}」：${skipText}`
+              : skipText,
+            "warn",
+          );
+          return;
+        }
+
+        // Only arm the post-completion grace window when `applied === true` (after
+        // `refreshDashboard()` settles) so legitimate background distills are never masked.
+        recentBackfillRef.current = {
+          logPath: res.log_path,
+          topicId: res.topic_id,
+          at: Date.now(),
+        };
+
+        const s = res.stats;
+        const parts: string[] = [];
+        if (s.nodes_created > 0) parts.push(`+${s.nodes_created} 节点`);
+        if (s.nodes_updated > 0) parts.push(`更新 ${s.nodes_updated}`);
+        if (s.nodes_accepted > 0) parts.push(`+${s.nodes_accepted} 采纳`);
+        if (s.nodes_rejected > 0) parts.push(`+${s.nodes_rejected} 否决`);
+        if (s.edges_created > 0 && parts.length === 0) parts.push(`+${s.edges_created} 边`);
+
+        const targetLabel = switchedAway
+          ? resolvedTopicName
+            ? `议题「${resolvedTopicName}」`
+            : "目标议题"
+          : "当前会话";
+
+        if (parts.length > 0) {
+          const lockedNote =
+            s.skipped_human_locked > 0 ? ` · 保护 ${s.skipped_human_locked} 锁定` : "";
+          showNotice(
+            switchedAway
+              ? `已向${targetLabel}提炼 ${parts.join(" · ")}${lockedNote}`
+              : `已从当前会话提炼 ${parts.join(" · ")}${lockedNote}`,
+          );
+        } else {
+          showNotice(
+            s.skipped_human_locked > 0
+              ? `${targetLabel}无新增可提炼节点（已保护 ${s.skipped_human_locked} 个锁定节点）`
+              : `${targetLabel}无新增可提炼节点`,
+          );
+        }
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        const errMsg = formatError(err, "提炼当前会话失败");
+        if (
+          isCliDistillerProvider(cfg.provider) &&
+          /not found|not executable|disabled|incomplete/i.test(errMsg)
+        ) {
+          showNotice(`本地 CLI 未就绪，请检查路径或安装指引：${errMsg}`, "warn");
+          openSettings("distiller");
+        } else {
+          showNotice(errMsg, "warn");
+        }
+      } finally {
+        backfillingRef.current = false;
+        inFlightBackfillRef.current = null;
+        if (isMountedRef.current) {
+          setBackfillTarget(null);
+        }
+      }
+    },
+    [openSettings, primarySession?.log_path, refreshDashboard, showNotice],
+  );
+
   const isBrowser = !isTauriRuntime();
   const bloatThreshold = dashboard?.settings.bloat_threshold ?? 0.45;
   const telemetry = dashboard?.proxy_telemetry;
@@ -690,7 +913,13 @@ export function App() {
             onClick={() => {
               setOpenMenu(null);
               setBriefOpen(false);
-              setSettingsOpen((o) => !o);
+              if (settingsOpen) {
+                setSettingsOpen(false);
+              } else {
+                setSettingsTab("integrations");
+                setSettingsTabNonce((n) => n + 1);
+                setSettingsOpen(true);
+              }
             }}
             title="设置 (⌘,)"
             aria-label="打开设置"
@@ -866,56 +1095,111 @@ export function App() {
       {/* COMPACT LIVE CONTEXT & SAWTOOTH STRIP                                */}
       {/* ==================================================================== */}
       <section className="flex shrink-0 flex-col gap-1.5 border-b border-black/[0.08] px-3 py-2 dark:border-white/[0.10]">
-        {/* Active Sessions Row */}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          {visibleSessions.length === 0 ? (
-            <span className="font-mono text-[10.5px] text-neutral-400 dark:text-neutral-500">
-              等待监听本地会话日志 (Antigravity / Codex / Claude Code)…
-            </span>
-          ) : (
-            visibleSessions.map((sess) => {
-              const parts = toCompactTokenParts(sess.input_tokens);
-              const ratio = Math.min(1, Math.max(0, sess.usage_ratio));
-              const bloated = isSessionBloated(sess, bloatThreshold);
-              return (
-                <div
-                  key={sess.id}
-                  className="flex items-center gap-1.5"
-                  title={`${toolBadge(sess.tool)} · ${sess.input_tokens.toLocaleString()} / ${sess.context_limit.toLocaleString()} tok${sess.model ? ` · ${sess.model}` : ""}`}
-                >
-                  <span className="rounded border border-black/[0.09] px-1 py-[0.5px] font-mono text-[9.5px] font-medium text-neutral-600 dark:border-white/[0.11] dark:text-neutral-300">
-                    {toolBadge(sess.tool)}
-                  </span>
-                  <span
-                    className={`font-mono text-[11px] font-medium tabular-nums ${
-                      bloated
-                        ? "text-amber-700 dark:text-amber-400"
-                        : "text-[#111113] dark:text-[#F5F5F7]"
-                    }`}
+        {/* Active Sessions Row + Distiller Status Tag + 1-Click Session Backfill */}
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+            {visibleSessions.length === 0 ? (
+              <span className="font-mono text-[10.5px] text-neutral-400 dark:text-neutral-500">
+                等待监听本地会话日志 (Antigravity / Codex / Claude Code)…
+              </span>
+            ) : (
+              visibleSessions.map((sess) => {
+                const parts = toCompactTokenParts(sess.input_tokens);
+                const ratio = Math.min(1, Math.max(0, sess.usage_ratio));
+                const bloated = isSessionBloated(sess, bloatThreshold);
+                return (
+                  <div
+                    key={sess.id}
+                    className="flex items-center gap-1.5"
+                    title={`${toolBadge(sess.tool)} · ${sess.input_tokens.toLocaleString()} / ${sess.context_limit.toLocaleString()} tok${sess.model ? ` · ${sess.model}` : ""}`}
                   >
-                    <NumberFlow
-                      value={parts.value}
-                      suffix={parts.suffix}
-                      format={{
-                        minimumFractionDigits: parts.fractionDigits,
-                        maximumFractionDigits: parts.fractionDigits,
-                      }}
-                    />
-                  </span>
-                  <div className="h-[2px] w-11 overflow-hidden rounded-full bg-black/[0.09] dark:bg-white/[0.11]">
-                    <div
-                      style={{ width: `${Math.max(4, Math.round(ratio * 100))}%` }}
-                      className={`h-full transition-[width] duration-300 ${
+                    <span className="rounded border border-black/[0.09] px-1 py-[0.5px] font-mono text-[9.5px] font-medium text-neutral-600 dark:border-white/[0.11] dark:text-neutral-300">
+                      {toolBadge(sess.tool)}
+                    </span>
+                    <span
+                      className={`font-mono text-[11px] font-medium tabular-nums ${
                         bloated
-                          ? "bg-amber-600 dark:bg-amber-400"
-                          : "bg-neutral-900 dark:bg-neutral-100"
+                          ? "text-amber-700 dark:text-amber-400"
+                          : "text-[#111113] dark:text-[#F5F5F7]"
                       }`}
-                    />
+                    >
+                      <NumberFlow
+                        value={parts.value}
+                        suffix={parts.suffix}
+                        format={{
+                          minimumFractionDigits: parts.fractionDigits,
+                          maximumFractionDigits: parts.fractionDigits,
+                        }}
+                      />
+                    </span>
+                    <div className="h-[2px] w-10 overflow-hidden rounded-full bg-black/[0.09] dark:bg-white/[0.11]">
+                      <div
+                        style={{ width: `${Math.max(4, Math.round(ratio * 100))}%` }}
+                        className={`h-full transition-[width] duration-300 ${
+                          bloated
+                            ? "bg-amber-600 dark:bg-amber-400"
+                            : "bg-neutral-900 dark:bg-neutral-100"
+                        }`}
+                      />
+                    </div>
                   </div>
-                </div>
-              );
-            })
-          )}
+                );
+              })
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => openSettings("distiller")}
+              title={
+                distillerConfigured
+                  ? `当前异步提炼后端: ${distillerStatusLabel}（点击配置）`
+                  : distillerConfig?.enabled
+                    ? `${distillerStatusLabel} 尚未就绪（点击配置 CLI 或密钥）`
+                    : "异步提炼未开启（点击前往配置）"
+              }
+              className="flex h-5 items-center gap-1 rounded border border-black/[0.08] px-1.5 font-mono text-[9.5px] text-neutral-600 transition-colors hover:bg-black/[0.04] hover:text-neutral-950 dark:border-white/[0.10] dark:text-neutral-300 dark:hover:bg-white/[0.06] dark:hover:text-neutral-100"
+            >
+              <span
+                className={`h-[5px] w-[5px] shrink-0 rounded-full ${
+                  distillerConfigured
+                    ? "bg-emerald-600 dark:bg-emerald-400"
+                    : distillerConfig?.enabled
+                      ? "bg-amber-600 dark:bg-amber-400"
+                      : "border border-neutral-400 dark:border-neutral-500"
+                }`}
+              />
+              <span>{distillerStatusLabel}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={backfilling || !primarySession}
+              onClick={() => void handleBackfillSession(primarySession?.log_path)}
+              title={
+                backfilling
+                  ? backfillingCurrentTopic
+                    ? "正在提炼当前会话…"
+                    : backfillTarget?.topicTitle
+                      ? `正在后台提炼议题「${backfillTarget.topicTitle}」…`
+                      : "正在后台提炼其他议题…"
+                  : primarySession
+                    ? `从 ${toolBadge(primarySession.tool)} 活跃会话增量提炼推理节点`
+                    : "当前工作区暂无可提炼的活跃会话"
+              }
+              className="flex h-5 shrink-0 items-center gap-1 rounded border border-black/[0.10] px-1.5 text-[10.5px] font-medium text-neutral-700 transition-all hover:bg-black/[0.05] hover:text-neutral-950 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/[0.12] dark:text-neutral-200 dark:hover:bg-white/[0.06] dark:hover:text-white"
+            >
+              {backfilling ? (
+                <Loader2 className="h-3 w-3 animate-spin" strokeWidth={1.25} />
+              ) : (
+                <GitBranchPlus className="h-3 w-3" strokeWidth={1.25} />
+              )}
+              <span>
+                {backfilling ? (backfillingCurrentTopic ? "提炼中…" : "后台提炼中…") : "提炼会话"}
+              </span>
+            </button>
+          </div>
         </div>
 
         {/* Sawtooth Proxy Mini-Strip + Primary Handoff Action */}
@@ -978,18 +1262,23 @@ export function App() {
             animate={BLUR_SWAP_ANIMATE}
             exit={BLUR_SWAP_EXIT}
             transition={BLUR_SWAP_TRANSITION}
-            className={`flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] ${
+            className={`flex shrink-0 items-start justify-between gap-2 border-b px-3 py-1.5 text-[11px] ${
               notice.tone === "warn"
                 ? "border-amber-600/20 text-amber-800 dark:border-amber-400/25 dark:text-amber-300"
                 : "border-black/[0.07] text-neutral-600 dark:border-white/[0.08] dark:text-neutral-300"
             }`}
           >
-            <span className="truncate">{notice.text}</span>
+            <span
+              title={notice.text}
+              className="min-w-0 flex-1 break-words leading-snug line-clamp-2"
+            >
+              {notice.text}
+            </span>
             <button
               type="button"
               onClick={() => setNotice(null)}
               aria-label="关闭提示"
-              className="shrink-0 opacity-60 hover:opacity-100"
+              className="mt-0.5 shrink-0 opacity-60 hover:opacity-100"
             >
               <X className="h-3 w-3" strokeWidth={1.5} />
             </button>
@@ -1012,6 +1301,19 @@ export function App() {
             nodes={topicNodes}
             globalRedlines={globalRedlines}
             edges={topicEdges}
+            activeSession={primarySession}
+            backfilling={backfilling}
+            backfillBusyLabel={
+              backfilling
+                ? backfillingCurrentTopic
+                  ? "正在提炼当前会话…"
+                  : backfillTarget?.topicTitle
+                    ? `后台提炼「${backfillTarget.topicTitle}」中…`
+                    : "后台提炼其他议题中…"
+                : undefined
+            }
+            distillerConfigured={distillerConfigured}
+            distillerStatusLabel={distillerStatusLabel}
             onAccept={handleAcceptNode}
             onRequestReject={(node) => setRejectTarget(node)}
             onFocusBrief={(nodeId) => {
@@ -1021,6 +1323,8 @@ export function App() {
             }}
             onDelete={handleDeleteNode}
             onCreateNode={handleCreateNode}
+            onBackfillSession={() => handleBackfillSession(primarySession?.log_path)}
+            onOpenSettings={openSettings}
           />
         ) : (
           <Suspense
@@ -1069,10 +1373,13 @@ export function App() {
         {dashboard && (
           <SettingsSheet
             open={settingsOpen}
+            initialTab={settingsTab}
+            tabRequestNonce={settingsTabNonce}
             settings={dashboard.settings}
             sawtoothConfig={dashboard.sawtooth_config}
             proxyTelemetry={dashboard.proxy_telemetry}
             accessibilityGranted={dashboard.accessibility_granted}
+            cliDistillers={dashboard.cli_distillers ?? []}
             onClose={() => setSettingsOpen(false)}
             onSettingsUpdated={(nextSettings) => {
               setDashboard((prev) => (prev ? { ...prev, settings: nextSettings } : prev));
@@ -1098,6 +1405,9 @@ export function App() {
               setDashboard((prev) =>
                 prev ? { ...prev, accessibility_granted: granted } : prev,
               );
+            }}
+            onCliDistillersUpdated={(nextCli) => {
+              setDashboard((prev) => (prev ? { ...prev, cli_distillers: nextCli } : prev));
             }}
           />
         )}

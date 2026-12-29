@@ -6,12 +6,15 @@ import {
   GRAFT_EVENTS,
   REDACTED_SECRET_SENTINEL,
   type AcceptOutcome,
+  type AgentSource,
   type AppSettings,
   type CausalChain,
+  type CliDistillerStatus,
   type CompiledBrief,
   type ConfigWriteResult,
   type CreateNodePayload,
   type DashboardState,
+  type DistillBackfillResult,
   type DistillCompletedEvent,
   type DistillErrorEvent,
   type Edge,
@@ -439,6 +442,21 @@ function createInitialMockStore(): MockStore {
     anthropic_upstream_base_url: "https://api.anthropic.com",
   };
 
+  const cliDistillers: CliDistillerStatus[] = [
+    {
+      provider: "gemini_cli",
+      installed: true,
+      binary_path: "/opt/homebrew/bin/gemini",
+      install_hint: "npm i -g @google/gemini-cli",
+    },
+    {
+      provider: "agy_cli",
+      installed: false,
+      binary_path: null,
+      install_hint: "Install Antigravity CLI (~/.gemini/bin/agy)",
+    },
+  ];
+
   const settings: AppSettings = {
     proxy_auto_start: true,
     proxy_port: 7788,
@@ -449,11 +467,12 @@ function createInitialMockStore(): MockStore {
     custom_openai_upstream_url: null,
     custom_anthropic_upstream_url: null,
     distiller: {
-      enabled: false,
-      provider: "open_ai_compatible",
+      enabled: true,
+      provider: "gemini_cli",
       base_url: "https://api.openai.com/v1",
       api_key: null,
-      model: "gpt-4o-mini",
+      model: "",
+      cli_path: "/opt/homebrew/bin/gemini",
       debounce_ms: 3_000,
       max_wait_ms: null,
       max_delta_chars: 6_000,
@@ -551,6 +570,7 @@ function createInitialMockStore(): MockStore {
     sawtooth_config: sawtoothConfig,
     settings,
     accessibility_granted: true,
+    cli_distillers: structuredClone(cliDistillers),
   };
 
   const integrations: IntegrationsStatus = {
@@ -626,6 +646,7 @@ function createInitialMockStore(): MockStore {
       error: null,
     },
     items: [],
+    cli_distillers: structuredClone(cliDistillers),
   };
   integrations.items = [
     integrations.antigravity_mcp,
@@ -923,8 +944,24 @@ export const api = {
     mock.state.topics = mock.state.topics.filter((t) => t.id !== topicId);
     const next = mock.state.topics[0] ?? null;
     mock.state.active_topic_id = next?.id ?? null;
-    if (mock.state.graph && next) {
-      mock.state.graph = { ...mock.state.graph, topic: next };
+    const ws = mock.state.workspaces.find((w) => w.id === topic.workspace_id);
+    if (ws) {
+      ws.active_topic_id = next?.id ?? null;
+    }
+    if (next) {
+      if (mock.state.graph) {
+        mock.state.graph = { ...mock.state.graph, topic: next };
+      } else if (ws) {
+        mock.state.graph = {
+          workspace: ws,
+          topic: next,
+          nodes: [],
+          global_redlines: mock.state.global_redlines,
+          edges: [],
+        };
+      }
+    } else {
+      mock.state.graph = null;
     }
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: topic.workspace_id,
@@ -1564,6 +1601,47 @@ export const api = {
     }
     const mock = getMock();
     const next = structuredClone(settings);
+    const isCli =
+      next.distiller.provider === "gemini_cli" || next.distiller.provider === "agy_cli";
+    const trimmedBaseUrl = next.distiller.base_url.trim();
+    next.distiller.base_url =
+      isCli && trimmedBaseUrl.length > 0 && !/^https?:\/\//i.test(trimmedBaseUrl)
+        ? ""
+        : trimmedBaseUrl;
+    next.distiller.model = next.distiller.model.trim();
+    if (next.distiller.model.includes("\0")) {
+      throw new Error("distiller.model must not contain NUL bytes");
+    }
+    if (
+      isCli &&
+      next.distiller.model.length > 0 &&
+      (next.distiller.model.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(next.distiller.model))
+    ) {
+      throw new Error(
+        "distiller.model for CLI providers must not start with '-' or contain whitespace/control characters",
+      );
+    }
+    if (next.distiller.cli_path !== null) {
+      if (next.distiller.cli_path.includes("\0") || /[\x00-\x1f\x7f]/.test(next.distiller.cli_path)) {
+        throw new Error("distiller.cli_path must not contain NUL or control characters");
+      }
+      const trimmedPath = next.distiller.cli_path.trim();
+      if (trimmedPath.length > 0) {
+        if (/^https?:\/\//i.test(trimmedPath)) {
+          throw new Error("distiller.cli_path must be a local executable path, not an HTTP URL");
+        }
+        if (!(trimmedPath.startsWith("/") || trimmedPath.startsWith("~/"))) {
+          throw new Error("distiller.cli_path must be an absolute path or ~/ home-relative path");
+        }
+        if (trimmedPath.split(/[\\/]/).includes("..")) {
+          throw new Error("distiller.cli_path must not contain '..' path traversal components");
+        }
+        next.distiller.cli_path = trimmedPath;
+      } else {
+        next.distiller.cli_path = null;
+      }
+    }
+
     if (next.distiller.api_key === REDACTED_SECRET_SENTINEL) {
       next.distiller.api_key = mock.realApiKey;
     } else {
@@ -1574,6 +1652,185 @@ export const api = {
     mock.state.settings = redacted;
     emitMock(GRAFT_EVENTS.SETTINGS_UPDATED, structuredClone(redacted));
     return structuredClone(redacted);
+  },
+
+  async detectCliDistillers(): Promise<CliDistillerStatus[]> {
+    if (isTauriRuntime()) {
+      return invokeCommand<CliDistillerStatus[]>("detect_cli_distillers");
+    }
+    return structuredClone(getMock().state.cli_distillers);
+  },
+
+  async distillSessionNow(params?: {
+    logPath?: string | null;
+    workspaceId?: string | null;
+    topicId?: string | null;
+    maxTurns?: number | null;
+  }): Promise<DistillBackfillResult> {
+    if (isTauriRuntime()) {
+      return invokeCommand<DistillBackfillResult>("distill_session_now", {
+        logPath: params?.logPath ?? undefined,
+        workspaceId: params?.workspaceId ?? undefined,
+        topicId: params?.topicId ?? undefined,
+        maxTurns: params?.maxTurns ?? undefined,
+      });
+    }
+
+    const mock = getMock();
+    const cfg = mock.state.settings.distiller;
+    if (!cfg.enabled) {
+      throw new Error(
+        "Distiller is disabled. Enable Gemini CLI, Antigravity CLI, or an API provider in Settings first.",
+      );
+    }
+
+    const isCli = cfg.provider === "gemini_cli" || cfg.provider === "agy_cli";
+    if (isCli) {
+      const cliEntry = mock.state.cli_distillers.find((c) => c.provider === cfg.provider);
+      const hasCustom = Boolean(cfg.cli_path?.trim());
+      if (!hasCustom && !cliEntry?.installed) {
+        throw new Error(
+          cfg.provider === "gemini_cli"
+            ? "Gemini CLI binary (`gemini`) was not found on PATH. Install via `npm i -g @google/gemini-cli` or configure another distiller provider."
+            : "Antigravity CLI binary (`agy`) was not found. Install `~/.gemini/bin/agy` or configure another distiller provider.",
+        );
+      }
+    } else if (cfg.provider !== "ollama" && !mock.realApiKey) {
+      throw new Error(
+        `Distiller (${cfg.provider}) is incomplete: configure base_url, model, and api_key in Settings.`,
+      );
+    }
+
+    const wsId = params?.workspaceId ?? mock.state.active_workspace_id;
+    if (!wsId) {
+      throw new Error("no active workspace found; create or select a workspace first");
+    }
+
+    const session = params?.logPath
+      ? mock.state.sessions.find((s) => s.log_path === params.logPath)
+      : mock.state.sessions.find((s) => s.workspace_id === wsId && s.is_active) ??
+        mock.state.sessions.find((s) => s.workspace_id === wsId) ??
+        mock.state.sessions.find((s) => s.workspace_id === null);
+
+    if (!session) {
+      throw new Error(
+        "no tracked coding agent session found for the active workspace; send a turn in Antigravity, Codex, or Claude Code first",
+      );
+    }
+    if (session.workspace_id !== null && session.workspace_id !== wsId) {
+      throw new Error(
+        `session \`${session.id}\` belongs to workspace \`${session.workspace_id}\`, not \`${wsId}\``,
+      );
+    }
+
+    // Mirror Rust `resolve_topic_for_workspace` (`ensure_active_topic` when no active topic exists)
+    let topicId = params?.topicId ?? mock.state.active_topic_id;
+    if (!topicId) {
+      const ws = mock.state.workspaces.find((w) => w.id === wsId);
+      if (!ws) {
+        throw new Error(`workspace ${wsId} not found`);
+      }
+      const ts = nowIso();
+      const autoTopic: Topic = {
+        id: `topic-${Date.now()}`,
+        workspace_id: wsId,
+        title: "Active Session",
+        summary: "",
+        status: "active",
+        revision: 1,
+        created_at: ts,
+        updated_at: ts,
+      };
+      mock.state.topics.unshift(autoTopic);
+      ws.active_topic_id = autoTopic.id;
+      mock.state.active_topic_id = autoTopic.id;
+      mock.state.graph = {
+        workspace: ws,
+        topic: autoTopic,
+        nodes: [],
+        global_redlines: mock.state.global_redlines,
+        edges: [],
+      };
+      topicId = autoTopic.id;
+    }
+
+    // Small realistic delay in browser preview so loading transitions can be inspected
+    await new Promise((resolve) => window.setTimeout(resolve, 360));
+
+    const source: AgentSource =
+      session.tool === "codex"
+        ? "codex"
+        : session.tool === "claude"
+          ? "claude_code"
+          : "antigravity";
+
+    const graph = mock.state.graph;
+    const backfillId = `n-backfill-${topicId}-1`;
+    const alreadyExists = Boolean(graph?.nodes.some((n) => n.id === backfillId));
+    const stats = {
+      nodes_created: 0,
+      nodes_updated: 0,
+      nodes_rejected: 0,
+      nodes_accepted: 0,
+      edges_created: 0,
+      skipped_human_locked: 0,
+      skipped_errors: 0,
+    };
+
+    if (graph && graph.topic.id === topicId && !alreadyExists) {
+      const ts = nowIso();
+      const createdNode: Node = {
+        id: backfillId,
+        workspace_id: wsId,
+        topic_id: topicId,
+        kind: "proposal",
+        title: "支持免 API Key 的 Gemini CLI / Antigravity CLI 后台无头提炼",
+        detail: "通过 stdin 管道喂入增量对话，解析严格 DistillDelta JSON 并遵守人类权威锁。",
+        status: "proposed",
+        verdict_reason: null,
+        verdict_by: "auto",
+        is_global_redline: false,
+        human_locked: false,
+        source_tool: session.tool,
+        source_session_id: session.id,
+        file_anchors: ["crates/graft-watcher/src/distiller.rs"],
+        confidence: 0.91,
+        created_at: ts,
+        updated_at: ts,
+      };
+      graph.nodes.push(createdNode);
+      graph.topic.revision += 1;
+      stats.nodes_created = 1;
+    }
+
+    const completedEvent: DistillCompletedEvent = {
+      workspace_id: wsId,
+      topic_id: topicId,
+      source,
+      log_path: session.log_path,
+      external_session_id: session.external_session_id,
+      stats,
+    };
+
+    emitMock(GRAFT_EVENTS.DISTILL_COMPLETED, completedEvent);
+    emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
+      workspace_id: wsId,
+      topic_id: topicId,
+      revision: graph?.topic.revision ?? 1,
+      reason: "backfill_distill",
+    });
+
+    return {
+      workspace_id: wsId,
+      topic_id: topicId,
+      log_path: session.log_path,
+      applied: true,
+      stats,
+      message:
+        stats.nodes_created > 0
+          ? `Distilled session: +${stats.nodes_created} created`
+          : "No new reasoning nodes found in recent session turns.",
+    };
   },
 
   async detectIntegrations(): Promise<IntegrationsStatus> {

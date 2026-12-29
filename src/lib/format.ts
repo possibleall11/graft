@@ -1,4 +1,13 @@
-import type { NodeKind, NodeStatus, SessionView, ToolKind } from "../types";
+import {
+  REDACTED_SECRET_SENTINEL,
+  type CliDistillerStatus,
+  type DistillerConfig,
+  type DistillerProvider,
+  type NodeKind,
+  type NodeStatus,
+  type SessionView,
+  type ToolKind,
+} from "../types";
 
 export interface CompactTokenParts {
   value: number;
@@ -153,4 +162,79 @@ export function isSessionBloated(
   if (!session || session.context_limit <= 0) return false;
   const threshold = Number.isFinite(bloatThreshold) && bloatThreshold > 0 ? bloatThreshold : 0.45;
   return session.usage_ratio >= threshold;
+}
+
+export function isCliDistillerProvider(provider: DistillerProvider): boolean {
+  return provider === "gemini_cli" || provider === "agy_cli";
+}
+
+export function distillerShortLabel(provider: DistillerProvider): string {
+  switch (provider) {
+    case "gemini_cli":
+      return "Gemini CLI";
+    case "agy_cli":
+      return "agy CLI";
+    case "open_ai_compatible":
+      return "OpenAI";
+    case "gemini":
+      return "Gemini API";
+    case "ollama":
+      return "Ollama";
+  }
+}
+
+export function isDistillerConfigured(
+  config: DistillerConfig | null | undefined,
+  cliDistillers: CliDistillerStatus[] | null | undefined,
+): boolean {
+  if (!config || !config.enabled) return false;
+  if (isCliDistillerProvider(config.provider)) {
+    if (config.cli_path && config.cli_path.trim().length > 0) return true;
+    return Boolean(
+      cliDistillers?.some((item) => item.provider === config.provider && item.installed),
+    );
+  }
+  if (config.provider === "ollama") {
+    return config.base_url.trim().length > 0 && config.model.trim().length > 0;
+  }
+  const hasKey =
+    config.api_key === REDACTED_SECRET_SENTINEL || Boolean(config.api_key?.trim());
+  return hasKey && config.base_url.trim().length > 0 && config.model.trim().length > 0;
+}
+
+/**
+ * Selects the best tracked coding-agent session eligible for 1-click backfill for the
+ * active workspace while strictly preserving workspace isolation:
+ * 1. Prefer sessions belonging to `activeWorkspaceId`
+ * 2. Fall back to unassigned sessions (`workspace_id === null`, e.g. Antigravity without cwd)
+ * 3. Only pick from any workspace when `activeWorkspaceId` is null.
+ */
+export function selectBackfillSession(
+  sessions: SessionView[],
+  activeWorkspaceId: string | null,
+): SessionView | null {
+  const agentSessions = sessions.filter((s) => s.tool !== "human");
+  if (agentSessions.length === 0) return null;
+
+  let pool: SessionView[];
+  if (activeWorkspaceId) {
+    const scoped = agentSessions.filter((s) => s.workspace_id === activeWorkspaceId);
+    pool =
+      scoped.length > 0
+        ? scoped
+        : agentSessions.filter((s) => s.workspace_id === null);
+  } else {
+    pool = agentSessions;
+  }
+
+  if (pool.length === 0) return null;
+
+  const active = pool.filter((s) => s.is_active);
+  const candidates = active.length > 0 ? active : pool;
+  return [...candidates].sort((a, b) => {
+    if (b.last_event_at !== a.last_event_at) {
+      return b.last_event_at.localeCompare(a.last_event_at);
+    }
+    return b.input_tokens - a.input_tokens;
+  })[0];
 }

@@ -238,6 +238,7 @@ export interface IntegrationsStatus {
   claude_mcp: IntegrationItem;
   codex_profile: IntegrationItem;
   items: IntegrationItem[];
+  cli_distillers: CliDistillerStatus[];
 }
 
 // =============================================================================
@@ -305,7 +306,19 @@ export type SessionHealthStatus = "active" | "bloated";
 
 // Note: `DistillerProvider::OpenAiCompatible` with `#[serde(rename_all = "snake_case")]`
 // serializes strictly as `"open_ai_compatible"`.
-export type DistillerProvider = "open_ai_compatible" | "gemini" | "ollama";
+export type DistillerProvider =
+  | "open_ai_compatible"
+  | "gemini"
+  | "ollama"
+  | "gemini_cli"
+  | "agy_cli";
+
+export interface CliDistillerStatus {
+  provider: DistillerProvider;
+  installed: boolean;
+  binary_path: string | null;
+  install_hint: string;
+}
 
 export interface DistillerConfig {
   enabled: boolean;
@@ -313,6 +326,7 @@ export interface DistillerConfig {
   base_url: string;
   api_key: string | null;
   model: string;
+  cli_path: string | null;
   debounce_ms: number;
   max_wait_ms: number | null;
   max_delta_chars: number;
@@ -389,6 +403,15 @@ export interface DistillErrorEvent {
   message: string;
 }
 
+export interface DistillBackfillResult {
+  workspace_id: string;
+  topic_id: string;
+  log_path: string;
+  applied: boolean;
+  stats: DistillApplyStats;
+  message: string;
+}
+
 // =============================================================================
 // src-tauri state, handoff & window geometry
 // =============================================================================
@@ -430,6 +453,7 @@ export interface DashboardState {
   sawtooth_config: SawtoothConfig;
   settings: AppSettings;
   accessibility_granted: boolean;
+  cli_distillers: CliDistillerStatus[];
 }
 
 export interface GraphUpdatedEvent {

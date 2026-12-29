@@ -14,11 +14,13 @@ import {
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { isCliDistillerProvider } from "../lib/format";
 import { SPRING_SHEET, SPRING_SNAPPY } from "../lib/motion";
 import { copyTextToClipboard, formatError } from "../lib/utils";
 import {
   REDACTED_SECRET_SENTINEL,
   type AppSettings,
+  type CliDistillerStatus,
   type DistillerProvider,
   type IntegrationItem,
   type IntegrationsStatus,
@@ -27,20 +29,24 @@ import {
   type SawtoothConfig,
 } from "../types";
 
+export type SettingsTab = "integrations" | "proxy" | "handoff" | "distiller";
+
 interface SettingsSheetProps {
   open: boolean;
+  initialTab?: SettingsTab;
+  tabRequestNonce?: number;
   settings: AppSettings;
   sawtoothConfig: SawtoothConfig;
   proxyTelemetry: ProxyTelemetry;
   accessibilityGranted: boolean;
+  cliDistillers: CliDistillerStatus[];
   onClose: () => void;
   onSettingsUpdated: (next: AppSettings) => void;
   onSawtoothUpdated: (next: SawtoothConfig) => void;
   onProxyStatusChanged: (running: boolean, bindAddr: string) => void;
   onAccessibilityChanged: (granted: boolean) => void;
+  onCliDistillersUpdated?: (next: CliDistillerStatus[]) => void;
 }
-
-type SettingsTab = "integrations" | "proxy" | "handoff" | "distiller";
 
 const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "integrations", label: "接入配置" },
@@ -49,23 +55,121 @@ const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "distiller", label: "异步提炼" },
 ];
 
-const PROVIDER_DEFAULTS: Record<DistillerProvider, { label: string; baseUrl: string; model: string }> = {
-  open_ai_compatible: {
+const CLI_PROVIDERS: Array<{
+  id: "gemini_cli" | "agy_cli";
+  label: string;
+  badge: string;
+  defaultInstallHint: string;
+}> = [
+  {
+    id: "gemini_cli",
+    label: "Gemini CLI",
+    badge: "免 Key",
+    defaultInstallHint: "npm i -g @google/gemini-cli",
+  },
+  {
+    id: "agy_cli",
+    label: "Antigravity CLI",
+    badge: "免 Key",
+    defaultInstallHint: "Install Antigravity CLI (~/.gemini/bin/agy)",
+  },
+];
+
+const HTTP_PROVIDERS: Array<{
+  id: "open_ai_compatible" | "gemini" | "ollama";
+  label: string;
+  baseUrl: string;
+  model: string;
+}> = [
+  {
+    id: "open_ai_compatible",
     label: "OpenAI 兼容",
     baseUrl: "https://api.openai.com/v1",
     model: "gpt-4o-mini",
   },
+  {
+    id: "gemini",
+    label: "Gemini API",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    model: "gemini-2.5-flash",
+  },
+  {
+    id: "ollama",
+    label: "Ollama",
+    baseUrl: "http://127.0.0.1:11434",
+    model: "qwen2.5:7b",
+  },
+];
+
+const HTTP_PROVIDER_DEFAULTS: Record<
+  "open_ai_compatible" | "gemini" | "ollama",
+  { baseUrl: string; model: string }
+> = {
+  open_ai_compatible: {
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+  },
   gemini: {
-    label: "Gemini",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta",
     model: "gemini-2.5-flash",
   },
   ollama: {
-    label: "Ollama (本地)",
     baseUrl: "http://127.0.0.1:11434",
     model: "qwen2.5:7b",
   },
 };
+
+interface ProviderDraftCache {
+  gemini_cli: { model: string; cli_path: string };
+  agy_cli: { model: string; cli_path: string };
+  open_ai_compatible: { base_url: string; model: string };
+  gemini: { base_url: string; model: string };
+  ollama: { base_url: string; model: string };
+}
+
+function buildInitialProviderDrafts(settings: AppSettings): ProviderDraftCache {
+  const { distiller } = settings;
+  return {
+    gemini_cli: {
+      model: distiller.provider === "gemini_cli" ? distiller.model : "",
+      cli_path: distiller.provider === "gemini_cli" ? (distiller.cli_path ?? "") : "",
+    },
+    agy_cli: {
+      model: distiller.provider === "agy_cli" ? distiller.model : "",
+      cli_path: distiller.provider === "agy_cli" ? (distiller.cli_path ?? "") : "",
+    },
+    open_ai_compatible: {
+      base_url:
+        distiller.provider === "open_ai_compatible"
+          ? distiller.base_url
+          : HTTP_PROVIDER_DEFAULTS.open_ai_compatible.baseUrl,
+      model:
+        distiller.provider === "open_ai_compatible"
+          ? distiller.model
+          : HTTP_PROVIDER_DEFAULTS.open_ai_compatible.model,
+    },
+    gemini: {
+      base_url:
+        distiller.provider === "gemini"
+          ? distiller.base_url
+          : HTTP_PROVIDER_DEFAULTS.gemini.baseUrl,
+      model:
+        distiller.provider === "gemini"
+          ? distiller.model
+          : HTTP_PROVIDER_DEFAULTS.gemini.model,
+    },
+    ollama: {
+      base_url:
+        distiller.provider === "ollama"
+          ? distiller.base_url
+          : HTTP_PROVIDER_DEFAULTS.ollama.baseUrl,
+      model:
+        distiller.provider === "ollama"
+          ? distiller.model
+          : HTTP_PROVIDER_DEFAULTS.ollama.model,
+    },
+  };
+}
 
 function HairlineToggle({
   checked,
@@ -107,26 +211,38 @@ function HairlineToggle({
 
 export function SettingsSheet({
   open,
+  initialTab = "integrations",
+  tabRequestNonce,
   settings,
   sawtoothConfig,
   proxyTelemetry,
   accessibilityGranted,
+  cliDistillers,
   onClose,
   onSettingsUpdated,
   onSawtoothUpdated,
   onProxyStatusChanged,
   onAccessibilityChanged,
+  onCliDistillersUpdated,
 }: SettingsSheetProps) {
-  const [tab, setTab] = useState<SettingsTab>("integrations");
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const lastTabNonceRef = useRef<number | undefined>(tabRequestNonce);
 
-  // Integrations state
+  // Integrations & local CLI distiller detection state
   const [integrations, setIntegrations] = useState<IntegrationsStatus | null>(null);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
+  const [cliStatuses, setCliStatuses] = useState<CliDistillerStatus[]>(cliDistillers);
+  const [detectingCli, setDetectingCli] = useState(false);
   const [expandedSnippetId, setExpandedSnippetId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [writeNote, setWriteNote] = useState<string | null>(null);
+
+  const isMountedRef = useRef(true);
+  const integrationsSeqRef = useRef(0);
+  const cliResultSeqRef = useRef(0);
+  const cliDetectBtnSeqRef = useRef(0);
 
   // Editable drafts synced strictly when sheet opens (`false -> true`) so live background
   // telemetry updates or save callbacks never erase feedback or clobber unsaved edits.
@@ -134,6 +250,7 @@ export function SettingsSheet({
   const [draftSettings, setDraftSettings] = useState<AppSettings>(settings);
   const [draftSawtooth, setDraftSawtooth] = useState<SawtoothConfig>(sawtoothConfig);
   const [portInput, setPortInput] = useState<string>(String(settings.proxy_port));
+  const providerDraftsRef = useRef<ProviderDraftCache>(buildInitialProviderDrafts(settings));
 
   // Preserve `[REDACTED]` sentinel unless user explicitly types a new key or clears it
   const [hasStoredApiKey, setHasStoredApiKey] = useState<boolean>(
@@ -148,18 +265,58 @@ export function SettingsSheet({
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const refreshIntegrations = useCallback(async () => {
+    const intSeq = ++integrationsSeqRef.current;
+    const cliSeq = ++cliResultSeqRef.current;
     setLoadingIntegrations(true);
     try {
       const res = await api.detectIntegrations();
+      if (!isMountedRef.current || integrationsSeqRef.current !== intSeq) return;
       setIntegrations(res);
+      if (Array.isArray(res.cli_distillers) && cliResultSeqRef.current === cliSeq) {
+        setCliStatuses(res.cli_distillers);
+        onCliDistillersUpdated?.(res.cli_distillers);
+      }
     } catch (err) {
+      if (!isMountedRef.current || integrationsSeqRef.current !== intSeq) return;
       setFeedback({
         kind: "err",
         text: formatError(err, "检测本地接入状态失败"),
       });
     } finally {
-      setLoadingIntegrations(false);
+      if (isMountedRef.current && integrationsSeqRef.current === intSeq) {
+        setLoadingIntegrations(false);
+      }
     }
+  }, [onCliDistillersUpdated]);
+
+  const refreshCliDistillers = useCallback(async () => {
+    const resultSeq = ++cliResultSeqRef.current;
+    const btnSeq = ++cliDetectBtnSeqRef.current;
+    setDetectingCli(true);
+    setFeedback(null);
+    try {
+      const next = await api.detectCliDistillers();
+      if (!isMountedRef.current || cliResultSeqRef.current !== resultSeq) return;
+      setCliStatuses(next);
+      onCliDistillersUpdated?.(next);
+    } catch (err) {
+      if (!isMountedRef.current || cliResultSeqRef.current !== resultSeq) return;
+      setFeedback({
+        kind: "err",
+        text: formatError(err, "检测本地 CLI 失败"),
+      });
+    } finally {
+      if (isMountedRef.current && cliDetectBtnSeqRef.current === btnSeq) {
+        setDetectingCli(false);
+      }
+    }
+  }, [onCliDistillersUpdated]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -167,9 +324,13 @@ export function SettingsSheet({
     wasOpenRef.current = open;
     if (!justOpened) return;
 
+    lastTabNonceRef.current = tabRequestNonce;
+    setTab(initialTab);
     setDraftSettings(structuredClone(settings));
     setDraftSawtooth(structuredClone(sawtoothConfig));
     setPortInput(String(settings.proxy_port));
+    setCliStatuses(cliDistillers);
+    providerDraftsRef.current = buildInitialProviderDrafts(settings);
     const hasKey =
       settings.distiller.api_key === REDACTED_SECRET_SENTINEL ||
       Boolean(settings.distiller.api_key?.trim());
@@ -180,7 +341,21 @@ export function SettingsSheet({
     setFeedback(null);
     setWriteNote(null);
     void refreshIntegrations();
-  }, [open, refreshIntegrations, sawtoothConfig, settings]);
+  }, [cliDistillers, initialTab, open, refreshIntegrations, sawtoothConfig, settings, tabRequestNonce]);
+
+  // Allow switching tabs cleanly when the sheet is already open (e.g. clicking the live
+  // distiller pill while viewing another tab) without clobbering any unsaved drafts.
+  useEffect(() => {
+    if (!open) {
+      lastTabNonceRef.current = tabRequestNonce;
+      return;
+    }
+    if (tabRequestNonce !== lastTabNonceRef.current) {
+      lastTabNonceRef.current = tabRequestNonce;
+      setTab(initialTab);
+      setFeedback(null);
+    }
+  }, [initialTab, open, tabRequestNonce]);
 
   useEffect(() => {
     if (!open) return;
@@ -202,20 +377,24 @@ export function SettingsSheet({
     };
   }, []);
 
-  const handleCopySnippet = async (item: IntegrationItem) => {
-    const ok = await copyTextToClipboard(item.preview_snippet);
+  const handleCopyText = async (id: string, text: string) => {
+    const ok = await copyTextToClipboard(text);
     if (ok) {
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
       }
-      setCopiedId(item.id);
+      setCopiedId(id);
       copiedTimerRef.current = window.setTimeout(() => {
-        setCopiedId((cur) => (cur === item.id ? null : cur));
+        setCopiedId((cur) => (cur === id ? null : cur));
         copiedTimerRef.current = null;
       }, 1_400);
     } else {
       setFeedback({ kind: "err", text: "剪贴板复制失败，请手动选中复制" });
     }
+  };
+
+  const handleCopySnippet = async (item: IntegrationItem) => {
+    await handleCopyText(item.id, item.preview_snippet);
   };
 
   const handleToggleIntegration = async (item: IntegrationItem) => {
@@ -281,7 +460,57 @@ export function SettingsSheet({
     return parsed;
   };
 
-  const buildSettingsPayload = (validatedPort: number): AppSettings => {
+  const handleSelectDistillerProvider = (nextProv: DistillerProvider) => {
+    setDraftSettings((prev) => {
+      const prevProv = prev.distiller.provider;
+      if (prevProv === nextProv) return prev;
+
+      const cache = providerDraftsRef.current;
+      if (prevProv === "gemini_cli" || prevProv === "agy_cli") {
+        cache[prevProv] = {
+          model: prev.distiller.model,
+          cli_path: prev.distiller.cli_path ?? "",
+        };
+      } else {
+        cache[prevProv] = {
+          base_url: prev.distiller.base_url,
+          model: prev.distiller.model,
+        };
+      }
+
+      if (nextProv === "gemini_cli" || nextProv === "agy_cli") {
+        const nextCached = cache[nextProv];
+        const prevBaseUrl = prev.distiller.base_url.trim();
+        const safeBaseUrl = /^https?:\/\//i.test(prevBaseUrl) ? prevBaseUrl : "";
+        return {
+          ...prev,
+          distiller: {
+            ...prev.distiller,
+            provider: nextProv,
+            base_url: safeBaseUrl,
+            model: nextCached.model,
+            cli_path: nextCached.cli_path.length > 0 ? nextCached.cli_path : null,
+          },
+        };
+      }
+
+      const nextCached = cache[nextProv];
+      return {
+        ...prev,
+        distiller: {
+          ...prev.distiller,
+          provider: nextProv,
+          base_url: nextCached.base_url,
+          model: nextCached.model,
+          cli_path: null,
+        },
+      };
+    });
+  };
+
+  const buildSettingsPayload = (
+    validatedPort: number,
+  ): { payload: AppSettings; error: null } | { payload: null; error: string } => {
     let resolvedApiKey: string | null;
     if (apiKeyDirty) {
       resolvedApiKey = apiKeyDraft.trim() ? apiKeyDraft.trim() : null;
@@ -291,13 +520,63 @@ export function SettingsSheet({
       resolvedApiKey = null;
     }
 
+    const rawModel = draftSettings.distiller.model;
+    if (rawModel.includes("\0")) {
+      return { payload: null, error: "模型名称不能包含 NUL 字符" };
+    }
+    const trimmedModel = rawModel.trim();
+    const isCli = isCliDistillerProvider(draftSettings.distiller.provider);
+    if (
+      isCli &&
+      trimmedModel.length > 0 &&
+      (trimmedModel.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(trimmedModel))
+    ) {
+      return {
+        payload: null,
+        error: "CLI 模型覆盖名称不能以 '-' 开头或包含空白或控制字符",
+      };
+    }
+
+    let normalizedCliPath: string | null = null;
+    if (isCli && draftSettings.distiller.cli_path !== null) {
+      const rawCliPath = draftSettings.distiller.cli_path;
+      if (rawCliPath.includes("\0") || /[\x00-\x1f\x7f]/.test(rawCliPath)) {
+        return { payload: null, error: "自定义 CLI 路径不能包含控制字符" };
+      }
+      const trimmedCliPath = rawCliPath.trim();
+      if (trimmedCliPath.length > 0) {
+        if (/^https?:\/\//i.test(trimmedCliPath)) {
+          return { payload: null, error: "自定义 CLI 路径必须是本地可执行文件路径，不能是 HTTP URL" };
+        }
+        if (!(trimmedCliPath.startsWith("/") || trimmedCliPath.startsWith("~/"))) {
+          return { payload: null, error: "自定义 CLI 路径需为绝对路径（/…）或 ~/ 开头的路径" };
+        }
+        if (trimmedCliPath.split(/[\\/]/).includes("..")) {
+          return { payload: null, error: "自定义 CLI 路径不能包含 '..' 目录穿越片段" };
+        }
+        normalizedCliPath = trimmedCliPath;
+      }
+    }
+
+    const rawBaseUrl = draftSettings.distiller.base_url.trim();
+    const sanitizedBaseUrl =
+      isCli && rawBaseUrl.length > 0 && !/^https?:\/\//i.test(rawBaseUrl)
+        ? ""
+        : rawBaseUrl;
+
     return {
-      ...draftSettings,
-      proxy_port: validatedPort,
-      distiller: {
-        ...draftSettings.distiller,
-        api_key: resolvedApiKey,
+      payload: {
+        ...draftSettings,
+        proxy_port: validatedPort,
+        distiller: {
+          ...draftSettings.distiller,
+          base_url: sanitizedBaseUrl,
+          model: trimmedModel,
+          cli_path: normalizedCliPath,
+          api_key: resolvedApiKey,
+        },
       },
+      error: null,
     };
   };
 
@@ -308,12 +587,17 @@ export function SettingsSheet({
       setFeedback({ kind: "err", text: "本地监听端口必须是 1–65535 之间的整数" });
       return;
     }
+    const built = buildSettingsPayload(validatedPort);
+    if (built.error !== null) {
+      setFeedback({ kind: "err", text: built.error });
+      return;
+    }
 
     setSaving(true);
     setFeedback(null);
     try {
       // 1. Save AppSettings first (resolves custom upstream URLs & proxy port cleanly).
-      const savedSettings = await api.updateSettings(buildSettingsPayload(validatedPort));
+      const savedSettings = await api.updateSettings(built.payload);
       onSettingsUpdated(savedSettings);
       setDraftSettings(savedSettings);
       setPortInput(String(savedSettings.proxy_port));
@@ -351,10 +635,15 @@ export function SettingsSheet({
   const handleSaveSettingsOnly = async (successText: string) => {
     if (saving) return;
     const validatedPort = parseValidatedPort() ?? draftSettings.proxy_port;
+    const built = buildSettingsPayload(validatedPort);
+    if (built.error !== null) {
+      setFeedback({ kind: "err", text: built.error });
+      return;
+    }
     setSaving(true);
     setFeedback(null);
     try {
-      const saved = await api.updateSettings(buildSettingsPayload(validatedPort));
+      const saved = await api.updateSettings(built.payload);
       onSettingsUpdated(saved);
       setDraftSettings(saved);
       setPortInput(String(saved.proxy_port));
@@ -938,180 +1227,364 @@ export function SettingsSheet({
               {/* ============================================================ */}
               {/* TAB 4: ASYNC DISTILLER                                       */}
               {/* ============================================================ */}
-              {tab === "distiller" && (
-                <div className="flex flex-col gap-3.5">
-                  <div className="flex items-center justify-between border-b border-black/[0.08] pb-3 dark:border-white/[0.10]">
-                    <div className="pr-3">
-                      <div className="text-[12px] font-medium">启用后台防抖增量提炼</div>
-                      <div className="mt-0.5 text-[10.5px] text-neutral-500 dark:text-neutral-400">
-                        仅提炼最近 1–2 轮增量并标 <code className="font-mono">auto</code>；永不覆盖人类权威锁节点
+              {tab === "distiller" && (() => {
+                const selectedProvider = draftSettings.distiller.provider;
+                const isCliProvider = isCliDistillerProvider(selectedProvider);
+                const selectedCliMeta = CLI_PROVIDERS.find((p) => p.id === selectedProvider) ?? null;
+                const selectedCliStatus =
+                  cliStatuses.find((c) => c.provider === selectedProvider) ?? null;
+                const installHint =
+                  selectedCliStatus?.install_hint ?? selectedCliMeta?.defaultInstallHint ?? "";
+                const httpDefaults = !isCliProvider
+                  ? HTTP_PROVIDER_DEFAULTS[
+                      selectedProvider as "open_ai_compatible" | "gemini" | "ollama"
+                    ]
+                  : null;
+
+                return (
+                  <div className="flex flex-col gap-3.5">
+                    <div className="flex items-center justify-between border-b border-black/[0.08] pb-3 dark:border-white/[0.10]">
+                      <div className="pr-3">
+                        <div className="text-[12px] font-medium">启用后台防抖增量提炼</div>
+                        <div className="mt-0.5 text-[10.5px] text-neutral-500 dark:text-neutral-400">
+                          仅提炼最近 1–2 轮增量并标 <code className="font-mono">auto</code>；永不覆盖人类权威锁节点
+                        </div>
+                      </div>
+                      <HairlineToggle
+                        checked={draftSettings.distiller.enabled}
+                        onChange={(enabled) =>
+                          setDraftSettings((prev) => ({
+                            ...prev,
+                            distiller: { ...prev.distiller, enabled },
+                          }))
+                        }
+                        label="启用异步提炼"
+                      />
+                    </div>
+
+                    {/* 5-Provider Hairline Segmented Grid (CLI zero-key row + HTTP API row) */}
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-[11.5px] font-medium">提炼后端</span>
+                      <div className="flex flex-col gap-1 rounded-md border border-black/[0.08] p-1 dark:border-white/[0.10]">
+                        <div className="grid grid-cols-2 gap-1">
+                          {CLI_PROVIDERS.map((prov) => {
+                            const active = selectedProvider === prov.id;
+                            const status = cliStatuses.find((c) => c.provider === prov.id);
+                            return (
+                              <button
+                                key={prov.id}
+                                type="button"
+                                onClick={() => handleSelectDistillerProvider(prov.id)}
+                                className={`flex h-7 items-center justify-center gap-1.5 rounded px-2 text-[11px] transition-colors ${
+                                  active
+                                    ? "bg-neutral-900 font-medium text-white dark:bg-neutral-100 dark:text-neutral-950"
+                                    : "text-neutral-600 hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-white/[0.05] dark:hover:text-neutral-100"
+                                }`}
+                              >
+                                <span
+                                  className={`h-[5px] w-[5px] shrink-0 rounded-full ${
+                                    status?.installed
+                                      ? "bg-emerald-500 dark:bg-emerald-400"
+                                      : active
+                                        ? "bg-amber-400 dark:bg-amber-600"
+                                        : "bg-amber-600/70 dark:bg-amber-400/70"
+                                  }`}
+                                />
+                                <span className="truncate">{prov.label}</span>
+                                <span
+                                  className={`shrink-0 rounded border px-1 py-[0.5px] font-mono text-[9px] leading-none ${
+                                    active
+                                      ? "border-white/25 text-white/85 dark:border-black/20 dark:text-neutral-700"
+                                      : "border-black/[0.10] text-neutral-500 dark:border-white/[0.12] dark:text-neutral-400"
+                                  }`}
+                                >
+                                  {prov.badge}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-1 border-t border-black/[0.06] pt-1 dark:border-white/[0.08]">
+                          {HTTP_PROVIDERS.map((prov) => {
+                            const active = selectedProvider === prov.id;
+                            return (
+                              <button
+                                key={prov.id}
+                                type="button"
+                                onClick={() => handleSelectDistillerProvider(prov.id)}
+                                className={`flex h-7 items-center justify-center rounded px-1.5 text-[11px] transition-colors ${
+                                  active
+                                    ? "bg-neutral-900 font-medium text-white dark:bg-neutral-100 dark:text-neutral-950"
+                                    : "text-neutral-500 hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/[0.05] dark:hover:text-neutral-100"
+                                }`}
+                              >
+                                <span className="truncate">{prov.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
-                    <HairlineToggle
-                      checked={draftSettings.distiller.enabled}
-                      onChange={(enabled) =>
-                        setDraftSettings((prev) => ({
-                          ...prev,
-                          distiller: { ...prev.distiller, enabled },
-                        }))
-                      }
-                      label="启用异步提炼"
-                    />
-                  </div>
 
-                  {/* Provider selector */}
-                  <div className="flex flex-col gap-1.5">
-                    <span className="text-[11.5px] font-medium">提炼模型提供商</span>
-                    <div className="grid grid-cols-3 gap-1 rounded-md border border-black/[0.08] p-0.5 dark:border-white/[0.10]">
-                      {(["open_ai_compatible", "gemini", "ollama"] as DistillerProvider[]).map(
-                        (prov) => {
-                          const active = draftSettings.distiller.provider === prov;
-                          return (
-                            <button
-                              key={prov}
-                              type="button"
-                              onClick={() =>
-                                setDraftSettings((prev) => ({
-                                  ...prev,
-                                  distiller: {
-                                    ...prev.distiller,
-                                    provider: prov,
-                                    base_url: PROVIDER_DEFAULTS[prov].baseUrl,
-                                    model: PROVIDER_DEFAULTS[prov].model,
-                                  },
-                                }))
-                              }
-                              className={`rounded py-1 text-[11px] transition-colors ${
-                                active
-                                  ? "bg-neutral-900 font-medium text-white dark:bg-neutral-100 dark:text-neutral-950"
-                                  : "text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
-                              }`}
-                            >
-                              {PROVIDER_DEFAULTS[prov].label}
-                            </button>
-                          );
-                        },
-                      )}
-                    </div>
-                  </div>
-
-                  <label className="flex flex-col gap-1 text-[11px] text-neutral-600 dark:text-neutral-300">
-                    <span>Base URL</span>
-                    <input
-                      type="url"
-                      value={draftSettings.distiller.base_url}
-                      onChange={(e) =>
-                        setDraftSettings((prev) => ({
-                          ...prev,
-                          distiller: { ...prev.distiller, base_url: e.target.value },
-                        }))
-                      }
-                      placeholder={PROVIDER_DEFAULTS[draftSettings.distiller.provider].baseUrl}
-                      className="h-8 rounded-md border border-black/[0.11] bg-white/75 px-2.5 font-mono text-[11px] outline-none focus:border-neutral-900 dark:border-white/[0.14] dark:bg-black/30 dark:focus:border-neutral-200"
-                    />
-                  </label>
-
-                  <label className="flex flex-col gap-1 text-[11px] text-neutral-600 dark:text-neutral-300">
-                    <span>模型名称 (Model)</span>
-                    <input
-                      type="text"
-                      value={draftSettings.distiller.model}
-                      onChange={(e) =>
-                        setDraftSettings((prev) => ({
-                          ...prev,
-                          distiller: { ...prev.distiller, model: e.target.value },
-                        }))
-                      }
-                      placeholder={PROVIDER_DEFAULTS[draftSettings.distiller.provider].model}
-                      className="h-8 rounded-md border border-black/[0.11] bg-white/75 px-2.5 font-mono text-[11px] outline-none focus:border-neutral-900 dark:border-white/[0.14] dark:bg-black/30 dark:focus:border-neutral-200"
-                    />
-                  </label>
-
-                  {/* API Key input with safe [REDACTED] preservation */}
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center justify-between text-[11px] text-neutral-600 dark:text-neutral-300">
-                      <span>API Key {draftSettings.distiller.provider === "ollama" ? "(Ollama 可留空)" : ""}</span>
-                      {hasStoredApiKey && !apiKeyDirty && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setHasStoredApiKey(false);
-                            setApiKeyDraft("");
-                            setApiKeyDirty(true);
-                          }}
-                          className="font-mono text-[10px] text-rose-800 hover:underline dark:text-rose-400"
+                    {isCliProvider ? (
+                      <>
+                        {/* Compact Hairline Local CLI Status Strip */}
+                        <div
+                          className={`flex flex-col gap-1.5 rounded-md border px-2.5 py-2 ${
+                            selectedCliStatus?.installed
+                              ? "border-black/[0.09] dark:border-white/[0.11]"
+                              : "border-amber-700/25 dark:border-amber-400/25"
+                          }`}
                         >
-                          清除已存密钥
-                        </button>
-                      )}
-                    </div>
-                    <div className="relative flex items-center">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`h-[6px] w-[6px] shrink-0 rounded-full ${
+                                  selectedCliStatus?.installed
+                                    ? "bg-emerald-600 dark:bg-emerald-400"
+                                    : "bg-amber-600 dark:bg-amber-400"
+                                }`}
+                              />
+                              <span
+                                className={`truncate text-[11px] font-medium ${
+                                  selectedCliStatus?.installed
+                                    ? "text-neutral-800 dark:text-neutral-200"
+                                    : "text-amber-800 dark:text-amber-300"
+                                }`}
+                              >
+                                {selectedCliStatus?.installed
+                                  ? "已检测到本地 CLI"
+                                  : "未检测到本地 CLI"}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={detectingCli}
+                              onClick={() => void refreshCliDistillers()}
+                              className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-black/[0.08] px-1.5 font-mono text-[9.5px] text-neutral-500 transition-colors hover:bg-black/[0.04] hover:text-neutral-900 disabled:opacity-50 dark:border-white/[0.10] dark:text-neutral-400 dark:hover:bg-white/[0.06] dark:hover:text-neutral-100"
+                            >
+                              <RefreshCw
+                                className={`h-2.5 w-2.5 ${detectingCli ? "animate-spin" : ""}`}
+                                strokeWidth={1.25}
+                              />
+                              <span>重新检测</span>
+                            </button>
+                          </div>
+
+                          {selectedCliStatus?.installed && selectedCliStatus.binary_path ? (
+                            <div
+                              className="truncate font-mono text-[10px] text-neutral-500 dark:text-neutral-400"
+                              title={selectedCliStatus.binary_path}
+                            >
+                              {selectedCliStatus.binary_path}
+                            </div>
+                          ) : (
+                            <div className="flex items-center justify-between gap-1.5 rounded border border-black/[0.07] bg-black/[0.025] px-2 py-1 dark:border-white/[0.08] dark:bg-white/[0.03]">
+                              <code
+                                className="min-w-0 flex-1 truncate font-mono text-[10px] text-neutral-700 dark:text-neutral-300"
+                                title={installHint}
+                              >
+                                {installHint}
+                              </code>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleCopyText(
+                                    `cli_install_hint:${selectedProvider}`,
+                                    installHint,
+                                  )
+                                }
+                                className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-neutral-500 transition-colors hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
+                              >
+                                {copiedId === `cli_install_hint:${selectedProvider}` ? (
+                                  <Check className="h-3 w-3" strokeWidth={1.25} />
+                                ) : (
+                                  <Copy className="h-3 w-3" strokeWidth={1.25} />
+                                )}
+                                <span>
+                                  {copiedId === `cli_install_hint:${selectedProvider}`
+                                    ? "已复制"
+                                    : "复制"}
+                                </span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Optional Custom CLI Path */}
+                        <label className="flex flex-col gap-1 text-[11px] text-neutral-600 dark:text-neutral-300">
+                          <span>自定义 CLI 路径（可选）</span>
+                          <input
+                            type="text"
+                            value={draftSettings.distiller.cli_path ?? ""}
+                            onChange={(e) =>
+                              setDraftSettings((prev) => ({
+                                ...prev,
+                                distiller: {
+                                  ...prev.distiller,
+                                  cli_path: e.target.value,
+                                },
+                              }))
+                            }
+                            placeholder={
+                              selectedCliStatus?.binary_path
+                                ? selectedCliStatus.binary_path
+                                : "留空自动探测 PATH 或默认安装路径"
+                            }
+                            className="h-8 rounded-md border border-black/[0.11] bg-white/75 px-2.5 font-mono text-[11px] outline-none focus:border-neutral-900 dark:border-white/[0.14] dark:bg-black/30 dark:focus:border-neutral-200"
+                          />
+                        </label>
+
+                        {/* Optional Model Override */}
+                        <label className="flex flex-col gap-1 text-[11px] text-neutral-600 dark:text-neutral-300">
+                          <span>模型覆盖（可选）</span>
+                          <input
+                            type="text"
+                            value={draftSettings.distiller.model}
+                            onChange={(e) =>
+                              setDraftSettings((prev) => ({
+                                ...prev,
+                                distiller: { ...prev.distiller, model: e.target.value },
+                              }))
+                            }
+                            placeholder="留空使用 CLI 默认模型"
+                            className="h-8 rounded-md border border-black/[0.11] bg-white/75 px-2.5 font-mono text-[11px] outline-none focus:border-neutral-900 dark:border-white/[0.14] dark:bg-black/30 dark:focus:border-neutral-200"
+                          />
+                        </label>
+                      </>
+                    ) : (
+                      <>
+                        <label className="flex flex-col gap-1 text-[11px] text-neutral-600 dark:text-neutral-300">
+                          <span>Base URL</span>
+                          <input
+                            type="url"
+                            value={draftSettings.distiller.base_url}
+                            onChange={(e) =>
+                              setDraftSettings((prev) => ({
+                                ...prev,
+                                distiller: { ...prev.distiller, base_url: e.target.value },
+                              }))
+                            }
+                            placeholder={httpDefaults?.baseUrl ?? ""}
+                            className="h-8 rounded-md border border-black/[0.11] bg-white/75 px-2.5 font-mono text-[11px] outline-none focus:border-neutral-900 dark:border-white/[0.14] dark:bg-black/30 dark:focus:border-neutral-200"
+                          />
+                        </label>
+
+                        <label className="flex flex-col gap-1 text-[11px] text-neutral-600 dark:text-neutral-300">
+                          <span>模型名称 (Model)</span>
+                          <input
+                            type="text"
+                            value={draftSettings.distiller.model}
+                            onChange={(e) =>
+                              setDraftSettings((prev) => ({
+                                ...prev,
+                                distiller: { ...prev.distiller, model: e.target.value },
+                              }))
+                            }
+                            placeholder={httpDefaults?.model ?? ""}
+                            className="h-8 rounded-md border border-black/[0.11] bg-white/75 px-2.5 font-mono text-[11px] outline-none focus:border-neutral-900 dark:border-white/[0.14] dark:bg-black/30 dark:focus:border-neutral-200"
+                          />
+                        </label>
+
+                        {/* API Key input with safe [REDACTED] preservation */}
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center justify-between text-[11px] text-neutral-600 dark:text-neutral-300">
+                            <span>
+                              API Key{" "}
+                              {selectedProvider === "ollama" ? "(Ollama 可留空)" : ""}
+                            </span>
+                            {hasStoredApiKey && !apiKeyDirty && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setHasStoredApiKey(false);
+                                  setApiKeyDraft("");
+                                  setApiKeyDirty(true);
+                                }}
+                                className="font-mono text-[10px] text-rose-800 hover:underline dark:text-rose-400"
+                              >
+                                清除已存密钥
+                              </button>
+                            )}
+                          </div>
+                          <div className="relative flex items-center">
+                            <input
+                              type={showApiKey ? "text" : "password"}
+                              value={apiKeyDirty ? apiKeyDraft : ""}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                setApiKeyDraft(nextVal);
+                                if (nextVal.length > 0) {
+                                  setApiKeyDirty(true);
+                                } else if (hasStoredApiKey) {
+                                  // Backspacing to empty reverts to keeping the stored [REDACTED] key;
+                                  // explicit deletion uses the dedicated "清除已存密钥" button.
+                                  setApiKeyDirty(false);
+                                }
+                              }}
+                              placeholder={
+                                hasStoredApiKey && !apiKeyDirty
+                                  ? `${REDACTED_SECRET_SENTINEL}（留空则保持原密钥不变）`
+                                  : "输入新的 API Key…"
+                              }
+                              className="h-8 w-full rounded-md border border-black/[0.11] bg-white/75 pr-8 pl-2.5 font-mono text-[11px] outline-none focus:border-neutral-900 dark:border-white/[0.14] dark:bg-black/30 dark:focus:border-neutral-200"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowApiKey((s) => !s)}
+                              aria-label={showApiKey ? "隐藏密钥" : "显示密钥"}
+                              className="absolute right-2 text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200"
+                            >
+                              {showApiKey ? (
+                                <EyeOff className="h-3.5 w-3.5" strokeWidth={1.5} />
+                              ) : (
+                                <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {/* Debounce interval */}
+                    <label className="flex flex-col gap-1 text-[11px] text-neutral-600 dark:text-neutral-300">
+                      <div className="flex items-center justify-between">
+                        <span>防抖合并窗口 (debounce_ms)</span>
+                        <span className="font-mono tabular-nums text-neutral-800 dark:text-neutral-200">
+                          {draftSettings.distiller.debounce_ms} ms
+                        </span>
+                      </div>
                       <input
-                        type={showApiKey ? "text" : "password"}
-                        value={apiKeyDirty ? apiKeyDraft : ""}
-                        onChange={(e) => {
-                          setApiKeyDirty(true);
-                          setApiKeyDraft(e.target.value);
-                        }}
-                        placeholder={
-                          hasStoredApiKey && !apiKeyDirty
-                            ? `${REDACTED_SECRET_SENTINEL}（留空则保持原密钥不变）`
-                            : "输入新的 API Key…"
+                        type="range"
+                        min={1_000}
+                        max={12_000}
+                        step={500}
+                        value={draftSettings.distiller.debounce_ms}
+                        onChange={(e) =>
+                          setDraftSettings((prev) => ({
+                            ...prev,
+                            distiller: {
+                              ...prev.distiller,
+                              debounce_ms: Number(e.target.value),
+                            },
+                          }))
                         }
-                        className="h-8 w-full rounded-md border border-black/[0.11] bg-white/75 pr-8 pl-2.5 font-mono text-[11px] outline-none focus:border-neutral-900 dark:border-white/[0.14] dark:bg-black/30 dark:focus:border-neutral-200"
+                        className="graft-slider w-full"
                       />
-                      <button
-                        type="button"
-                        onClick={() => setShowApiKey((s) => !s)}
-                        aria-label={showApiKey ? "隐藏密钥" : "显示密钥"}
-                        className="absolute right-2 text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200"
-                      >
-                        {showApiKey ? (
-                          <EyeOff className="h-3.5 w-3.5" strokeWidth={1.5} />
-                        ) : (
-                          <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
-                        )}
-                      </button>
-                    </div>
+                    </label>
+
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void handleSaveSettingsOnly("异步提炼设置已保存并实时生效")}
+                      className="mt-1 h-8 rounded-md bg-neutral-900 text-[12px] font-medium text-white transition-all hover:bg-neutral-800 active:scale-[0.98] disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-neutral-200"
+                    >
+                      {saving ? "保存中…" : "保存提炼配置"}
+                    </button>
                   </div>
-
-                  {/* Debounce interval */}
-                  <label className="flex flex-col gap-1 text-[11px] text-neutral-600 dark:text-neutral-300">
-                    <div className="flex items-center justify-between">
-                      <span>防抖合并窗口 (debounce_ms)</span>
-                      <span className="font-mono tabular-nums text-neutral-800 dark:text-neutral-200">
-                        {draftSettings.distiller.debounce_ms} ms
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={1_000}
-                      max={12_000}
-                      step={500}
-                      value={draftSettings.distiller.debounce_ms}
-                      onChange={(e) =>
-                        setDraftSettings((prev) => ({
-                          ...prev,
-                          distiller: {
-                            ...prev.distiller,
-                            debounce_ms: Number(e.target.value),
-                          },
-                        }))
-                      }
-                      className="graft-slider w-full"
-                    />
-                  </label>
-
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() => void handleSaveSettingsOnly("异步提炼设置已保存并实时生效")}
-                    className="mt-1 h-8 rounded-md bg-neutral-900 text-[12px] font-medium text-white transition-all hover:bg-neutral-800 active:scale-[0.98] disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-neutral-200"
-                  >
-                    {saving ? "保存中…" : "保存提炼配置"}
-                  </button>
-                </div>
-              )}
+                );
+              })()}
             </div>
           </motion.aside>
         </motion.div>

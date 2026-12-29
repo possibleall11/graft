@@ -486,6 +486,10 @@ export function DynamicMicroPill() {
           void refreshDashboard();
         });
 
+        await register(GRAFT_EVENTS.DISTILL_COMPLETED, () => {
+          void refreshDashboard();
+        });
+
         await register(GRAFT_EVENTS.PROXY_TELEMETRY, (ev: ProxyEvent) => {
           if (ev.type === "manual_fold_requested") {
             setManualFoldArmed(true);

@@ -4,19 +4,29 @@ import {
   ChevronDown,
   ChevronRight,
   FileCode2,
+  GitBranchPlus,
+  Loader2,
   Lock,
   Plus,
   ShieldAlert,
+  SlidersHorizontal,
   Target,
   Trash2,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
-import { nodeKindCode, nodeKindLabel, shortenPath } from "../lib/format";
+import {
+  formatCompactTokens,
+  nodeKindCode,
+  nodeKindLabel,
+  shortenPath,
+  toolBadge,
+} from "../lib/format";
 import { SPRING_SNAPPY } from "../lib/motion";
 import { formatError } from "../lib/utils";
-import type { CreateNodePayload, Edge, EdgeKind, Node, NodeKind } from "../types";
+import type { CreateNodePayload, Edge, EdgeKind, Node, NodeKind, SessionView } from "../types";
+import type { SettingsTab } from "./SettingsSheet";
 
 interface ReasoningTreeViewProps {
   workspaceId: string | null;
@@ -24,6 +34,11 @@ interface ReasoningTreeViewProps {
   nodes: Node[];
   globalRedlines: Node[];
   edges: Edge[];
+  activeSession: SessionView | null;
+  backfilling: boolean;
+  backfillBusyLabel?: string;
+  distillerConfigured: boolean;
+  distillerStatusLabel: string;
   onAccept: (nodeId: string) => Promise<void>;
   onRequestReject: (node: Node) => void;
   onFocusBrief: (nodeId: string) => void;
@@ -32,6 +47,8 @@ interface ReasoningTreeViewProps {
     payload: CreateNodePayload,
     edgeLink?: { targetId: string; kind: EdgeKind },
   ) => Promise<void>;
+  onBackfillSession: () => Promise<void> | void;
+  onOpenSettings: (tab: SettingsTab) => void;
 }
 
 const KIND_ORDER: Record<NodeKind, number> = {
@@ -105,11 +122,18 @@ export function ReasoningTreeView({
   nodes,
   globalRedlines,
   edges,
+  activeSession,
+  backfilling,
+  backfillBusyLabel,
+  distillerConfigured,
+  distillerStatusLabel,
   onAccept,
   onRequestReject,
   onFocusBrief,
   onDelete,
   onCreateNode,
+  onBackfillSession,
+  onOpenSettings,
 }: ReasoningTreeViewProps) {
   const [redlinesOpen, setRedlinesOpen] = useState(true);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
@@ -205,12 +229,15 @@ export function ReasoningTreeView({
     return items;
   }, [edges, globalRedlineIds, nodes]);
 
-  // Reset composer link selection on topic switch and keep `linkTargetId` valid when nodes change
+  // Reset composer link selection on topic switch, close composer when workspace/topic is missing
   useEffect(() => {
     setLinkKind("none");
     setLinkTargetId("");
     setCreateError(null);
-  }, [topicId]);
+    if (!workspaceId || !topicId) {
+      setComposerOpen(false);
+    }
+  }, [topicId, workspaceId]);
 
   useEffect(() => {
     if (linkKind === "none") return;
@@ -557,13 +584,146 @@ export function ReasoningTreeView({
 
       {/* Main Hairline Reasoning Tree */}
       <section className="flex-1 py-1.5">
-        {treeRoots.length === 0 ? (
-          <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
-            <p className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
-              当前议题暂无推理节点
+        {nodes.length === 0 ? (
+          <div className="flex h-full items-center justify-center px-4 py-8">
+            <div className="flex w-full max-w-[316px] flex-col rounded-lg border border-black/[0.08] p-4 dark:border-white/[0.10]">
+              <div className="flex items-center gap-2 text-[12.5px] font-medium tracking-tight text-[#111113] dark:text-[#F5F5F7]">
+                <GitBranchPlus className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.25} />
+                <span>
+                  {!workspaceId
+                    ? "尚未绑定项目工作区"
+                    : !topicId
+                      ? "当前工作区暂无活跃议题"
+                      : "当前议题暂无推理节点"}
+                </span>
+              </div>
+
+              {!workspaceId ? (
+                <>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                    请先在左上角绑定一个项目目录，随后即可监听本地编码会话或一键提炼推理图谱。
+                  </p>
+                  <div className="mt-3.5 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onOpenSettings("integrations")}
+                      className="flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-black/[0.10] px-2.5 text-[11px] font-medium text-neutral-700 transition-colors hover:bg-black/[0.04] hover:text-neutral-950 dark:border-white/[0.12] dark:text-neutral-300 dark:hover:bg-white/[0.05] dark:hover:text-neutral-100"
+                    >
+                      <SlidersHorizontal className="h-3 w-3" strokeWidth={1.25} />
+                      <span>前往接入设置</span>
+                    </button>
+                  </div>
+                </>
+              ) : activeSession ? (
+                <>
+                  <div className="mt-2 flex min-w-0 items-center gap-1.5 font-mono text-[10px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                    <span className="shrink-0 whitespace-nowrap rounded border border-black/[0.09] px-1 py-[0.5px] font-medium text-neutral-600 dark:border-white/[0.11] dark:text-neutral-300">
+                      {toolBadge(activeSession.tool)}
+                    </span>
+                    <span className="shrink-0 whitespace-nowrap">
+                      {formatCompactTokens(activeSession.input_tokens)} tok
+                    </span>
+                    <span className="shrink-0">·</span>
+                    <span className="min-w-0 flex-1 truncate" title={activeSession.log_path}>
+                      {shortenPath(activeSession.log_path)}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                    {topicId
+                      ? "一键从当前活跃会话历史中增量提炼目标、前提与否决记录，或直接手动录入节点。"
+                      : "可直接一键提炼当前活跃会话（自动新建活跃议题），或在顶部议题菜单中手动新建议题。"}
+                  </p>
+
+                  <div className="mt-3.5 flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      disabled={backfilling}
+                      onClick={() => void onBackfillSession()}
+                      className="flex h-8 w-full items-center justify-center gap-1.5 rounded-md bg-neutral-900 px-3 text-[11.5px] font-medium text-white transition-all hover:bg-neutral-800 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-neutral-200"
+                    >
+                      {backfilling ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" strokeWidth={1.25} />
+                      ) : (
+                        <GitBranchPlus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.25} />
+                      )}
+                      <span className="truncate">
+                        {backfilling
+                          ? (backfillBusyLabel ?? "正在提炼当前会话…")
+                          : "提炼当前活跃会话"}
+                      </span>
+                    </button>
+
+                    {topicId && (
+                      <button
+                        type="button"
+                        onClick={() => setComposerOpen(true)}
+                        className="flex h-7 w-full items-center justify-center gap-1 rounded-md border border-black/[0.10] px-2.5 text-[11px] font-medium text-neutral-700 transition-colors hover:bg-black/[0.04] hover:text-neutral-950 dark:border-white/[0.12] dark:text-neutral-300 dark:hover:bg-white/[0.05] dark:hover:text-neutral-100"
+                      >
+                        <Plus className="h-3 w-3" strokeWidth={1.25} />
+                        <span>手动添加节点</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {!distillerConfigured && (
+                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-black/[0.07] pt-2.5 dark:border-white/[0.08]">
+                      <span className="flex min-w-0 items-center gap-1.5 font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
+                        <span className="h-[5px] w-[5px] shrink-0 rounded-full bg-amber-600 dark:bg-amber-400" />
+                        <span className="truncate">{distillerStatusLabel}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onOpenSettings("distiller")}
+                        className="inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium text-neutral-700 underline decoration-black/25 underline-offset-2 transition-colors hover:text-neutral-950 dark:text-neutral-300 dark:decoration-white/25 dark:hover:text-white"
+                      >
+                        <SlidersHorizontal className="h-2.5 w-2.5" strokeWidth={1.25} />
+                        <span>配置 CLI 提炼</span>
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                    {topicId
+                      ? "在 Antigravity、Codex 或 Claude Code 中发送对话后，Graft 将自动监听并提炼推理节点；也可先手动录入或完成本地工具接入。"
+                      : "请在顶部议题菜单中新建一个活跃议题，或在 Antigravity、Codex、Claude Code 中发送对话以自动建图。"}
+                  </p>
+
+                  <div className="mt-3.5 flex items-center gap-1.5">
+                    {topicId && (
+                      <button
+                        type="button"
+                        onClick={() => setComposerOpen(true)}
+                        className="flex h-7 flex-1 items-center justify-center gap-1 rounded-md bg-neutral-900 px-2.5 text-[11px] font-medium text-white transition-all hover:bg-neutral-800 active:scale-[0.98] dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-neutral-200"
+                      >
+                        <Plus className="h-3 w-3" strokeWidth={1.25} />
+                        <span>手动添加节点</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => onOpenSettings("integrations")}
+                      className={`flex h-7 items-center justify-center gap-1 rounded-md border border-black/[0.10] px-2.5 text-[11px] font-medium text-neutral-700 transition-colors hover:bg-black/[0.04] hover:text-neutral-950 dark:border-white/[0.12] dark:text-neutral-300 dark:hover:bg-white/[0.05] dark:hover:text-neutral-100 ${
+                        topicId ? "" : "flex-1"
+                      }`}
+                    >
+                      <SlidersHorizontal className="h-3 w-3" strokeWidth={1.25} />
+                      <span>前往接入设置</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        ) : treeRoots.length === 0 ? (
+          <div className="flex flex-col items-center justify-center px-6 py-10 text-center">
+            <p className="text-[11.5px] font-medium text-neutral-600 dark:text-neutral-300">
+              当前议题的约束均已归入上方全局红线池
             </p>
             <p className="mt-1 text-[11px] text-neutral-400 dark:text-neutral-500">
-              通过 MCP / 后台日志自动入图，或在下方手动添加目标、前提或方案。
+              可在下方继续添加目标、前提或方案节点。
             </p>
           </div>
         ) : (
