@@ -1,0 +1,156 @@
+import type { NodeKind, NodeStatus, SessionView, ToolKind } from "../types";
+
+export interface CompactTokenParts {
+  value: number;
+  suffix: string;
+  fractionDigits: number;
+}
+
+/**
+ * Splits a raw token count into a NumberFlow-friendly numeric value + compact suffix.
+ * When `forceK` is true (e.g. during the lossless handoff roll `128.4k -> 1.4k`),
+ * keeps the `k` suffix consistent so mechanical digits roll smoothly without unit jumps.
+ */
+export function toCompactTokenParts(tokens: number, forceK = false): CompactTokenParts {
+  const safe = Number.isFinite(tokens) && tokens > 0 ? tokens : 0;
+  if (forceK || safe >= 1_000) {
+    return {
+      value: Math.round((safe / 1_000) * 10) / 10,
+      suffix: "k",
+      fractionDigits: 1,
+    };
+  }
+  return {
+    value: Math.round(safe),
+    suffix: "",
+    fractionDigits: 0,
+  };
+}
+
+export function formatCompactTokens(tokens: number): string {
+  const safe = Number.isFinite(tokens) && tokens > 0 ? tokens : 0;
+  if (safe >= 1_000_000) {
+    return `${(safe / 1_000_000).toFixed(2)}m`;
+  }
+  if (safe >= 1_000) {
+    return `${(safe / 1_000).toFixed(1)}k`;
+  }
+  return `${Math.round(safe)}`;
+}
+
+export function toolBadge(tool: ToolKind): string {
+  switch (tool) {
+    case "antigravity":
+      return "AGY";
+    case "codex":
+      return "CDX";
+    case "claude":
+      return "CLD";
+    case "human":
+      return "HUM";
+  }
+}
+
+export function toolLabel(tool: ToolKind): string {
+  switch (tool) {
+    case "antigravity":
+      return "Antigravity";
+    case "codex":
+      return "Codex";
+    case "claude":
+      return "Claude Code";
+    case "human":
+      return "Human";
+  }
+}
+
+export function nodeKindCode(kind: NodeKind): string {
+  switch (kind) {
+    case "goal":
+      return "GOAL";
+    case "premise":
+      return "PREM";
+    case "proposal":
+      return "PROP";
+    case "red_line":
+      return "RED";
+    case "gap":
+      return "GAP";
+  }
+}
+
+export function nodeKindLabel(kind: NodeKind): string {
+  switch (kind) {
+    case "goal":
+      return "目标";
+    case "premise":
+      return "前提";
+    case "proposal":
+      return "方案";
+    case "red_line":
+      return "红线";
+    case "gap":
+      return "缺口";
+  }
+}
+
+export function nodeStatusLabel(status: NodeStatus): string {
+  switch (status) {
+    case "proposed":
+      return "待裁决";
+    case "accepted":
+      return "已采纳";
+    case "rejected":
+      return "已否决";
+    case "stale":
+      return "上游已变更";
+    case "superseded":
+      return "已替代";
+    case "completed":
+      return "已完成";
+  }
+}
+
+/**
+ * Selects the highest-priority live session for the active workspace (or globally if none
+ * match workspace yet), prioritizing active sessions and highest usage ratio.
+ */
+export function selectPrimarySession(
+  sessions: SessionView[],
+  activeWorkspaceId: string | null,
+): SessionView | null {
+  if (sessions.length === 0) return null;
+  const scoped = activeWorkspaceId
+    ? sessions.filter((s) => s.workspace_id === activeWorkspaceId)
+    : sessions;
+  const pool = scoped.length > 0 ? scoped : sessions;
+
+  const active = pool.filter((s) => s.is_active);
+  const candidates = active.length > 0 ? active : pool;
+
+  return [...candidates].sort((a, b) => {
+    if (b.last_event_at !== a.last_event_at) {
+      return b.last_event_at.localeCompare(a.last_event_at);
+    }
+    return b.input_tokens - a.input_tokens;
+  })[0];
+}
+
+export function shortenPath(fullPath: string): string {
+  const parts = fullPath.split("/").filter(Boolean);
+  if (parts.length <= 2) return fullPath;
+  return `…/${parts.slice(-2).join("/")}`;
+}
+
+/**
+ * Computes whether a session currently breaches the live `bloatThreshold`,
+ * avoiding stale `SessionView.status === "bloated"` after settings edits.
+ */
+export function isSessionBloated(
+  session: SessionView | null | undefined,
+  bloatThreshold: number,
+): boolean {
+  if (!session || session.context_limit <= 0) return false;
+  const threshold = Number.isFinite(bloatThreshold) && bloatThreshold > 0 ? bloatThreshold : 0.45;
+  return session.usage_ratio >= threshold;
+}

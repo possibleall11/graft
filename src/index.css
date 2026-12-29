@@ -2,11 +2,205 @@
 
 :root {
   color-scheme: light dark;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+
+  --graft-ink: #111113;
+  --graft-ink-secondary: #52525b;
+  --graft-ink-muted: #8e8e93;
+  --graft-border: rgba(0, 0, 0, 0.08);
+  --graft-border-strong: rgba(0, 0, 0, 0.14);
+  --graft-hover: rgba(0, 0, 0, 0.04);
+  --graft-active: rgba(0, 0, 0, 0.07);
+  --graft-surface-panel: rgba(250, 250, 251, 0.56);
+  --graft-surface-elevated: rgba(255, 255, 255, 0.88);
+  --graft-surface-browser: #f5f5f7;
+  --graft-crimson: #9f1239;
+  --graft-amber: #b45309;
+  --graft-dot: rgba(0, 0, 0, 0.14);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --graft-ink: #f5f5f7;
+    --graft-ink-secondary: #a1a1aa;
+    --graft-ink-muted: #6e6e73;
+    --graft-border: rgba(255, 255, 255, 0.1);
+    --graft-border-strong: rgba(255, 255, 255, 0.16);
+    --graft-hover: rgba(255, 255, 255, 0.05);
+    --graft-active: rgba(255, 255, 255, 0.09);
+    --graft-surface-panel: rgba(20, 20, 23, 0.56);
+    --graft-surface-elevated: rgba(26, 26, 30, 0.9);
+    --graft-surface-browser: #111113;
+    --graft-crimson: #fb7185;
+    --graft-amber: #f59e0b;
+    --graft-dot: rgba(255, 255, 255, 0.14);
+  }
+}
+
+* {
+  box-sizing: border-box;
 }
 
 html,
 body,
 #root {
   height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
   background: transparent;
+  font-family: var(--font-sans);
+  color: var(--graft-ink);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Native macOS 27 NSGlassEffectView breathes cleanly in Tauri runtime;
+   standalone browser preview renders a crisp neutral surface for inspection. */
+.graft-main-surface {
+  background: var(--graft-surface-panel);
+}
+
+html[data-runtime="browser"] .graft-main-surface {
+  background: var(--graft-surface-browser);
+}
+
+.graft-elevated-surface {
+  background: var(--graft-surface-elevated);
+  backdrop-filter: blur(20px) saturate(1.2);
+  -webkit-backdrop-filter: blur(20px) saturate(1.2);
+}
+
+.font-mono,
+code,
+pre,
+kbd {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Whisper-thin macOS scrollbars */
+.graft-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.graft-scroll:hover {
+  scrollbar-color: var(--graft-border-strong) transparent;
+}
+
+.graft-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.graft-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.graft-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 9999px;
+}
+
+.graft-scroll:hover::-webkit-scrollbar-thumb {
+  background: var(--graft-border-strong);
+}
+
+/* Precision hairline range slider */
+input[type="range"].graft-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 2px;
+  border-radius: 9999px;
+  background: var(--graft-border-strong);
+  outline: none;
+}
+
+input[type="range"].graft-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: var(--graft-ink);
+  border: 1.5px solid var(--graft-surface-elevated);
+  cursor: pointer;
+  transition: transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+input[type="range"].graft-slider::-webkit-slider-thumb:active {
+  transform: scale(0.92);
+}
+
+input[type="range"].graft-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: var(--graft-ink);
+  border: 1.5px solid var(--graft-surface-elevated);
+  cursor: pointer;
+}
+
+/* Strip React Flow default chrome for engineering-blueprint minimalism */
+.react-flow.graft-dag-flow {
+  background: transparent;
+}
+
+.react-flow.graft-dag-flow .react-flow__node {
+  border: none;
+  background: transparent;
+  padding: 0;
+  box-shadow: none;
+}
+
+.react-flow.graft-dag-flow .react-flow__handle {
+  width: 5px;
+  height: 5px;
+  min-width: 5px;
+  min-height: 5px;
+  border: 1px solid var(--graft-border-strong);
+  background: var(--graft-surface-elevated);
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.react-flow.graft-dag-flow .react-flow__node:hover .react-flow__handle {
+  opacity: 1;
+}
+
+.react-flow.graft-dag-flow .react-flow__attribution {
+  display: none;
+}
+
+.react-flow.graft-dag-flow .react-flow__controls {
+  box-shadow: none;
+  border: 1px solid var(--graft-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--graft-surface-elevated);
+  backdrop-filter: blur(12px);
+}
+
+.react-flow.graft-dag-flow .react-flow__controls-button {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-bottom: 1px solid var(--graft-border);
+  background: transparent;
+  color: var(--graft-ink-secondary);
+  fill: currentColor;
+}
+
+.react-flow.graft-dag-flow .react-flow__controls-button:last-child {
+  border-bottom: none;
+}
+
+.react-flow.graft-dag-flow .react-flow__controls-button:hover {
+  background: var(--graft-hover);
+  color: var(--graft-ink);
 }
