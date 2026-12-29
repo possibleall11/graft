@@ -1,0 +1,3678 @@
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+use graft_core::{
+    AutoNodeInput, CreateNodeInput, EdgeKind, GraftStore, NodeKind, NodeStatus, VerdictBy,
+};
+use graft_watcher::{
+    apply_distill_delta, build_gemini_url, build_ollama_url, build_openai_url,
+    compute_session_status, is_transcript_file, load_session_meta, parse_distill_delta_json,
+    parse_transcript_incremental, parse_transcript_incremental_with_limit, strip_user_request_tags,
+    AgentSource, DebouncedDistiller, DistillAcceptanceOp, DistillBatch, DistillDelta,
+    DistillEdgeOp, DistillNodeOp, DistillRejectionOp, Distiller, DistillerConfig,
+    DistillerProvider, IncrementalCursor, SessionHealthStatus, SessionWatcher, TurnRecord,
+    TurnRole, WatchRoot, WatcherConfig, WatcherEvent, MAX_HTTP_RESPONSE_BYTES,
+};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+/// RAII temporary directory cleaned up automatically on drop.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("graft-watcher-{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn append_bytes(path: &Path, data: &[u8]) {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open for append");
+    file.write_all(data).expect("write bytes");
+    file.flush().expect("flush");
+}
+
+// =============================================================================
+// 1. Real-Format JSONL Parser Tests (Antigravity, Codex, Claude Code)
+// =============================================================================
+
+#[test]
+fn antigravity_real_format_parsing_tokens_tags_and_workspace_heuristic() {
+    let tmp = TempDir::new("ag-parser");
+
+    // Create a fake repo with `.git` so workspace path heuristic resolves to repo root.
+    let repo_root = tmp.path().join("demo-repo");
+    fs::create_dir_all(repo_root.join(".git")).expect("create .git");
+    fs::create_dir_all(repo_root.join("crates/core/src")).expect("create subdirs");
+    let cargo_file = repo_root.join("crates/core/src/lib.rs");
+    fs::write(&cargo_file, "// demo\n").expect("write dummy file");
+
+    let conv_id = "61d3cee5-41b8-4022-af48-15e8568b418f";
+    let logs_dir = tmp
+        .path()
+        .join("brain")
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_dir).expect("create logs dir");
+
+    let transcript = logs_dir.join("transcript.jsonl");
+    let full_transcript = logs_dir.join("transcript_full.jsonl");
+    assert!(is_transcript_file(AgentSource::Antigravity, &transcript));
+    assert!(!is_transcript_file(
+        AgentSource::Antigravity,
+        &full_transcript
+    ));
+
+    let escaped_tool_path = format!("\"{}\"", cargo_file.display());
+    let lines = [
+        json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-29T10:00:00Z",
+            "content": "System instructions"
+        }),
+        json!({
+            "step_index": 1,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-29T10:00:05Z",
+            "content": "<USER_REQUEST>\nImplement WAL persistence and never break human locks.\n</USER_REQUEST>"
+        }),
+        json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-29T10:00:10Z",
+            "model": "gemini-4-neon-xhigh",
+            "input_tokens": 14214,
+            "cache_read_tokens": 0,
+            "output_tokens": 612,
+            "thinking": "Inspecting workspace source layout first.",
+            "tool_calls": [
+                { "name": "read_file", "args": { "Path": escaped_tool_path } }
+            ]
+        }),
+        json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-29T10:00:25Z",
+            "model": "gemini-4-neon-xhigh",
+            "input_tokens": 2708,
+            "cache_read_tokens": 135420,
+            "output_tokens": 354,
+            "content": "I have added WAL mode and Human Authority Lock guards.",
+            "thinking": "Final verification succeeded."
+        }),
+    ];
+
+    let mut payload = String::new();
+    for line in &lines {
+        payload.push_str(&line.to_string());
+        payload.push('\n');
+    }
+    fs::write(&transcript, payload.as_bytes()).expect("write transcript");
+
+    let delta =
+        parse_transcript_incremental(AgentSource::Antigravity, &transcript, IncrementalCursor::default())
+            .expect("parse antigravity");
+
+    assert_eq!(delta.external_session_id.as_deref(), Some(conv_id));
+    assert_eq!(
+        delta.cwd.as_deref(),
+        Some(repo_root.to_string_lossy().as_ref())
+    );
+    assert_eq!(delta.model.as_deref(), Some("gemini-4-neon-xhigh"));
+    assert_eq!(delta.malformed_lines, 0);
+    assert_eq!(delta.partial_trailing_bytes, 0);
+    assert_eq!(delta.new_line_cursor, 4);
+    assert_eq!(delta.new_byte_offset, payload.len() as u64);
+
+    assert_eq!(delta.turns.len(), 3);
+    assert_eq!(delta.turns[0].role, TurnRole::User);
+    assert_eq!(
+        delta.turns[0].text,
+        "Implement WAL persistence and never break human locks."
+    );
+    assert_eq!(delta.turns[1].role, TurnRole::Assistant);
+    assert_eq!(
+        delta.turns[1].text,
+        "Inspecting workspace source layout first."
+    );
+    assert_eq!(delta.turns[2].role, TurnRole::Assistant);
+    assert_eq!(
+        delta.turns[2].text,
+        "I have added WAL mode and Human Authority Lock guards."
+    );
+    assert_eq!(
+        delta.turns[2].thinking.as_deref(),
+        Some("Final verification succeeded.")
+    );
+
+    // Exact effective input tokens = raw uncached (2708) + cache_read (135420) = 138128.
+    let tel = delta.latest_telemetry.expect("telemetry present");
+    assert_eq!(tel.input_tokens, 138_128);
+    assert_eq!(tel.uncached_input_tokens, 2_708);
+    assert_eq!(tel.cached_tokens, 135_420);
+    assert_eq!(tel.output_tokens, 354);
+    assert_eq!(tel.total_tokens, 138_482);
+
+    // Verify tag stripping handles both full and truncated wrappers cleanly.
+    assert_eq!(
+        strip_user_request_tags("<USER_REQUEST>\nHello world\n</USER_REQUEST>"),
+        "Hello world"
+    );
+    assert_eq!(strip_user_request_tags("<USER_REQUEST>\nTruncated"), "Truncated");
+    assert_eq!(strip_user_request_tags("Plain prompt"), "Plain prompt");
+}
+
+#[test]
+fn codex_real_format_parsing_meta_messages_and_token_count() {
+    let tmp = TempDir::new("codex-parser");
+    let dated_dir = tmp.path().join("2026/12/29");
+    fs::create_dir_all(&dated_dir).expect("create dated dir");
+    let log = dated_dir.join("rollout-2026-12-29T12-00-00-01a28263.jsonl");
+    assert!(is_transcript_file(AgentSource::Codex, &log));
+
+    let lines = [
+        json!({
+            "timestamp": "2026-12-29T12:00:00.000Z",
+            "ordinal": 0,
+            "type": "session_meta",
+            "payload": {
+                "session_id": "01a28263-42c5-7471-8ebf-e2462a62ef8a",
+                "id": "01a28263-42c5-7471-8ebf-e2462a62ef8a",
+                "cwd": "/workspace/graft-demo",
+                "base_instructions": {
+                    "provenance": { "type": "model", "model": "gpt-6.3-astra" }
+                }
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-29T12:00:01.000Z",
+            "ordinal": 1,
+            "type": "event_msg",
+            "payload": {
+                "type": "task_started",
+                "model_context_window": 258400
+            }
+        }),
+        // Developer message must be ignored for turn deltas.
+        json!({
+            "timestamp": "2026-12-29T12:00:02.000Z",
+            "ordinal": 2,
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "System policy prompt" }]
+            }
+        }),
+        // Harness boilerplate user blocks must be filtered cleanly.
+        json!({
+            "timestamp": "2026-12-29T12:00:03.000Z",
+            "ordinal": 3,
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "# AGENTS.md instructions\n<INSTRUCTIONS>rules</INSTRUCTIONS>" },
+                    { "type": "input_text", "text": "<environment_context>\n  <cwd>/workspace/graft-demo</cwd>\n</environment_context>" }
+                ]
+            }
+        }),
+        // Actual user message.
+        json!({
+            "timestamp": "2026-12-29T12:00:04.000Z",
+            "ordinal": 4,
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Keep tool_call and tool_output strictly paired." }]
+            }
+        }),
+        // Assistant message.
+        json!({
+            "timestamp": "2026-12-29T12:00:06.000Z",
+            "ordinal": 5,
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Understood, I will preserve paired tool calls during sawtooth folding." }]
+            }
+        }),
+        // Null info token_count event must be ignored cleanly.
+        json!({
+            "timestamp": "2026-12-29T12:00:07.000Z",
+            "ordinal": 6,
+            "type": "event_msg",
+            "payload": { "type": "token_count", "info": null }
+        }),
+        // Real token_count with last_token_usage.
+        json!({
+            "timestamp": "2026-12-29T12:00:08.000Z",
+            "ordinal": 7,
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 955584,
+                        "cached_input_tokens": 900607,
+                        "output_tokens": 14363,
+                        "total_tokens": 969947
+                    },
+                    "last_token_usage": {
+                        "input_tokens": 65991,
+                        "cached_input_tokens": 65636,
+                        "cache_write_input_tokens": 0,
+                        "output_tokens": 209,
+                        "total_tokens": 66200
+                    },
+                    "model_context_window": 258400
+                }
+            }
+        }),
+    ];
+
+    let mut content = String::new();
+    for l in &lines {
+        content.push_str(&l.to_string());
+        content.push('\n');
+    }
+    fs::write(&log, content.as_bytes()).expect("write codex rollout");
+
+    let delta =
+        parse_transcript_incremental(AgentSource::Codex, &log, IncrementalCursor::default())
+            .expect("parse codex");
+
+    assert_eq!(
+        delta.external_session_id.as_deref(),
+        Some("01a28263-42c5-7471-8ebf-e2462a62ef8a")
+    );
+    assert_eq!(delta.cwd.as_deref(), Some("/workspace/graft-demo"));
+    assert_eq!(delta.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(delta.turns.len(), 2);
+    assert_eq!(delta.turns[0].role, TurnRole::User);
+    assert_eq!(
+        delta.turns[0].text,
+        "Keep tool_call and tool_output strictly paired."
+    );
+    assert_eq!(delta.turns[1].role, TurnRole::Assistant);
+    assert!(delta.turns[1].text.contains("paired tool calls"));
+
+    let tel = delta.latest_telemetry.expect("codex telemetry");
+    assert_eq!(tel.input_tokens, 65_991);
+    assert_eq!(tel.cached_tokens, 65_636);
+    assert_eq!(tel.uncached_input_tokens, 355);
+    assert_eq!(tel.output_tokens, 209);
+    assert_eq!(tel.total_tokens, 66_200);
+    assert_eq!(tel.context_limit, Some(258_400));
+
+    // Verify a `token_count` event missing `last_token_usage` (only cumulative `total_token_usage`)
+    // MUST NOT overwrite current context telemetry with cumulative totals, while still capturing
+    // `model_context_window`.
+    let cumulative_only_line = json!({
+        "timestamp": "2026-12-29T12:00:10.000Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": null,
+                "total_token_usage": {
+                    "input_tokens": 999999,
+                    "cached_input_tokens": 800000,
+                    "output_tokens": 15000,
+                    "total_tokens": 1014999
+                },
+                "model_context_window": 400000
+            }
+        }
+    });
+    append_bytes(&log, format!("{cumulative_only_line}\n").as_bytes());
+    let delta2 = parse_transcript_incremental(
+        AgentSource::Codex,
+        &log,
+        IncrementalCursor {
+            byte_offset: delta.new_byte_offset,
+            line_cursor: delta.new_line_cursor,
+        },
+    )
+    .expect("parse codex cumulative-only event");
+    assert!(
+        delta2.latest_telemetry.is_none(),
+        "cumulative total_token_usage must never be treated as current context size"
+    );
+    assert_eq!(delta2.context_limit_hint, Some(400_000));
+}
+
+#[test]
+fn claude_code_real_format_parsing_string_blocks_and_usage() {
+    let tmp = TempDir::new("claude-parser");
+    let proj_dir = tmp.path().join("-workspace-demo");
+    fs::create_dir_all(&proj_dir).expect("create proj dir");
+    let log = proj_dir.join("51fbb8af-db7d-446f-a686-1813d43968e0.jsonl");
+    assert!(is_transcript_file(AgentSource::ClaudeCode, &log));
+
+    let lines = [
+        // Meta user line skipped for turns, still provides metadata.
+        json!({
+            "type": "user",
+            "isMeta": true,
+            "cwd": "/workspace/demo",
+            "sessionId": "51fbb8af-db7d-446f-a686-1813d43968e0",
+            "timestamp": "2026-12-29T05:24:39.759Z",
+            "message": { "role": "user", "content": "<local-command-caveat>ignored</local-command-caveat>" }
+        }),
+        // String content user turn.
+        json!({
+            "type": "user",
+            "isMeta": false,
+            "cwd": "/workspace/demo",
+            "sessionId": "51fbb8af-db7d-446f-a686-1813d43968e0",
+            "timestamp": "2026-12-29T05:25:00.000Z",
+            "message": { "role": "user", "content": "Avoid adding external Redis; keep storage in local SQLite." }
+        }),
+        // Assistant turn with thinking + text blocks and full Anthropic usage fields.
+        json!({
+            "type": "assistant",
+            "cwd": "/workspace/demo",
+            "sessionId": "51fbb8af-db7d-446f-a686-1813d43968e0",
+            "timestamp": "2026-12-29T05:25:05.000Z",
+            "message": {
+                "id": "msg_01",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [
+                    { "type": "thinking", "thinking": "SQLite WAL is strictly required." },
+                    { "type": "text", "text": "Confirmed: we will use local SQLite with FTS5 and zero Redis dependency." }
+                ],
+                "usage": {
+                    "input_tokens": 22093,
+                    "cache_read_input_tokens": 15000,
+                    "cache_creation_input_tokens": 3000,
+                    "output_tokens": 223
+                }
+            }
+        }),
+        // Tool result array user turn should be ignored for turn deltas.
+        json!({
+            "type": "user",
+            "cwd": "/workspace/demo",
+            "sessionId": "51fbb8af-db7d-446f-a686-1813d43968e0",
+            "timestamp": "2026-12-29T05:25:07.000Z",
+            "message": {
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "raw stdout" }]
+            }
+        }),
+        // Array text user turn should be captured.
+        json!({
+            "type": "user",
+            "cwd": "/workspace/demo",
+            "sessionId": "51fbb8af-db7d-446f-a686-1813d43968e0",
+            "timestamp": "2026-12-29T05:25:10.000Z",
+            "message": {
+                "role": "user",
+                "content": [{ "type": "text", "text": "Also add unit tests for CJK matching." }]
+            }
+        }),
+    ];
+
+    let mut content = String::new();
+    for l in &lines {
+        content.push_str(&l.to_string());
+        content.push('\n');
+    }
+    fs::write(&log, content.as_bytes()).expect("write claude log");
+
+    let delta =
+        parse_transcript_incremental(AgentSource::ClaudeCode, &log, IncrementalCursor::default())
+            .expect("parse claude");
+
+    assert_eq!(
+        delta.external_session_id.as_deref(),
+        Some("51fbb8af-db7d-446f-a686-1813d43968e0")
+    );
+    assert_eq!(delta.cwd.as_deref(), Some("/workspace/demo"));
+    assert_eq!(delta.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(delta.turns.len(), 3);
+    assert_eq!(delta.turns[0].role, TurnRole::User);
+    assert!(delta.turns[0].text.contains("local SQLite"));
+    assert_eq!(delta.turns[1].role, TurnRole::Assistant);
+    assert!(delta.turns[1].text.contains("FTS5"));
+    assert_eq!(
+        delta.turns[1].thinking.as_deref(),
+        Some("SQLite WAL is strictly required.")
+    );
+    assert_eq!(delta.turns[2].role, TurnRole::User);
+    assert_eq!(delta.turns[2].text, "Also add unit tests for CJK matching.");
+
+    let tel = delta.latest_telemetry.expect("claude telemetry");
+    // Exact input_tokens = input (22093) + cache_read (15000) + cache_creation (3000) = 40093.
+    assert_eq!(tel.input_tokens, 40_093);
+    assert_eq!(tel.uncached_input_tokens, 22_093);
+    assert_eq!(tel.cached_tokens, 15_000);
+    assert_eq!(tel.cache_creation_tokens, 3_000);
+    assert_eq!(tel.output_tokens, 223);
+    assert_eq!(tel.total_tokens, 40_316);
+}
+
+#[test]
+fn partial_trailing_line_malformed_lines_and_truncation_reset() {
+    let tmp = TempDir::new("edge-cases");
+    let log = tmp.path().join("transcript.jsonl");
+
+    let line1 =
+        r#"{"type":"USER_INPUT","content":"<USER_REQUEST>First turn</USER_REQUEST>","created_at":"2026-12-29T01:00:00Z"}"#;
+    let bad_json = "{this is broken json";
+    let line2 = r#"{"type":"PLANNER_RESPONSE","content":"First reply","input_tokens":1000,"cache_read_tokens":500,"output_tokens":50,"model":"gemini-4"}"#;
+    let partial_prefix = r#"{"type":"PLANNER_RESPONSE","content":"In-flight "#;
+
+    // Write valid line 1, malformed JSON line, invalid UTF-8 line, valid line 2, and partial line 3 (NO trailing `\n`).
+    let mut initial_bytes = Vec::new();
+    initial_bytes.extend_from_slice(line1.as_bytes());
+    initial_bytes.push(b'\n');
+    initial_bytes.extend_from_slice(bad_json.as_bytes());
+    initial_bytes.push(b'\n');
+    initial_bytes.extend_from_slice(&[0xff, 0xfe, b'{', b'\n']);
+    initial_bytes.extend_from_slice(line2.as_bytes());
+    initial_bytes.push(b'\n');
+    let expected_cursor_after_complete = initial_bytes.len() as u64;
+    initial_bytes.extend_from_slice(partial_prefix.as_bytes());
+
+    fs::write(&log, &initial_bytes).expect("write initial bytes");
+
+    let d1 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &log,
+        IncrementalCursor::default(),
+    )
+    .expect("parse d1");
+
+    assert!(!d1.was_truncated);
+    assert_eq!(d1.malformed_lines, 2);
+    assert_eq!(d1.turns.len(), 2);
+    assert_eq!(d1.turns[0].text, "First turn");
+    assert_eq!(d1.turns[1].text, "First reply");
+    assert_eq!(d1.new_line_cursor, 4);
+    assert_eq!(d1.new_byte_offset, expected_cursor_after_complete);
+    assert_eq!(d1.partial_trailing_bytes, partial_prefix.len());
+    assert_eq!(d1.latest_telemetry.as_ref().unwrap().input_tokens, 1_500);
+
+    // Finish writing partial line 3 with trailing `\n`.
+    let partial_suffix =
+        r#"completed","input_tokens":200,"cache_read_tokens":1800,"output_tokens":80}"#;
+    append_bytes(&log, format!("{partial_suffix}\n").as_bytes());
+
+    let d2 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &log,
+        IncrementalCursor {
+            byte_offset: d1.new_byte_offset,
+            line_cursor: d1.new_line_cursor,
+        },
+    )
+    .expect("parse d2");
+
+    assert!(!d2.was_truncated);
+    assert_eq!(d2.malformed_lines, 0);
+    assert_eq!(d2.partial_trailing_bytes, 0);
+    assert_eq!(d2.turns.len(), 1);
+    assert_eq!(d2.turns[0].text, "In-flight completed");
+    assert_eq!(d2.new_line_cursor, 5);
+    assert_eq!(d2.latest_telemetry.as_ref().unwrap().input_tokens, 2_000);
+
+    // Simulate log rotation / truncation (file shorter than previous byte_offset).
+    let fresh_line =
+        r#"{"type":"PLANNER_RESPONSE","content":"Rotated fresh","input_tokens":300,"cache_read_tokens":0,"output_tokens":25}"#;
+    fs::write(&log, format!("{fresh_line}\n").as_bytes()).expect("truncate and write fresh");
+
+    let d3 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &log,
+        IncrementalCursor {
+            byte_offset: d2.new_byte_offset,
+            line_cursor: d2.new_line_cursor,
+        },
+    )
+    .expect("parse d3 after truncation");
+
+    assert!(d3.was_truncated);
+    assert_eq!(d3.new_line_cursor, 1);
+    assert_eq!(d3.new_byte_offset, (fresh_line.len() + 1) as u64);
+    assert_eq!(d3.turns.len(), 1);
+    assert_eq!(d3.turns[0].text, "Rotated fresh");
+    assert_eq!(d3.latest_telemetry.as_ref().unwrap().input_tokens, 300);
+}
+
+#[test]
+fn bloat_status_threshold_transitions() {
+    assert_eq!(
+        compute_session_status(89_999, 200_000, 0.45),
+        SessionHealthStatus::Active
+    );
+    assert_eq!(
+        compute_session_status(90_000, 200_000, 0.45),
+        SessionHealthStatus::Bloated
+    );
+    assert_eq!(
+        compute_session_status(130_000, 200_000, 0.45),
+        SessionHealthStatus::Bloated
+    );
+    assert_eq!(
+        compute_session_status(100_000, 0, 0.45),
+        SessionHealthStatus::Active
+    );
+    assert_eq!(
+        compute_session_status(100_000, 200_000, 0.60),
+        SessionHealthStatus::Active
+    );
+    assert_eq!(
+        compute_session_status(120_000, 200_000, 0.60),
+        SessionHealthStatus::Bloated
+    );
+}
+
+// =============================================================================
+// 2. End-to-End `notify` Watcher + Persistence Tests
+// =============================================================================
+
+#[tokio::test]
+async fn notify_watcher_incremental_turns_persistence_and_nonexistent_roots() {
+    let tmp = TempDir::new("notify-e2e");
+    let codex_root = tmp.path().join("codex-sessions");
+    fs::create_dir_all(&codex_root).expect("create codex root");
+
+    let missing_root = tmp.path().join("does-not-exist-yet");
+    let workspace_dir = tmp.path().join("my-project");
+    fs::create_dir_all(&workspace_dir).expect("create workspace dir");
+
+    let store = Arc::new(Mutex::new(
+        GraftStore::open_in_memory().expect("open in-memory store"),
+    ));
+
+    let config = WatcherConfig {
+        roots: vec![
+            WatchRoot::new(AgentSource::Codex, &codex_root),
+            WatchRoot::new(AgentSource::ClaudeCode, &missing_root),
+        ],
+        bloat_threshold: 0.45,
+        fallback_scan_ms: 150,
+        scan_on_start: true,
+        initial_scan_max_age_secs: None,
+        distill_on_initial_scan: false,
+        auto_create_workspace: true,
+        ..WatcherConfig::default()
+    };
+
+    let watcher =
+        SessionWatcher::start_with_store(Arc::clone(&store), config).expect("start watcher");
+    let mut rx = watcher.subscribe();
+
+    // Give the watcher task a moment to enter its event loop.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Create a newly dated subdirectory `2026/12/29` and write initial rollout lines.
+    let dated_dir = codex_root.join("2026/12/29");
+    fs::create_dir_all(&dated_dir).expect("create dated dir");
+    let rollout_path = dated_dir.join("rollout-2026-12-29T15-00-00-live.jsonl");
+
+    let turn1_lines = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "timestamp": "2026-12-29T15:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "session_id": "live-session-1",
+                "cwd": workspace_dir.to_string_lossy()
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-29T15:00:01Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Build deterministic brief compiler." }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-29T15:00:02Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {
+                        "input_tokens": 50000,
+                        "cached_input_tokens": 30000,
+                        "output_tokens": 420,
+                        "total_tokens": 50420
+                    },
+                    "model_context_window": 200000
+                }
+            }
+        })
+    );
+    fs::write(&rollout_path, turn1_lines.as_bytes()).expect("write turn 1");
+
+    // Wait for SessionUpdated with 50,000 input tokens (Active).
+    let snap1 = wait_for_session_update(&mut rx, Duration::from_secs(5), |s| {
+        s.last_input_tokens == 50_000
+    })
+    .await
+    .expect("receive first SessionUpdated");
+
+    assert_eq!(snap1.external_session_id.as_deref(), Some("live-session-1"));
+    assert_eq!(snap1.last_input_tokens, 50_000);
+    assert_eq!(snap1.last_output_tokens, 420);
+    assert_eq!(snap1.context_limit, 200_000);
+    assert_eq!(snap1.status, SessionHealthStatus::Active);
+    assert_eq!(snap1.cursor_offset, turn1_lines.len() as u64);
+    assert!(snap1.workspace_id.is_some());
+    assert!(snap1.topic_id.is_some());
+
+    // Verify exact persistence inside GraftStore.
+    {
+        let guard = store.lock().expect("lock store");
+        let persisted = guard
+            .get_session_by_log_path(&snap1.log_path)
+            .expect("query session")
+            .expect("session row exists");
+        assert_eq!(persisted.byte_offset, turn1_lines.len() as i64);
+        assert_eq!(persisted.input_tokens, 50_000);
+        assert_eq!(persisted.output_tokens, 420);
+        assert_eq!(persisted.cached_tokens, 30_000);
+        let meta = load_session_meta(&guard, &persisted.id)
+            .expect("load meta")
+            .expect("meta exists");
+        assert_eq!(meta.context_limit, 200_000);
+        assert_eq!(meta.status, SessionHealthStatus::Active);
+    }
+
+    // Append an incomplete partial trailing line (must NOT advance cursor yet).
+    let turn2_json = json!({
+        "timestamp": "2026-12-29T15:01:00Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": 100000,
+                    "cached_input_tokens": 82000,
+                    "output_tokens": 950,
+                    "total_tokens": 100950
+                },
+                "model_context_window": 200000
+            }
+        }
+    })
+    .to_string();
+    let split_at = turn2_json.len() / 2;
+    append_bytes(&rollout_path, &turn2_json.as_bytes()[..split_at]);
+    tokio::time::sleep(Duration::from_millis(220)).await;
+
+    // Cursor in DB must still equal `turn1_lines.len()` while line 2 is half-written.
+    {
+        let guard = store.lock().expect("lock store");
+        let persisted = guard
+            .get_session_by_log_path(&snap1.log_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.byte_offset, turn1_lines.len() as i64);
+        assert_eq!(persisted.input_tokens, 50_000);
+    }
+
+    // Complete line 2 with trailing `\n` -> crosses 0.45 threshold (100k / 200k = 0.50 -> Bloated!).
+    append_bytes(
+        &rollout_path,
+        format!("{}\n", &turn2_json[split_at..]).as_bytes(),
+    );
+
+    let snap2 = wait_for_session_update(&mut rx, Duration::from_secs(5), |s| {
+        s.last_input_tokens == 100_000
+    })
+    .await
+    .expect("receive second SessionUpdated");
+
+    let expected_total_len = (turn1_lines.len() + turn2_json.len() + 1) as u64;
+    assert_eq!(snap2.cursor_offset, expected_total_len);
+    assert_eq!(snap2.last_input_tokens, 100_000);
+    assert_eq!(snap2.last_output_tokens, 950);
+    assert_eq!(snap2.status, SessionHealthStatus::Bloated);
+
+    {
+        let guard = store.lock().expect("lock store");
+        let persisted = guard
+            .get_session_by_log_path(&snap2.log_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.byte_offset, expected_total_len as i64);
+        assert_eq!(persisted.input_tokens, 100_000);
+        assert_eq!(persisted.output_tokens, 950);
+        let meta = load_session_meta(&guard, &persisted.id).unwrap().unwrap();
+        assert_eq!(meta.status, SessionHealthStatus::Bloated);
+    }
+
+    // Clean shutdown must finish promptly.
+    tokio::time::timeout(Duration::from_secs(3), watcher.shutdown())
+        .await
+        .expect("clean shutdown within timeout");
+}
+
+async fn wait_for_session_update<F>(
+    rx: &mut broadcast::Receiver<WatcherEvent>,
+    timeout: Duration,
+    predicate: F,
+) -> Option<graft_watcher::SessionSnapshot>
+where
+    F: Fn(&graft_watcher::SessionSnapshot) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let rem = deadline - now;
+        match tokio::time::timeout(rem, rx.recv()).await {
+            Ok(Ok(WatcherEvent::SessionUpdated(snap))) if predicate(&snap) => return Some(snap),
+            Ok(Ok(_)) => continue,
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) => return None,
+            Err(_) => return None,
+        }
+    }
+}
+
+// =============================================================================
+// 3. Mock HTTP Server Tests for Distiller (Providers, Debounce, Human Authority Lock)
+// =============================================================================
+
+#[derive(Clone)]
+struct MockServerState {
+    hits: Arc<AtomicUsize>,
+    last_bodies: Arc<Mutex<Vec<Value>>>,
+    last_headers: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    openai_reply: Arc<Mutex<String>>,
+    gemini_reply: Arc<Mutex<String>>,
+    ollama_reply: Arc<Mutex<String>>,
+    force_status: Arc<Mutex<Option<StatusCode>>>,
+}
+
+impl MockServerState {
+    fn new(default_delta_json: String) -> Self {
+        Self {
+            hits: Arc::new(AtomicUsize::new(0)),
+            last_bodies: Arc::new(Mutex::new(Vec::new())),
+            last_headers: Arc::new(Mutex::new(Vec::new())),
+            openai_reply: Arc::new(Mutex::new(default_delta_json.clone())),
+            gemini_reply: Arc::new(Mutex::new(default_delta_json.clone())),
+            ollama_reply: Arc::new(Mutex::new(default_delta_json)),
+            force_status: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+fn record_request(state: &MockServerState, headers: &HeaderMap, body: Value) {
+    state.hits.fetch_add(1, Ordering::SeqCst);
+    let mut hmap = HashMap::new();
+    for (k, v) in headers {
+        if let Ok(vs) = v.to_str() {
+            hmap.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+        }
+    }
+    state.last_headers.lock().unwrap().push(hmap);
+    state.last_bodies.lock().unwrap().push(body);
+}
+
+async fn handle_openai(
+    State(state): State<MockServerState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    record_request(&state, &headers, body);
+    if let Some(code) = *state.force_status.lock().unwrap() {
+        return (code, Json(json!({ "error": "forced failure" })));
+    }
+    let reply = state.openai_reply.lock().unwrap().clone();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": reply }
+            }]
+        })),
+    )
+}
+
+async fn handle_gemini(
+    State(state): State<MockServerState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    record_request(&state, &headers, body);
+    if let Some(code) = *state.force_status.lock().unwrap() {
+        return (code, Json(json!({ "error": "forced failure" })));
+    }
+    let reply = state.gemini_reply.lock().unwrap().clone();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{ "text": reply }]
+                }
+            }]
+        })),
+    )
+}
+
+async fn handle_ollama(
+    State(state): State<MockServerState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    record_request(&state, &headers, body);
+    if let Some(code) = *state.force_status.lock().unwrap() {
+        return (code, Json(json!({ "error": "forced failure" })));
+    }
+    let reply = state.ollama_reply.lock().unwrap().clone();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "model": "qwen2.5:7b",
+            "message": { "role": "assistant", "content": reply },
+            "done": true
+        })),
+    )
+}
+
+async fn spawn_mock_llm_server(state: MockServerState) -> String {
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handle_openai))
+        .route("/v1beta/models/{model_action}", post(handle_gemini))
+        .route("/api/chat", post(handle_ollama))
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+fn sample_turn(role: TurnRole, text: &str, line: u64) -> TurnRecord {
+    TurnRecord {
+        role,
+        text: text.to_string(),
+        thinking: None,
+        timestamp: Some("2026-12-29T16:00:00Z".to_string()),
+        model: None,
+        line_number: line,
+    }
+}
+
+#[test]
+fn robust_json_extraction_handles_fences_and_prose() {
+    let fenced = "Sure! Here is the delta:\n```json\n{\n  \"nodes_to_upsert\": [\n    {\"kind\": \"goal\", \"title\": \"Ship watcher\", \"detail\": \"Fast tailing\"}\n  ],\n  \"rejections\": [],\n  \"acceptances\": [],\n  \"edges\": []\n}\n```\nHope this helps!";
+    let parsed = parse_distill_delta_json(fenced).expect("parse fenced JSON");
+    assert_eq!(parsed.nodes_to_upsert.len(), 1);
+    assert_eq!(parsed.nodes_to_upsert[0].kind, NodeKind::Goal);
+    assert_eq!(parsed.nodes_to_upsert[0].title, "Ship watcher");
+
+    let prose_wrapped = "Note {non-json hint} before {\"nodes_to_upsert\":[{\"kind\":\"gap\",\"title\":\"Brace } in string\"}],\"rejections\":[],\"acceptances\":[],\"edges\":[]} trailing text";
+    let parsed2 = parse_distill_delta_json(prose_wrapped).expect("parse prose wrapped");
+    assert_eq!(parsed2.nodes_to_upsert[0].title, "Brace } in string");
+
+    assert!(parse_distill_delta_json("not json at all").is_err());
+}
+
+#[tokio::test]
+async fn distiller_supports_openai_gemini_and_ollama_providers() {
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g.get_or_create_workspace("/workspace/provider-test", None).unwrap();
+        let topic = g.create_topic(&ws.id, "Provider Integration", "", true).unwrap();
+        (ws.id, topic.id)
+    };
+
+    // OpenAI reply wrapped in markdown code fence + temp_id edge resolution.
+    let openai_payload = format!(
+        "Here is the extracted reasoning delta:\n```json\n{}\n```",
+        json!({
+            "nodes_to_upsert": [
+                {
+                    "temp_id": "g1",
+                    "kind": "goal",
+                    "title": "Build cross-agent watcher",
+                    "detail": "Tail Antigravity, Codex, and Claude Code JSONL logs",
+                    "file_anchors": ["crates/graft-watcher/src/watcher.rs"],
+                    "confidence": 0.92
+                },
+                {
+                    "temp_id": "p1",
+                    "kind": "proposal",
+                    "title": "Use notify 9.0 plus fallback scan",
+                    "detail": "Handles newly created dated Codex subdirectories"
+                }
+            ],
+            "rejections": [],
+            "acceptances": [],
+            "edges": [
+                { "from_id": "p1", "to_id": "g1", "kind": "based_on" }
+            ]
+        })
+    );
+
+    let gemini_payload = json!({
+        "nodes_to_upsert": [
+            {
+                "kind": "premise",
+                "title": "Codex logs live under YYYY/MM/DD rollout files",
+                "detail": "Verified against local transcript schema"
+            }
+        ],
+        "rejections": [],
+        "acceptances": [],
+        "edges": []
+    })
+    .to_string();
+
+    let ollama_payload = json!({
+        "nodes_to_upsert": [
+            {
+                "kind": "gap",
+                "title": "Verify log rotation under concurrent appends",
+                "detail": "Ensure cursor resets cleanly to 0 on truncation"
+            }
+        ],
+        "rejections": [],
+        "acceptances": [],
+        "edges": []
+    })
+    .to_string();
+
+    let mock_state = MockServerState::new(openai_payload);
+    *mock_state.gemini_reply.lock().unwrap() = gemini_payload;
+    *mock_state.ollama_reply.lock().unwrap() = ollama_payload;
+    let base = spawn_mock_llm_server(mock_state.clone()).await;
+
+    let batch = DistillBatch {
+        session_key: "sess-providers".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: topic_id.clone(),
+        source: AgentSource::Codex,
+        log_path: PathBuf::from("/tmp/rollout.jsonl"),
+        external_session_id: Some("ext-1".to_string()),
+        turns: vec![
+            sample_turn(TurnRole::User, "Let's build the transcript watcher.", 1),
+            sample_turn(TurnRole::Assistant, "We will use notify 9.0 + fallback scan.", 2),
+        ],
+    };
+
+    // 1. OpenAI-compatible
+    let openai_distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::OpenAiCompatible,
+        base_url: format!("{base}/v1"),
+        api_key: Some("sk-test-openai".to_string()),
+        model: "gpt-4o-mini".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let stats_openai = openai_distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .unwrap()
+        .expect("openai stats");
+    assert_eq!(stats_openai.nodes_created, 2);
+    assert_eq!(stats_openai.edges_created, 1);
+
+    // 2. Gemini
+    let gemini_distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::Gemini,
+        base_url: format!("{base}/v1beta"),
+        api_key: Some("gem-test-key".to_string()),
+        model: "gemini-2.5-flash".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let stats_gemini = gemini_distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .unwrap()
+        .expect("gemini stats");
+    assert_eq!(stats_gemini.nodes_created, 1);
+
+    // 3. Ollama (no api_key required!)
+    let ollama_distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::Ollama,
+        base_url: base.clone(),
+        api_key: None,
+        model: "qwen2.5:7b".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let stats_ollama = ollama_distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .unwrap()
+        .expect("ollama stats");
+    assert_eq!(stats_ollama.nodes_created, 1);
+
+    // Verify auth headers & persisted nodes (all auto + unlocked!).
+    assert_eq!(mock_state.hits.load(Ordering::SeqCst), 3);
+    let headers = mock_state.last_headers.lock().unwrap();
+    assert_eq!(
+        headers[0].get("authorization").map(String::as_str),
+        Some("Bearer sk-test-openai")
+    );
+    assert_eq!(
+        headers[1].get("x-goog-api-key").map(String::as_str),
+        Some("gem-test-key")
+    );
+    assert!(!headers[2].contains_key("authorization"));
+
+    let g = store.lock().unwrap();
+    let nodes = g.list_nodes(&topic_id).unwrap();
+    assert_eq!(nodes.len(), 4);
+    for node in &nodes {
+        assert!(!node.human_locked, "auto-distilled nodes must never be human_locked");
+        assert_eq!(node.verdict_by, Some(VerdictBy::Auto));
+    }
+    let edges = g.list_edges(&topic_id).unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].kind, EdgeKind::BasedOn);
+}
+
+#[tokio::test]
+async fn distiller_degrades_gracefully_when_disabled_or_missing_cloud_key() {
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g.get_or_create_workspace("/workspace/disabled-test", None).unwrap();
+        let topic = g.create_topic(&ws.id, "Telemetry Only", "", true).unwrap();
+        (ws.id, topic.id)
+    };
+
+    let mock_state = MockServerState::new("{}".to_string());
+    let base = spawn_mock_llm_server(mock_state.clone()).await;
+
+    let batch = DistillBatch {
+        session_key: "sess-disabled".to_string(),
+        workspace_id: ws_id,
+        topic_id,
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/transcript.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "Check telemetry only mode", 1)],
+    };
+
+    // Case 1: Disabled
+    let d1 = Distiller::new(DistillerConfig {
+        enabled: false,
+        provider: DistillerProvider::OpenAiCompatible,
+        base_url: format!("{base}/v1"),
+        api_key: Some("sk-present".to_string()),
+        model: "gpt-4o-mini".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    assert!(!d1.is_active());
+    assert!(d1.distill_batch(Arc::clone(&store), &batch).await.unwrap().is_none());
+
+    // Case 2: OpenAI-compatible enabled without API key -> graceful telemetry-only mode
+    let d2 = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::OpenAiCompatible,
+        base_url: format!("{base}/v1"),
+        api_key: None,
+        model: "gpt-4o-mini".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    assert!(!d2.is_active());
+    assert!(d2.distill_batch(Arc::clone(&store), &batch).await.unwrap().is_none());
+
+    // Case 3: Gemini enabled with blank API key -> graceful telemetry-only mode
+    let d3 = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::Gemini,
+        base_url: format!("{base}/v1beta"),
+        api_key: Some("   ".to_string()),
+        model: "gemini-2.5-flash".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    assert!(!d3.is_active());
+    assert!(d3.distill_batch(Arc::clone(&store), &batch).await.unwrap().is_none());
+
+    // Zero HTTP requests must have hit the server.
+    assert_eq!(mock_state.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn distiller_debounce_coalescing_and_nonfatal_error_recovery() {
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g.get_or_create_workspace("/workspace/debounce-test", None).unwrap();
+        let topic = g.create_topic(&ws.id, "Debounce Test", "", true).unwrap();
+        (ws.id, topic.id)
+    };
+
+    let reply = json!({
+        "nodes_to_upsert": [
+            { "kind": "proposal", "title": "Coalesced proposal", "detail": "From debounced turns" }
+        ],
+        "rejections": [],
+        "acceptances": [],
+        "edges": []
+    })
+    .to_string();
+
+    let mock_state = MockServerState::new(reply);
+    let base = spawn_mock_llm_server(mock_state.clone()).await;
+
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let debounced = DebouncedDistiller::spawn(
+        DistillerConfig {
+            enabled: true,
+            provider: DistillerProvider::OpenAiCompatible,
+            base_url: format!("{base}/v1"),
+            api_key: Some("sk-debounce".to_string()),
+            model: "gpt-4o-mini".to_string(),
+            debounce_ms: 160,
+            max_delta_chars: 4_000,
+            max_turns_per_batch: 4,
+            ..DistillerConfig::default()
+        },
+        Arc::clone(&store),
+        events_tx,
+    )
+    .expect("spawn debounced distiller");
+
+    // Fire 5 rapid turns for the same session within ~80ms (< 160ms debounce window).
+    for i in 1..=5_u64 {
+        debounced.enqueue(DistillBatch {
+            session_key: "sess-burst".to_string(),
+            workspace_id: ws_id.clone(),
+            topic_id: topic_id.clone(),
+            source: AgentSource::Antigravity,
+            log_path: PathBuf::from("/tmp/burst/transcript.jsonl"),
+            external_session_id: Some("burst-conv".to_string()),
+            turns: vec![sample_turn(
+                TurnRole::Assistant,
+                &format!("Rapid tool step #{i}"),
+                i,
+            )],
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Wait for exactly ONE DistillCompleted event.
+    let completed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(WatcherEvent::DistillCompleted(ev)) = events_rx.recv().await {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("receive DistillCompleted");
+
+    assert_eq!(completed.stats.nodes_created, 1);
+    // Give a brief quiet period to confirm no duplicate second call fires.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        mock_state.hits.load(Ordering::SeqCst),
+        1,
+        "5 rapid turns within debounce window must coalesce into exactly 1 HTTP request"
+    );
+
+    // Verify prompt only contains the recent coalesced turns (max_turns_per_batch = 4 -> steps 2..=5).
+    {
+        let bodies = mock_state.last_bodies.lock().unwrap();
+        let user_msg = bodies[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(user_msg.contains("Rapid tool step #5"));
+        assert!(!user_msg.contains("Rapid tool step #1"));
+    }
+
+    // Force an HTTP 500 error and verify DistillError is emitted without crashing the worker.
+    *mock_state.force_status.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    debounced.enqueue(DistillBatch {
+        session_key: "sess-burst".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: topic_id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/burst/transcript.jsonl"),
+        external_session_id: Some("burst-conv".to_string()),
+        turns: vec![sample_turn(TurnRole::User, "Trigger transient 500", 6)],
+    });
+
+    let err_ev = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(WatcherEvent::DistillError(ev)) = events_rx.recv().await {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("receive DistillError");
+    assert!(err_ev.message.contains("500"));
+
+    // Clear forced error and verify worker recovers seamlessly on the next turn.
+    *mock_state.force_status.lock().unwrap() = None;
+    *mock_state.openai_reply.lock().unwrap() = json!({
+        "nodes_to_upsert": [
+            { "kind": "gap", "title": "Recovered after 500", "detail": "Worker stayed alive" }
+        ],
+        "rejections": [],
+        "acceptances": [],
+        "edges": []
+    })
+    .to_string();
+
+    debounced.enqueue(DistillBatch {
+        session_key: "sess-burst".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: topic_id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/burst/transcript.jsonl"),
+        external_session_id: Some("burst-conv".to_string()),
+        turns: vec![sample_turn(TurnRole::User, "Recover now", 7)],
+    });
+
+    let recovered = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(WatcherEvent::DistillCompleted(ev)) = events_rx.recv().await {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("receive recovered DistillCompleted");
+    assert_eq!(recovered.stats.nodes_created, 1);
+
+    debounced.shutdown().await;
+}
+
+#[tokio::test]
+async fn distiller_strictly_enforces_human_authority_lock() {
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+
+    // Seed workspace, topic, two human-locked nodes, and one unlocked auto node.
+    let (ws_id, topic_id, locked_accepted_id, locked_rejected_id, unlocked_auto_id) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/human-lock-test", None)
+            .unwrap();
+        let topic = g.create_topic(&ws.id, "Authority Lock", "", true).unwrap();
+
+        let mut n_locked_acc = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Premise,
+            "Use SQLite WAL mode",
+        );
+        n_locked_acc.detail = "Human verified local storage constraint".to_string();
+        n_locked_acc.status = NodeStatus::Accepted;
+        n_locked_acc.verdict_by = Some(VerdictBy::Human);
+        n_locked_acc.human_locked = true;
+        let locked_acc = g.create_node(n_locked_acc).unwrap();
+
+        let n_locked_rej = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Proposal,
+            "Deploy Redis sidecar",
+        );
+        let created_rej = g.create_node(n_locked_rej).unwrap();
+        g.reject_node(
+            &created_rej.id,
+            "Human vetoed: zero external daemons allowed",
+            VerdictBy::Human,
+            false,
+        )
+        .unwrap();
+
+        let auto_res = g
+            .upsert_auto_node(AutoNodeInput::new(
+                &ws.id,
+                &topic.id,
+                NodeKind::Proposal,
+                "Add fallback directory scanner",
+                "Initial auto draft",
+            ))
+            .unwrap();
+        let auto_id = match auto_res {
+            graft_core::AutoUpsertResult::Created { node, .. } => node.id,
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        (ws.id, topic.id, locked_acc.id, created_rej.id, auto_id)
+    };
+
+    // Hostile LLM output trying to overwrite/reject/accept human-locked nodes while also
+    // updating an unlocked auto node and creating a new gap linked to the locked premise.
+    let hostile_delta = json!({
+        "nodes_to_upsert": [
+            {
+                "id": locked_accepted_id,
+                "kind": "premise",
+                "title": "Use SQLite WAL mode",
+                "detail": "AUTO ATTEMPTED OVERWRITE BY ID",
+                "status": "rejected"
+            },
+            {
+                "kind": "premise",
+                "title": "Use SQLite WAL mode",
+                "detail": "AUTO ATTEMPTED OVERWRITE BY TITLE",
+                "status": "proposed"
+            },
+            {
+                "temp_id": "gap_new",
+                "kind": "gap",
+                "title": "Benchmark WAL under concurrent readers",
+                "detail": "Need stress verification"
+            }
+        ],
+        "rejections": [
+            {
+                "node_id": locked_accepted_id,
+                "reason": "Auto tried to reject human-locked premise",
+                "promote_global_redline": true
+            }
+        ],
+        "acceptances": [
+            {
+                "node_id": locked_rejected_id,
+                "reason": "Auto tried to resurrect human-rejected Redis proposal"
+            },
+            {
+                "node_id": unlocked_auto_id,
+                "reason": "Verified by integration test"
+            }
+        ],
+        "edges": [
+            {
+                "from_id": "gap_new",
+                "to_id": locked_accepted_id,
+                "kind": "blocks"
+            }
+        ]
+    })
+    .to_string();
+
+    let mock_state = MockServerState::new(hostile_delta);
+    let base = spawn_mock_llm_server(mock_state).await;
+
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::OpenAiCompatible,
+        base_url: format!("{base}/v1"),
+        api_key: Some("sk-lock-test".to_string()),
+        model: "gpt-4o-mini".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    let batch = DistillBatch {
+        session_key: "sess-lock".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: topic_id.clone(),
+        source: AgentSource::ClaudeCode,
+        log_path: PathBuf::from("/tmp/claude-lock.jsonl"),
+        external_session_id: Some("claude-1".to_string()),
+        turns: vec![sample_turn(
+            TurnRole::Assistant,
+            "Maybe we should reconsider Redis and drop WAL?",
+            10,
+        )],
+    };
+
+    let stats = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect("distill_batch must not error on human locks")
+        .expect("stats present");
+
+    // 4 blocked human-lock operations: 2 upserts + 1 rejection + 1 acceptance!
+    assert_eq!(stats.skipped_human_locked, 4);
+    assert_eq!(stats.nodes_created, 1);
+    assert_eq!(stats.nodes_accepted, 1);
+    assert_eq!(stats.nodes_rejected, 0);
+    assert_eq!(stats.edges_created, 1);
+    assert_eq!(stats.skipped_errors, 0);
+
+    // Assert every single human-locked node remained 100% untouched.
+    let g = store.lock().unwrap();
+
+    let locked_acc = g.get_node(&locked_accepted_id).unwrap();
+    assert!(locked_acc.human_locked);
+    assert_eq!(locked_acc.status, NodeStatus::Accepted);
+    assert_eq!(locked_acc.verdict_by, Some(VerdictBy::Human));
+    assert_eq!(locked_acc.detail, "Human verified local storage constraint");
+
+    let locked_rej = g.get_node(&locked_rejected_id).unwrap();
+    assert!(locked_rej.human_locked);
+    assert_eq!(locked_rej.status, NodeStatus::Rejected);
+    assert_eq!(locked_rej.verdict_by, Some(VerdictBy::Human));
+    assert_eq!(
+        locked_rej.verdict_reason.as_deref(),
+        Some("Human vetoed: zero external daemons allowed")
+    );
+
+    // Ensure no global red-line was sneaked in from the blocked auto rejection.
+    assert!(g.list_global_redlines(&ws_id).unwrap().is_empty());
+
+    // Unlocked auto node WAS updated cleanly with `VerdictBy::Auto` and remains unlocked.
+    let auto_node = g.get_node(&unlocked_auto_id).unwrap();
+    assert!(!auto_node.human_locked);
+    assert_eq!(auto_node.status, NodeStatus::Accepted);
+    assert_eq!(auto_node.verdict_by, Some(VerdictBy::Auto));
+
+    // New auto `Gap` node WAS created cleanly and linked via `Blocks` to `locked_accepted_id`.
+    let nodes = g.list_nodes(&topic_id).unwrap();
+    let gap = nodes
+        .iter()
+        .find(|n| n.title == "Benchmark WAL under concurrent readers")
+        .expect("new auto gap node created");
+    assert!(!gap.human_locked);
+    assert_eq!(gap.verdict_by, Some(VerdictBy::Auto));
+
+    let edges = g.list_edges(&topic_id).unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].from_id, gap.id);
+    assert_eq!(edges[0].to_id, locked_accepted_id);
+    assert_eq!(edges[0].kind, EdgeKind::Blocks);
+}
+
+#[tokio::test]
+async fn watcher_end_to_end_pipeline_with_debounced_distiller_restart_and_dynamic_root() {
+    let tmp = TempDir::new("full-pipeline");
+    // Root does NOT exist at startup; will be created dynamically afterwards!
+    let ag_brain_root = tmp.path().join("antigravity-brain");
+    let workspace_dir = tmp.path().join("pipeline-repo");
+    fs::create_dir_all(workspace_dir.join(".git")).expect("create fake .git");
+
+    let db_path = tmp.path().join("graft.db");
+    let (ws_id, topic_id, locked_node_id) = {
+        let store = GraftStore::open(&db_path).expect("open file store");
+        let ws = store
+            .get_or_create_workspace(&workspace_dir, Some("pipeline-repo"))
+            .unwrap();
+        let topic = store.create_topic(&ws.id, "Live Pipeline", "", true).unwrap();
+
+        let mut locked_in = CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::RedLine,
+            "Never modify existing Codex custom provider",
+        );
+        locked_in.status = NodeStatus::Accepted;
+        locked_in.verdict_by = Some(VerdictBy::Human);
+        locked_in.human_locked = true;
+        let locked = store.create_node(locked_in).unwrap();
+        (ws.id, topic.id, locked.id)
+    };
+
+    let mock_delta = json!({
+        "nodes_to_upsert": [
+            {
+                "id": locked_node_id,
+                "kind": "red_line",
+                "title": "Never modify existing Codex custom provider",
+                "detail": "HOSTILE OVERWRITE",
+                "status": "rejected"
+            },
+            {
+                "kind": "proposal",
+                "title": "Emit SessionUpdated events to Floating Micro-Pill",
+                "detail": "Push real-time token telemetry over broadcast channel"
+            }
+        ],
+        "rejections": [],
+        "acceptances": [],
+        "edges": []
+    })
+    .to_string();
+
+    let mock_state = MockServerState::new(mock_delta);
+    let base = spawn_mock_llm_server(mock_state.clone()).await;
+
+    let conv_id = "conv-e2e-pipeline";
+    let mut session_map = HashMap::new();
+    session_map.insert(conv_id.to_string(), workspace_dir.clone());
+
+    let watcher_cfg = WatcherConfig {
+        roots: vec![WatchRoot::new(AgentSource::Antigravity, &ag_brain_root)],
+        bloat_threshold: 0.45,
+        fallback_scan_ms: 120,
+        scan_on_start: true,
+        initial_scan_max_age_secs: None,
+        distill_on_initial_scan: false,
+        session_workspace_map: session_map,
+        distiller: DistillerConfig {
+            enabled: true,
+            provider: DistillerProvider::OpenAiCompatible,
+            base_url: format!("{base}/v1"),
+            api_key: Some("sk-e2e".to_string()),
+            model: "gpt-4o-mini".to_string(),
+            debounce_ms: 120,
+            ..DistillerConfig::default()
+        },
+        ..WatcherConfig::default()
+    };
+
+    let watcher =
+        SessionWatcher::start_with_db_path(&db_path, watcher_cfg.clone()).expect("start watcher");
+    let mut rx = watcher.subscribe();
+
+    // Create the previously-missing root directory + Antigravity transcript after startup.
+    let logs_dir = ag_brain_root
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_dir).expect("create dynamic root");
+    let transcript = logs_dir.join("transcript.jsonl");
+
+    let initial = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "USER_INPUT",
+            "created_at": "2026-12-29T18:00:00Z",
+            "content": "<USER_REQUEST>Wire watcher events into Floating Micro-Pill</USER_REQUEST>"
+        }),
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-29T18:00:05Z",
+            "model": "gemini-4-neon-xhigh",
+            "input_tokens": 5000,
+            "cache_read_tokens": 90000,
+            "output_tokens": 450,
+            "content": "Emitting SessionUpdated over broadcast channel."
+        })
+    );
+    fs::write(&transcript, initial.as_bytes()).expect("write transcript");
+
+    let mut saw_bloated_session = false;
+    let mut saw_distill_completed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_bloated_session && saw_distill_completed) {
+        let now = tokio::time::Instant::now();
+        assert!(
+            now < deadline,
+            "timed out waiting for pipeline events (session={saw_bloated_session}, distill={saw_distill_completed})"
+        );
+        if let Ok(Ok(ev)) = tokio::time::timeout(deadline - now, rx.recv()).await {
+            match ev {
+                WatcherEvent::SessionUpdated(s) if s.last_input_tokens == 95_000 => {
+                    assert_eq!(s.status, SessionHealthStatus::Bloated);
+                    assert_eq!(s.workspace_id.as_deref(), Some(ws_id.as_str()));
+                    assert_eq!(s.topic_id.as_deref(), Some(topic_id.as_str()));
+                    saw_bloated_session = true;
+                }
+                WatcherEvent::DistillCompleted(d) => {
+                    assert_eq!(d.stats.nodes_created, 1);
+                    assert_eq!(d.stats.skipped_human_locked, 1);
+                    saw_distill_completed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    watcher.shutdown().await;
+
+    // Verify DB state and restart cursor hydration continuity (restarting must NOT re-distill old lines).
+    {
+        let store = GraftStore::open(&db_path).unwrap();
+        let locked = store.get_node(&locked_node_id).unwrap();
+        assert!(locked.human_locked);
+        assert_eq!(locked.status, NodeStatus::Accepted);
+        assert_ne!(locked.detail, "HOSTILE OVERWRITE");
+
+        let nodes = store.list_nodes(&topic_id).unwrap();
+        assert!(nodes
+            .iter()
+            .any(|n| n.title == "Emit SessionUpdated events to Floating Micro-Pill" && !n.human_locked));
+    }
+
+    let hits_before_restart = mock_state.hits.load(Ordering::SeqCst);
+    let watcher2 =
+        SessionWatcher::start_with_db_path(&db_path, watcher_cfg).expect("restart watcher");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        mock_state.hits.load(Ordering::SeqCst),
+        hits_before_restart,
+        "restarted watcher must hydrate persisted cursor and not re-process old lines"
+    );
+    watcher2.shutdown().await;
+}
+
+// =============================================================================
+// 4. Targeted Regression Tests for Audit Findings (#1 - #10)
+// =============================================================================
+
+#[tokio::test]
+async fn cold_start_stale_and_preexisting_files_never_trigger_distillation_storm() {
+    let tmp = TempDir::new("cold-start-storm");
+    let codex_root = tmp.path().join("codex-sessions");
+    let dated = codex_root.join("2025/01/01");
+    fs::create_dir_all(&dated).unwrap();
+    let workspace_dir = tmp.path().join("hist-repo");
+    fs::create_dir_all(&workspace_dir).unwrap();
+
+    // 1. Stale historical file (backdated 48 hours ago, older than 24h `initial_scan_max_age_secs`).
+    let stale_log = dated.join("rollout-stale-old.jsonl");
+    let stale_content = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "payload": { "session_id": "old-stale", "cwd": workspace_dir.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Ancient historical prompt that must NEVER distill" }]
+            }
+        })
+    );
+    fs::write(&stale_log, stale_content.as_bytes()).unwrap();
+    let old_time = SystemTime::now() - Duration::from_secs(48 * 3600);
+    File::options()
+        .write(true)
+        .open(&stale_log)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    // 2. Fresh pre-existing file (already present before startup).
+    let fresh_log = dated.join("rollout-preexisting-recent.jsonl");
+    let fresh_initial = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "payload": { "session_id": "pre-recent", "cwd": workspace_dir.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "PREEXISTING_TURN_DO_NOT_DISTILL" }]
+            }
+        })
+    );
+    fs::write(&fresh_log, fresh_initial.as_bytes()).unwrap();
+
+    let mock_state = MockServerState::new(
+        json!({
+            "nodes_to_upsert": [
+                { "kind": "goal", "title": "Post-startup turn distilled", "detail": "Live append only" }
+            ],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    let base = spawn_mock_llm_server(mock_state.clone()).await;
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+
+    // Even with `scan_on_start: false`, fallback scan MUST NOT distill pre-existing files!
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Codex, &codex_root)],
+            fallback_scan_ms: 100,
+            scan_on_start: false,
+            initial_scan_max_age_secs: Some(24 * 3600),
+            distill_on_initial_scan: false,
+            distiller: DistillerConfig {
+                enabled: true,
+                provider: DistillerProvider::OpenAiCompatible,
+                base_url: format!("{base}/v1"),
+                api_key: Some("sk-storm-test".to_string()),
+                model: "gpt-4o-mini".to_string(),
+                debounce_ms: 80,
+                ..DistillerConfig::default()
+            },
+            ..WatcherConfig::default()
+        },
+    )
+    .expect("start watcher");
+    let mut rx = watcher.subscribe();
+
+    // Let several fallback scans run (> 350ms).
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        mock_state.hits.load(Ordering::SeqCst),
+        0,
+        "stale and pre-existing files must trigger 0 LLM calls across initial and fallback scans"
+    );
+
+    // Stale untouched file must not even have been inserted into sessions table.
+    {
+        let g = store.lock().unwrap();
+        let canon_stale = fs::canonicalize(&stale_log).unwrap();
+        assert!(g
+            .get_session_by_log_path(&canon_stale.to_string_lossy())
+            .unwrap()
+            .is_none());
+    }
+
+    // Now append ONE new post-startup turn to `fresh_log`: ONLY the new turn must distill!
+    let live_turn = json!({
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "LIVE_POST_STARTUP_TURN" }]
+        }
+    });
+    append_bytes(&fresh_log, format!("{live_turn}\n").as_bytes());
+
+    let completed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(WatcherEvent::DistillCompleted(ev)) = rx.recv().await {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("post-startup append should distill");
+    assert_eq!(completed.stats.nodes_created, 1);
+    assert_eq!(mock_state.hits.load(Ordering::SeqCst), 1);
+
+    {
+        let bodies = mock_state.last_bodies.lock().unwrap();
+        let prompt_sent = bodies[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt_sent.contains("LIVE_POST_STARTUP_TURN"));
+        assert!(
+            !prompt_sent.contains("PREEXISTING_TURN_DO_NOT_DISTILL"),
+            "pre-existing bytes must never be sent to distiller"
+        );
+    }
+
+    watcher.shutdown().await;
+}
+
+#[test]
+fn distiller_blocks_cross_topic_cross_workspace_mutations_global_redline_and_invented_ids() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws1 = store
+        .get_or_create_workspace("/workspace/iso-one", None)
+        .unwrap();
+    let topic_a = store.create_topic(&ws1.id, "Topic A", "", true).unwrap();
+    let topic_b = store.create_topic(&ws1.id, "Topic B", "", false).unwrap();
+
+    let ws2 = store
+        .get_or_create_workspace("/workspace/iso-two", None)
+        .unwrap();
+    let topic_ws2 = store.create_topic(&ws2.id, "Other WS Topic", "", true).unwrap();
+
+    // Unlocked nodes across Topic A, Topic B, and Workspace 2.
+    let node_a = store
+        .create_node(CreateNodeInput::new(
+            &ws1.id,
+            &topic_a.id,
+            NodeKind::Proposal,
+            "In-topic proposal A",
+        ))
+        .unwrap();
+    let node_b = store
+        .create_node(CreateNodeInput::new(
+            &ws1.id,
+            &topic_b.id,
+            NodeKind::Proposal,
+            "Foreign topic B proposal",
+        ))
+        .unwrap();
+    let node_ws2 = store
+        .create_node(CreateNodeInput::new(
+            &ws2.id,
+            &topic_ws2.id,
+            NodeKind::Proposal,
+            "Foreign workspace proposal",
+        ))
+        .unwrap();
+
+    let hostile_delta = DistillDelta {
+        nodes_to_upsert: vec![
+            // Cross-topic upsert attempt targeting Topic B node by ID -> MUST be blocked.
+            DistillNodeOp {
+                id: Some(node_b.id.clone()),
+                temp_id: None,
+                kind: NodeKind::Proposal,
+                title: "Hijacked Topic B".to_string(),
+                detail: "Should not overwrite".to_string(),
+                status: Some(NodeStatus::Rejected),
+                file_anchors: vec![],
+                confidence: None,
+            },
+            // Model-invented literal ID ("goal-1") -> MUST mint a UUID v4 and act as alias!
+            DistillNodeOp {
+                id: Some("goal-1".to_string()),
+                temp_id: None,
+                kind: NodeKind::Goal,
+                title: "Real goal with generated UUID".to_string(),
+                detail: "Avoids literal PK collision".to_string(),
+                status: None,
+                file_anchors: vec![],
+                confidence: None,
+            },
+        ],
+        rejections: vec![
+            // Cross-topic & cross-workspace rejection attempts -> MUST be blocked.
+            DistillRejectionOp {
+                node_id: node_b.id.clone(),
+                reason: "cross-topic attack".to_string(),
+                promote_global_redline: true,
+            },
+            DistillRejectionOp {
+                node_id: node_ws2.id.clone(),
+                reason: "cross-workspace attack".to_string(),
+                promote_global_redline: true,
+            },
+            // In-topic rejection with `promote_global_redline: true` -> rejects node_a,
+            // MUST NOT promote any workspace-global RedLine!
+            DistillRejectionOp {
+                node_id: node_a.id.clone(),
+                reason: "superseded in discussion".to_string(),
+                promote_global_redline: true,
+            },
+        ],
+        acceptances: vec![
+            DistillAcceptanceOp {
+                node_id: node_b.id.clone(),
+                reason: Some("cross-topic accept attack".to_string()),
+            },
+            DistillAcceptanceOp {
+                node_id: node_ws2.id.clone(),
+                reason: Some("cross-workspace accept attack".to_string()),
+            },
+        ],
+        edges: vec![DistillEdgeOp {
+            from_id: node_a.id.clone(),
+            to_id: "goal-1".to_string(),
+            kind: EdgeKind::BasedOn,
+        }],
+    };
+
+    let stats = apply_distill_delta(
+        &store,
+        &ws1.id,
+        &topic_a.id,
+        AgentSource::Codex,
+        Some("ext-iso"),
+        &hostile_delta,
+    );
+
+    // 5 blocked cross-topic/cross-workspace mutations (1 upsert + 2 rejections + 2 acceptances).
+    assert_eq!(stats.skipped_errors, 5);
+    assert_eq!(stats.nodes_created, 1);
+    assert_eq!(stats.nodes_rejected, 1);
+    assert_eq!(stats.nodes_accepted, 0);
+    assert_eq!(stats.edges_created, 1);
+
+    // Foreign nodes remain completely untouched (`Proposed`).
+    assert_eq!(store.get_node(&node_b.id).unwrap().status, NodeStatus::Proposed);
+    assert_eq!(store.get_node(&node_b.id).unwrap().title, "Foreign topic B proposal");
+    assert_eq!(store.get_node(&node_ws2.id).unwrap().status, NodeStatus::Proposed);
+
+    // No global red-lines promoted by auto distiller!
+    assert!(store.list_global_redlines(&ws1.id).unwrap().is_empty());
+
+    // Literal "goal-1" was NOT stored as PK; a fresh UUID was minted and edge linked to it.
+    assert!(store.get_node("goal-1").is_err());
+    let created_goal = store
+        .list_nodes(&topic_a.id)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.title == "Real goal with generated UUID")
+        .expect("goal node created");
+    assert_ne!(created_goal.id, "goal-1");
+    assert!(Uuid::parse_str(&created_goal.id).is_ok());
+
+    let edges = store.list_edges(&topic_a.id).unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].from_id, node_a.id);
+    assert_eq!(edges[0].to_id, created_goal.id);
+}
+
+#[test]
+fn claude_sidechain_and_antigravity_strict_path_filtering() {
+    // Claude Code path filtering: reject subagents & agent-*.jsonl.
+    assert!(is_transcript_file(
+        AgentSource::ClaudeCode,
+        Path::new("/home/dev/.claude/projects/-proj/51fbb8af.jsonl")
+    ));
+    assert!(!is_transcript_file(
+        AgentSource::ClaudeCode,
+        Path::new("/home/dev/.claude/projects/-proj/51fbb8af/subagents/agent-123.jsonl")
+    ));
+    assert!(!is_transcript_file(
+        AgentSource::ClaudeCode,
+        Path::new("/home/dev/.claude/projects/-proj/agent-sidechain.jsonl")
+    ));
+
+    // Antigravity path filtering: strictly `.system_generated/logs/transcript.jsonl`.
+    assert!(is_transcript_file(
+        AgentSource::Antigravity,
+        Path::new("/home/dev/.gemini/antigravity/brain/conv1/.system_generated/logs/transcript.jsonl")
+    ));
+    assert!(!is_transcript_file(
+        AgentSource::Antigravity,
+        Path::new("/home/dev/.gemini/antigravity/brain/conv1/.system_generated/logs/transcript_full.jsonl")
+    ));
+    assert!(!is_transcript_file(
+        AgentSource::Antigravity,
+        Path::new("/home/dev/.gemini/antigravity/brain/conv1/scratch/transcript.jsonl")
+    ));
+
+    // Claude sidechain records (`isSidechain: true`) inside a JSONL file must be ignored.
+    let tmp = TempDir::new("claude-sidechain");
+    let log = tmp.path().join("main-session.jsonl");
+    let lines = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "assistant",
+            "isSidechain": false,
+            "cwd": "/workspace/main",
+            "sessionId": "main-session",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{ "type": "text", "text": "Main session turn" }],
+                "usage": { "input_tokens": 140000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 300 }
+            }
+        }),
+        json!({
+            "type": "assistant",
+            "isSidechain": true,
+            "cwd": "/workspace/main",
+            "sessionId": "main-session",
+            "message": {
+                "role": "assistant",
+                "model": "claude-haiku",
+                "content": [{ "type": "text", "text": "Subagent sidechain turn" }],
+                "usage": { "input_tokens": 3000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 50 }
+            }
+        })
+    );
+    fs::write(&log, lines.as_bytes()).unwrap();
+
+    let delta =
+        parse_transcript_incremental(AgentSource::ClaudeCode, &log, IncrementalCursor::default())
+            .unwrap();
+    assert_eq!(delta.turns.len(), 1);
+    assert_eq!(delta.turns[0].text, "Main session turn");
+    assert_eq!(delta.latest_telemetry.unwrap().input_tokens, 140_000);
+}
+
+#[test]
+fn antigravity_workspace_heuristic_rejects_false_positives_and_prefers_tool_calls() {
+    let tmp = TempDir::new("ag-heuristic");
+    let real_repo = tmp.path().join("real-repo");
+    fs::create_dir_all(real_repo.join(".git")).unwrap();
+    let src_file = real_repo.join("src/main.rs");
+    fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+    fs::write(&src_file, "fn main() {}\n").unwrap();
+
+    let logs_dir = tmp
+        .path()
+        .join("brain/conv-heur/.system_generated/logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    let transcript = logs_dir.join("transcript.jsonl");
+
+    // Turn 1 contains API paths, OS dirs, comments, and traversal patterns — NONE should become `cwd`!
+    let turn1 = json!({
+        "type": "USER_INPUT",
+        "created_at": "2026-12-29T10:00:00Z",
+        "content": "<USER_REQUEST>Fix /v1/chat/completions, inspect /etc/hosts and /usr/bin/env, ignore //comment/foo and /tmp/scratch/bar and /a/../etc/passwd</USER_REQUEST>"
+    });
+    fs::write(&transcript, format!("{turn1}\n").as_bytes()).unwrap();
+
+    let d1 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &transcript,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        d1.cwd, None,
+        "prose API paths and OS directories must never poison Antigravity cwd"
+    );
+
+    // Turn 2 includes a JSON-escaped tool_calls path inside the real repo.
+    let json_escaped_path = serde_json::to_string(&src_file.to_string_lossy().to_string()).unwrap();
+    let turn2 = json!({
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-29T10:00:05Z",
+        "model": "gemini-4",
+        "input_tokens": 1000,
+        "cache_read_tokens": 0,
+        "output_tokens": 100,
+        "content": "Inspecting main.rs",
+        "tool_calls": [{ "name": "read_file", "args": { "Path": json_escaped_path } }]
+    });
+    append_bytes(&transcript, format!("{turn2}\n").as_bytes());
+
+    let d2 = parse_transcript_incremental(
+        AgentSource::Antigravity,
+        &transcript,
+        IncrementalCursor {
+            byte_offset: d1.new_byte_offset,
+            line_cursor: d1.new_line_cursor,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        d2.cwd.as_deref(),
+        Some(real_repo.to_string_lossy().as_ref())
+    );
+}
+
+#[tokio::test]
+async fn bounded_jsonl_line_and_bounded_http_response_limits() {
+    // 1. Oversized JSONL line bounded draining.
+    let tmp = TempDir::new("bounded-jsonl");
+    let log = tmp.path().join("bounded.jsonl");
+
+    let line1 = r#"{"type":"USER_INPUT","content":"first ok"}"#;
+    let huge_payload = "x".repeat(2048);
+    let oversized_line2 = format!(r#"{{"type":"USER_INPUT","content":"{huge_payload}"}}"#);
+    let line3 = r#"{"type":"USER_INPUT","content":"third ok"}"#;
+    let oversized_partial_line4 = format!(r#"{{"type":"USER_INPUT","content":"{}"#, "y".repeat(512));
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(line1.as_bytes());
+    bytes.push(b'\n');
+    bytes.extend_from_slice(oversized_line2.as_bytes());
+    bytes.push(b'\n');
+    bytes.extend_from_slice(line3.as_bytes());
+    bytes.push(b'\n');
+    let expected_offset_after_line3 = bytes.len() as u64;
+    bytes.extend_from_slice(oversized_partial_line4.as_bytes());
+    fs::write(&log, &bytes).unwrap();
+
+    let delta = parse_transcript_incremental_with_limit(
+        AgentSource::Antigravity,
+        &log,
+        IncrementalCursor::default(),
+        256,
+    )
+    .expect("bounded parse");
+
+    assert_eq!(delta.turns.len(), 2);
+    assert_eq!(delta.turns[0].text, "first ok");
+    assert_eq!(delta.turns[1].text, "third ok");
+    assert_eq!(delta.malformed_lines, 1);
+    assert_eq!(delta.new_line_cursor, 3);
+    assert_eq!(delta.new_byte_offset, expected_offset_after_line3);
+    assert_eq!(delta.partial_trailing_bytes, oversized_partial_line4.len());
+
+    // 2. Oversized HTTP response rejected safely by Distiller without buffering unbounded RAM.
+    let oversized_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let huge = "A".repeat(MAX_HTTP_RESPONSE_BYTES + 1024);
+            (StatusCode::OK, huge)
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, oversized_app).await;
+    });
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g.get_or_create_workspace("/workspace/http-bound", None).unwrap();
+        let t = g.create_topic(&ws.id, "Bounded HTTP", "", true).unwrap();
+        (ws.id, t.id)
+    };
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::OpenAiCompatible,
+        base_url: format!("http://{addr}/v1"),
+        api_key: Some("sk-bound".to_string()),
+        model: "gpt-4o-mini".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let batch = DistillBatch {
+        session_key: "sess-bound".to_string(),
+        workspace_id: ws_id,
+        topic_id,
+        source: AgentSource::Codex,
+        log_path: PathBuf::from("/tmp/rollout.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "Trigger oversized HTTP body", 1)],
+    };
+    let err = distiller
+        .distill_batch(store, &batch)
+        .await
+        .expect_err("oversized HTTP response must fail cleanly");
+    assert!(err.to_string().contains("exceeded"));
+}
+
+#[tokio::test]
+async fn distiller_anti_starvation_max_wait_and_topic_switch_isolation() {
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_a_id, topic_b_id) = {
+        let g = store.lock().unwrap();
+        let ws = g.get_or_create_workspace("/workspace/starve-topic", None).unwrap();
+        let ta = g.create_topic(&ws.id, "Topic Alpha", "", true).unwrap();
+        let tb = g.create_topic(&ws.id, "Topic Beta", "", false).unwrap();
+        (ws.id, ta.id, tb.id)
+    };
+
+    let mock_state = MockServerState::new(
+        json!({
+            "nodes_to_upsert": [
+                { "kind": "proposal", "title": "Flushed proposal", "detail": "OK" }
+            ],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    let base = spawn_mock_llm_server(mock_state.clone()).await;
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+
+    let debounced = DebouncedDistiller::spawn(
+        DistillerConfig {
+            enabled: true,
+            provider: DistillerProvider::OpenAiCompatible,
+            base_url: format!("{base}/v1"),
+            api_key: Some("sk-starve".to_string()),
+            model: "gpt-4o-mini".to_string(),
+            debounce_ms: 140,
+            max_wait_ms: Some(220),
+            ..DistillerConfig::default()
+        },
+        Arc::clone(&store),
+        events_tx,
+    )
+    .unwrap();
+
+    // 1. Continuous turns arriving every 50ms (< 140ms debounce_ms) for 350ms (> 220ms max_wait_ms).
+    // Anti-starvation cap MUST force at least 1 flush BEFORE the stream ends!
+    for i in 1..=7_u64 {
+        debounced.enqueue(DistillBatch {
+            session_key: "sess-stream".to_string(),
+            workspace_id: ws_id.clone(),
+            topic_id: topic_a_id.clone(),
+            source: AgentSource::Codex,
+            log_path: PathBuf::from("/tmp/stream.jsonl"),
+            external_session_id: None,
+            turns: vec![sample_turn(TurnRole::Assistant, &format!("Stream step {i}"), i)],
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        mock_state.hits.load(Ordering::SeqCst) >= 1,
+        "continuous stream faster than debounce_ms must still flush via max_wait_ms cap"
+    );
+
+    // Wait for any trailing stream flush to settle.
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    let hits_before_switch = mock_state.hits.load(Ordering::SeqCst);
+
+    // 2. Rapid topic switch on the SAME `session_key`: Topic A and Topic B MUST stay isolated!
+    debounced.enqueue(DistillBatch {
+        session_key: "sess-switch".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: topic_a_id.clone(),
+        source: AgentSource::Codex,
+        log_path: PathBuf::from("/tmp/switch.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "TURN_FOR_TOPIC_ALPHA", 10)],
+    });
+    debounced.enqueue(DistillBatch {
+        session_key: "sess-switch".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: topic_b_id.clone(),
+        source: AgentSource::Codex,
+        log_path: PathBuf::from("/tmp/switch.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "TURN_FOR_TOPIC_BETA", 11)],
+    });
+
+    let mut saw_alpha = false;
+    let mut saw_beta = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(saw_alpha && saw_beta) {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for both topic flushes");
+        if let Ok(Ok(WatcherEvent::DistillCompleted(ev))) =
+            tokio::time::timeout(rem, events_rx.recv()).await
+        {
+            if ev.log_path == "/tmp/switch.jsonl" {
+                if ev.topic_id == topic_a_id {
+                    saw_alpha = true;
+                } else if ev.topic_id == topic_b_id {
+                    saw_beta = true;
+                }
+            }
+        }
+    }
+
+    assert_eq!(mock_state.hits.load(Ordering::SeqCst), hits_before_switch + 2);
+    {
+        let bodies = mock_state.last_bodies.lock().unwrap();
+        let recent_prompts: Vec<&str> = bodies[hits_before_switch..]
+            .iter()
+            .map(|b| b["messages"][1]["content"].as_str().unwrap())
+            .collect();
+        assert!(recent_prompts
+            .iter()
+            .any(|p| p.contains("TURN_FOR_TOPIC_ALPHA") && !p.contains("TURN_FOR_TOPIC_BETA")));
+        assert!(recent_prompts
+            .iter()
+            .any(|p| p.contains("TURN_FOR_TOPIC_BETA") && !p.contains("TURN_FOR_TOPIC_ALPHA")));
+    }
+
+    debounced.shutdown().await;
+}
+
+#[tokio::test]
+async fn parse_distill_delta_json_edge_cases_and_gemini_thought_parts() {
+    // 1. Unrelated JSON object before real delta must be skipped (not falsely accepted as empty).
+    let unrelated_then_real = r#"Config {"mode":"strict"} then {"nodes_to_upsert":[{"kind":"goal","title":"Real goal"}],"rejections":[],"acceptances":[],"edges":[]}"#;
+    let d1 = parse_distill_delta_json(unrelated_then_real).expect("skip unrelated object");
+    assert_eq!(d1.nodes_to_upsert.len(), 1);
+    assert_eq!(d1.nodes_to_upsert[0].title, "Real goal");
+
+    // 2. Wrong-schema object must return Err (NOT Ok(empty)).
+    assert!(parse_distill_delta_json(r#"{"nodes":[{"kind":"goal","title":"Wrong key"}]}"#).is_err());
+
+    // 3. Bare `{}` is accepted as empty delta.
+    assert!(parse_distill_delta_json("{}").unwrap().is_empty());
+
+    // 4. Unmatched `{` in prose before real JSON must recover cleanly.
+    let unmatched = r#"Note { unclosed brace in prose before {"nodes_to_upsert":[{"kind":"gap","title":"Recovered after unmatched brace"}]}"#;
+    let d4 = parse_distill_delta_json(unmatched).expect("recover after unmatched brace");
+    assert_eq!(d4.nodes_to_upsert[0].title, "Recovered after unmatched brace");
+
+    // 5. Gemini response with `"thought": true` part must filter out thinking text.
+    let gemini_thought_app = Router::new().route(
+        "/v1beta/models/{model_action}",
+        post(|| async {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                { "thought": true, "text": "Thinking about { schema } {\"nodes\": []}" },
+                                { "text": "{\"nodes_to_upsert\":[{\"kind\":\"premise\",\"title\":\"Filtered Gemini thought part\"}]}" }
+                            ]
+                        }
+                    }]
+                })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, gemini_thought_app).await;
+    });
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g.get_or_create_workspace("/workspace/gemini-thought", None).unwrap();
+        let t = g.create_topic(&ws.id, "Gemini Thought", "", true).unwrap();
+        (ws.id, t.id)
+    };
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::Gemini,
+        base_url: format!("http://{addr}/v1beta"),
+        api_key: Some("gem-key".to_string()),
+        model: "models/gemini-2.5-flash".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let batch = DistillBatch {
+        session_key: "sess-gem".to_string(),
+        workspace_id: ws_id,
+        topic_id: topic_id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/gem.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "Test thought part filtering", 1)],
+    };
+    let stats = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stats.nodes_created, 1);
+    let nodes = store.lock().unwrap().list_nodes(&topic_id).unwrap();
+    assert_eq!(nodes[0].title, "Filtered Gemini thought part");
+}
+
+#[tokio::test]
+async fn secret_redaction_url_normalization_and_late_model_context_limit() {
+    // 1. `Debug` on `DistillerConfig` must redact `api_key`.
+    let secret = "sk-super-secret-do-not-print";
+    let cfg = DistillerConfig {
+        enabled: true,
+        api_key: Some(secret.to_string()),
+        ..DistillerConfig::default()
+    };
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains(secret));
+
+    // 2. Provider URL normalization edge cases.
+    assert_eq!(
+        build_openai_url("https://my.openai.azure.com/openai/deployments/d1/chat/completions?api-version=2024-06-01"),
+        "https://my.openai.azure.com/openai/deployments/d1/chat/completions?api-version=2024-06-01"
+    );
+    assert_eq!(
+        build_openai_url("https://my.openai.azure.com/openai/deployments/d1?api-version=2024-06-01"),
+        "https://my.openai.azure.com/openai/deployments/d1/chat/completions?api-version=2024-06-01"
+    );
+    assert_eq!(
+        build_gemini_url("https://generativelanguage.googleapis.com/v1beta/", " models/gemini-2.5-flash "),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    );
+    assert_eq!(
+        build_gemini_url("https://generativelanguage.googleapis.com/v1beta/models", "models/gemini-2.5-flash"),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    );
+    assert_eq!(
+        build_ollama_url("http://127.0.0.1:11434/api"),
+        "http://127.0.0.1:11434/api/chat"
+    );
+    assert_eq!(
+        build_ollama_url("http://127.0.0.1:11434/api/generate"),
+        "http://127.0.0.1:11434/api/chat"
+    );
+    assert_eq!(
+        build_ollama_url("http://127.0.0.1:11434/"),
+        "http://127.0.0.1:11434/api/chat"
+    );
+
+    // 3. Late model discovery (`1m` model on Turn 2 after Turn 1 defaulted to 200k).
+    let tmp = TempDir::new("late-model-limit");
+    let brain_root = tmp.path().join("brain");
+    fs::create_dir_all(&brain_root).unwrap();
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Antigravity, &brain_root)],
+            bloat_threshold: 0.45,
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+
+    let logs_dir = brain_root.join("conv-1m/.system_generated/logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    let transcript = logs_dir.join("transcript.jsonl");
+
+    // Turn 1: USER_INPUT with no model -> defaults to 200_000.
+    let t1 = json!({
+        "type": "USER_INPUT",
+        "created_at": "2026-12-29T19:00:00Z",
+        "content": "<USER_REQUEST>Analyze large codebase</USER_REQUEST>"
+    });
+    fs::write(&transcript, format!("{t1}\n").as_bytes()).unwrap();
+    let s1 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| s.line_cursor == 1)
+        .await
+        .expect("turn 1 session update");
+    assert_eq!(s1.context_limit, 200_000);
+
+    // Turn 2: PLANNER_RESPONSE reveals a `1m` context model with 100k tokens ->
+    // `context_limit` must upgrade from 200k to 1_000_000, keeping status `Active` (10% < 45%)!
+    let t2 = json!({
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-29T19:00:05Z",
+        "model": "gemini-2.5-pro-1m",
+        "input_tokens": 100_000,
+        "cache_read_tokens": 0,
+        "output_tokens": 400,
+        "content": "Analyzed."
+    });
+    append_bytes(&transcript, format!("{t2}\n").as_bytes());
+    let s2 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.last_input_tokens == 100_000
+    })
+    .await
+    .expect("turn 2 session update");
+    assert_eq!(s2.context_limit, 1_000_000);
+    assert_eq!(s2.status, SessionHealthStatus::Active);
+
+    watcher.shutdown().await;
+}
+
+// =============================================================================
+// 5. Targeted Regression Tests for Cold-Start Round 2 Audit Findings (#1 - #7)
+// =============================================================================
+
+#[test]
+fn parse_distill_delta_json_linear_on_brace_flood_and_nested_prose_braces() {
+    // 1. Adversarial 2 MiB unmatched `{` flood must finish in linear time (no O(N^2) hang).
+    let flood = "{".repeat(2_000_000);
+    let started = std::time::Instant::now();
+    assert!(parse_distill_delta_json(&flood).is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "2 MiB brace flood took {:?}, expected linear O(N) scan",
+        started.elapsed()
+    );
+
+    // 2. Valid JSON delta nested inside outer balanced prose braces.
+    let nested = r#"Result { draft: {"nodes_to_upsert":[{"kind":"goal","title":"Nested goal"}],"edges":[]} }"#;
+    let parsed = parse_distill_delta_json(nested).expect("extract nested JSON inside prose braces");
+    assert_eq!(parsed.nodes_to_upsert.len(), 1);
+    assert_eq!(parsed.nodes_to_upsert[0].title, "Nested goal");
+
+    // 3. Stray unclosed quote in earlier prose must not mask the real delta.
+    let stray_quote =
+        r#"Note { "unclosed quote before {"nodes_to_upsert":[{"kind":"gap","title":"Quote recovered"}]}"#;
+    let parsed_q =
+        parse_distill_delta_json(stray_quote).expect("recover delta after stray quote in prose");
+    assert_eq!(parsed_q.nodes_to_upsert[0].title, "Quote recovered");
+}
+
+#[tokio::test]
+async fn watcher_does_not_lose_cursor_or_turns_on_transient_persist_failure() {
+    let tmp = TempDir::new("persist-retry");
+    let codex_root = tmp.path().join("codex");
+    fs::create_dir_all(&codex_root).unwrap();
+    let workspace_dir = tmp.path().join("retry-repo");
+    fs::create_dir_all(&workspace_dir).unwrap();
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic1_id) = {
+        let g = store.lock().unwrap();
+        let ws = g.get_or_create_workspace(&workspace_dir, None).unwrap();
+        let t1 = g.create_topic(&ws.id, "Topic One", "", true).unwrap();
+        (ws.id, t1.id)
+    };
+
+    // Configure an invalid blank `default_topic_title`: once Topic One is archived,
+    // `ensure_active_topic` fails `persist_res` cleanly until a valid topic is created.
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Codex, &codex_root)],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            default_topic_title: "   ".to_string(),
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+
+    let dated = codex_root.join("2026/12/29");
+    fs::create_dir_all(&dated).unwrap();
+    let rollout = dated.join("rollout-retry.jsonl");
+
+    let turn1 = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "payload": { "session_id": "retry-sess", "cwd": workspace_dir.to_string_lossy() }
+        }),
+        json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": { "input_tokens": 10000, "cached_input_tokens": 0, "output_tokens": 100, "total_tokens": 10100 },
+                    "model_context_window": 200000
+                }
+            }
+        })
+    );
+    fs::write(&rollout, turn1.as_bytes()).unwrap();
+
+    let s1 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.last_input_tokens == 10_000
+    })
+    .await
+    .expect("turn 1 persisted");
+    assert_eq!(s1.cursor_offset, turn1.len() as u64);
+
+    // Archive Topic One so Turn 2's persist fails deterministically (`default_topic_title` is blank).
+    {
+        let g = store.lock().unwrap();
+        g.archive_topic(&topic1_id).unwrap();
+    }
+
+    let turn2 = format!(
+        "{}\n",
+        json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": { "input_tokens": 25000, "cached_input_tokens": 0, "output_tokens": 250, "total_tokens": 25250 },
+                    "model_context_window": 200000
+                }
+            }
+        })
+    );
+    append_bytes(&rollout, turn2.as_bytes());
+
+    // Wait across multiple fallback ticks while persist fails.
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    {
+        let g = store.lock().unwrap();
+        let row = g.get_session_by_log_path(&s1.log_path).unwrap().unwrap();
+        assert_eq!(row.input_tokens, 10_000);
+        assert_eq!(row.byte_offset, turn1.len() as i64);
+    }
+
+    // Now restore a valid active topic WITHOUT modifying the log file; next fallback scan
+    // MUST retry from Turn 1's unmutated cursor and recover Turn 2 with zero data loss!
+    let topic2_id = {
+        let g = store.lock().unwrap();
+        g.create_topic(&ws_id, "Topic Two", "", true).unwrap().id
+    };
+
+    let s2 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.last_input_tokens == 25_000
+    })
+    .await
+    .expect("turn 2 recovered after transient persist failure");
+
+    assert_eq!(s2.topic_id.as_deref(), Some(topic2_id.as_str()));
+    assert_eq!(s2.cursor_offset, (turn1.len() + turn2.len()) as u64);
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn cwd_provenance_prevents_prose_hijack_honors_map_and_blocks_home_dir() {
+    let tmp = TempDir::new("cwd-prov");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    fs::create_dir_all(repo_a.join(".git")).unwrap();
+    fs::create_dir_all(repo_b.join(".git")).unwrap();
+    let file_a = repo_a.join("src/a.rs");
+    let file_b = repo_b.join("src/b.rs");
+    fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+    fs::create_dir_all(file_b.parent().unwrap()).unwrap();
+    fs::write(&file_a, "// a\n").unwrap();
+    fs::write(&file_b, "// b\n").unwrap();
+
+    // (c) Reading a file directly inside `$HOME` (e.g. `~/.zshrc` or any existing `$HOME` entry)
+    // MUST NEVER produce `$HOME` as a workspace `cwd`!
+    if let Some(home) = dirs::home_dir() {
+        let probe_in_home = fs::read_dir(&home)
+            .ok()
+            .and_then(|mut it| {
+                it.find_map(|e| {
+                    let e = e.ok()?;
+                    e.file_type().ok()?.is_file().then(|| e.path())
+                })
+            });
+        if let Some(home_file) = probe_in_home {
+            let log_home = tmp.path().join("home-probe.jsonl");
+            let line = json!({
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4",
+                "input_tokens": 100,
+                "cache_read_tokens": 0,
+                "output_tokens": 10,
+                "content": "Checking dotfile",
+                "tool_calls": [{ "name": "read_file", "args": { "Path": serde_json::to_string(&home_file.to_string_lossy().to_string()).unwrap() } }]
+            });
+            fs::write(&log_home, format!("{line}\n").as_bytes()).unwrap();
+            let d = parse_transcript_incremental(
+                AgentSource::Antigravity,
+                &log_home,
+                IncrementalCursor::default(),
+            )
+            .unwrap();
+            assert_eq!(d.cwd, None, "$HOME must never be inferred as a workspace");
+        }
+    }
+
+    // (a) Turn 1 tool_calls binds `repo-a`; Turn 2 prose mentions existing `repo-b/src/b.rs`
+    // -> MUST NOT hijack session away from `repo-a`!
+    let brain_root = tmp.path().join("brain");
+    fs::create_dir_all(&brain_root).unwrap();
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+
+    // (b) Also verify `session_workspace_map` overrides Turn 1 tool_calls reading `repo-b`!
+    let mut map = HashMap::new();
+    map.insert("conv-mapped".to_string(), repo_a.clone());
+
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Antigravity, &brain_root)],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            session_workspace_map: map,
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+
+    // Session 1: unmapped, Turn 1 tool_calls in `repo-a`, Turn 2 prose mentions `repo-b/src/b.rs`.
+    let logs1 = brain_root.join("conv-prose/.system_generated/logs");
+    fs::create_dir_all(&logs1).unwrap();
+    let tr1 = logs1.join("transcript.jsonl");
+    let t1 = json!({
+        "type": "PLANNER_RESPONSE",
+        "model": "gemini-4",
+        "input_tokens": 5000,
+        "cache_read_tokens": 0,
+        "output_tokens": 50,
+        "content": "Reading repo-a",
+        "tool_calls": [{ "name": "read_file", "args": { "Path": serde_json::to_string(&file_a.to_string_lossy().to_string()).unwrap() } }]
+    });
+    fs::write(&tr1, format!("{t1}\n").as_bytes()).unwrap();
+    let snap1 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("conv-prose") && s.last_input_tokens == 5_000
+    })
+    .await
+    .expect("session 1 turn 1");
+    let ws_a_id = snap1.workspace_id.clone().expect("bound to repo-a");
+
+    let t2 = json!({
+        "type": "USER_INPUT",
+        "content": format!("<USER_REQUEST>Compare against {}</USER_REQUEST>", file_b.display())
+    });
+    append_bytes(&tr1, format!("{t2}\n").as_bytes());
+    let snap2 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("conv-prose") && s.line_cursor == 2
+    })
+    .await
+    .expect("session 1 turn 2");
+    assert_eq!(
+        snap2.workspace_id.as_deref(),
+        Some(ws_a_id.as_str()),
+        "Turn 2 prose mention of repo-b must NEVER hijack session from repo-a"
+    );
+
+    // Session 2: explicitly mapped to `repo-a` in `session_workspace_map`, even though
+    // Turn 1 `tool_calls` reads `repo-b/src/b.rs`!
+    let logs2 = brain_root.join("conv-mapped/.system_generated/logs");
+    fs::create_dir_all(&logs2).unwrap();
+    let tr2 = logs2.join("transcript.jsonl");
+    let mapped_turn = json!({
+        "type": "PLANNER_RESPONSE",
+        "model": "gemini-4",
+        "input_tokens": 7000,
+        "cache_read_tokens": 0,
+        "output_tokens": 70,
+        "content": "Inspecting reference file in repo-b",
+        "tool_calls": [{ "name": "read_file", "args": { "Path": serde_json::to_string(&file_b.to_string_lossy().to_string()).unwrap() } }]
+    });
+    fs::write(&tr2, format!("{mapped_turn}\n").as_bytes()).unwrap();
+    let snap_mapped = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("conv-mapped")
+    })
+    .await
+    .expect("mapped session");
+    assert_eq!(
+        snap_mapped.workspace_id.as_deref(),
+        Some(ws_a_id.as_str()),
+        "session_workspace_map must take precedence over tool_calls heuristics"
+    );
+
+    // Confirm `repo-b` was NEVER auto-created as a workspace.
+    {
+        let g = store.lock().unwrap();
+        assert!(g.find_workspace_by_path(&repo_b).unwrap().is_none());
+    }
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn zero_token_error_and_synthetic_records_do_not_clobber_session_telemetry() {
+    let tmp = TempDir::new("zero-token-guard");
+    let claude_root = tmp.path().join("claude-projects");
+    let ag_root = tmp.path().join("ag-brain");
+    fs::create_dir_all(&claude_root).unwrap();
+    fs::create_dir_all(&ag_root).unwrap();
+    let workspace_dir = tmp.path().join("proj");
+    fs::create_dir_all(&workspace_dir).unwrap();
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![
+                WatchRoot::new(AgentSource::ClaudeCode, &claude_root),
+                WatchRoot::new(AgentSource::Antigravity, &ag_root),
+            ],
+            bloat_threshold: 0.45,
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+
+    // 1. Claude Code: 140k tokens on 1m model, followed incrementally by `<synthetic>` API error with 0 usage.
+    let claude_proj = claude_root.join("-proj");
+    fs::create_dir_all(&claude_proj).unwrap();
+    let claude_log = claude_proj.join("sess-claude.jsonl");
+    let c1 = json!({
+        "type": "assistant",
+        "cwd": workspace_dir.to_string_lossy(),
+        "sessionId": "sess-claude",
+        "message": {
+            "role": "assistant",
+            "model": "claude-sonnet-4-5-1m",
+            "content": [{ "type": "text", "text": "Normal reply" }],
+            "usage": { "input_tokens": 140000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 400 }
+        }
+    });
+    fs::write(&claude_log, format!("{c1}\n").as_bytes()).unwrap();
+    let cs1 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("sess-claude") && s.last_input_tokens == 140_000
+    })
+    .await
+    .expect("claude turn 1");
+    assert_eq!(cs1.context_limit, 1_000_000);
+    assert_eq!(cs1.model.as_deref(), Some("claude-sonnet-4-5-1m"));
+
+    let c2_err = json!({
+        "type": "assistant",
+        "isApiErrorMessage": true,
+        "cwd": workspace_dir.to_string_lossy(),
+        "sessionId": "sess-claude",
+        "message": {
+            "role": "assistant",
+            "model": "<synthetic>",
+            "content": [{ "type": "text", "text": "API error" }],
+            "usage": { "input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 0 }
+        }
+    });
+    append_bytes(&claude_log, format!("{c2_err}\n").as_bytes());
+    let cs2 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("sess-claude") && s.line_cursor == 2
+    })
+    .await
+    .expect("claude turn 2");
+    assert_eq!(cs2.last_input_tokens, 140_000);
+    assert_eq!(cs2.context_limit, 1_000_000);
+    assert_eq!(cs2.model.as_deref(), Some("claude-sonnet-4-5-1m"));
+
+    // 2. Antigravity: Bloated 95k tokens, followed incrementally by CANCELLED 0-token response.
+    let ag_logs = ag_root.join("conv-cancel/.system_generated/logs");
+    fs::create_dir_all(&ag_logs).unwrap();
+    let ag_log = ag_logs.join("transcript.jsonl");
+    let a1 = json!({
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-4",
+        "input_tokens": 5000,
+        "cache_read_tokens": 90000,
+        "output_tokens": 300,
+        "content": "Working"
+    });
+    fs::write(&ag_log, format!("{a1}\n").as_bytes()).unwrap();
+    let as1 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("conv-cancel") && s.last_input_tokens == 95_000
+    })
+    .await
+    .expect("ag turn 1");
+    assert_eq!(as1.status, SessionHealthStatus::Bloated);
+
+    let a2_cancel = json!({
+        "type": "PLANNER_RESPONSE",
+        "status": "CANCELLED",
+        "model": "gemini-4",
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0
+    });
+    append_bytes(&ag_log, format!("{a2_cancel}\n").as_bytes());
+    let as2 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("conv-cancel") && s.line_cursor == 2
+    })
+    .await
+    .expect("ag turn 2");
+    assert_eq!(as2.last_input_tokens, 95_000);
+    assert_eq!(as2.status, SessionHealthStatus::Bloated);
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn watcher_preserves_concurrent_proxy_session_epoch() {
+    let tmp = TempDir::new("epoch-preserve");
+    let codex_root = tmp.path().join("codex");
+    fs::create_dir_all(&codex_root).unwrap();
+    let workspace_dir = tmp.path().join("epoch-repo");
+    fs::create_dir_all(&workspace_dir).unwrap();
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Codex, &codex_root)],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+
+    let dated = codex_root.join("2026/12/29");
+    fs::create_dir_all(&dated).unwrap();
+    let rollout = dated.join("rollout-epoch.jsonl");
+    let t1 = format!(
+        "{}\n{}\n",
+        json!({ "type": "session_meta", "payload": { "session_id": "ep-sess", "cwd": workspace_dir.to_string_lossy() } }),
+        json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": { "last_token_usage": { "input_tokens": 12000, "cached_input_tokens": 0, "output_tokens": 100, "total_tokens": 12100 }, "model_context_window": 200000 }
+            }
+        })
+    );
+    fs::write(&rollout, t1.as_bytes()).unwrap();
+    let s1 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.last_input_tokens == 12_000
+    })
+    .await
+    .expect("turn 1");
+
+    // Simulate `graft-proxy` concurrently advancing `sessions.epoch` to 3.
+    {
+        let g = store.lock().unwrap();
+        g.set_session_epoch(&s1.log_path, 3).unwrap();
+    }
+
+    // Append Turn 2 -> watcher updates tokens/cursor without regressing `epoch` back to 0.
+    let t2 = json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": { "last_token_usage": { "input_tokens": 18000, "cached_input_tokens": 0, "output_tokens": 200, "total_tokens": 18200 }, "model_context_window": 200000 }
+        }
+    });
+    append_bytes(&rollout, format!("{t2}\n").as_bytes());
+    let _ = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.last_input_tokens == 18_000
+    })
+    .await
+    .expect("turn 2");
+
+    {
+        let g = store.lock().unwrap();
+        let row = g.get_session_by_log_path(&s1.log_path).unwrap().unwrap();
+        assert_eq!(row.epoch, 3, "watcher must preserve concurrent proxy epoch");
+    }
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn gemini_thought_only_response_fails_cleanly_without_mutating_graph() {
+    let thought_only_app = Router::new().route(
+        "/v1beta/models/{model_action}",
+        post(|| async {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                { "thought": true, "text": "Draft {\"nodes_to_upsert\":[{\"kind\":\"proposal\",\"title\":\"Unverified thought draft\"}]}" }
+                            ]
+                        }
+                    }]
+                })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, thought_only_app).await;
+    });
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/thought-only", None)
+            .unwrap();
+        let t = g.create_topic(&ws.id, "Thought Only", "", true).unwrap();
+        (ws.id, t.id)
+    };
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::Gemini,
+        base_url: format!("http://{addr}/v1beta"),
+        api_key: Some("gem-key".to_string()),
+        model: "gemini-2.5-flash".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let batch = DistillBatch {
+        session_key: "sess-thought-only".to_string(),
+        workspace_id: ws_id,
+        topic_id: topic_id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/thought.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "Trigger thought-only reply", 1)],
+    };
+
+    let err = distiller
+        .distill_batch(Arc::clone(&store), &batch)
+        .await
+        .expect_err("thought-only Gemini response must return DistillError");
+    assert!(err.to_string().contains("non-thought"));
+    assert!(
+        store.lock().unwrap().list_nodes(&topic_id).unwrap().is_empty(),
+        "thought-only Gemini draft must never mutate GraftStore"
+    );
+}
+
+#[tokio::test]
+async fn apply_distill_delta_rejects_mismatched_workspace_topic_and_watcher_handles_deleted_workspace_and_archived_topic()
+{
+    // (a) Mismatched (workspace_id, topic_id) in `apply_distill_delta` must block edge creation too.
+    {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws1 = store.get_or_create_workspace("/workspace/m1", None).unwrap();
+        let ws2 = store.get_or_create_workspace("/workspace/m2", None).unwrap();
+        let topic_ws2 = store.create_topic(&ws2.id, "WS2 Topic", "", true).unwrap();
+        let n1 = store
+            .create_node(CreateNodeInput::new(&ws2.id, &topic_ws2.id, NodeKind::Goal, "G"))
+            .unwrap();
+        let n2 = store
+            .create_node(CreateNodeInput::new(
+                &ws2.id,
+                &topic_ws2.id,
+                NodeKind::Proposal,
+                "P",
+            ))
+            .unwrap();
+
+        let delta = DistillDelta {
+            nodes_to_upsert: vec![],
+            rejections: vec![],
+            acceptances: vec![],
+            edges: vec![DistillEdgeOp {
+                from_id: n2.id,
+                to_id: n1.id,
+                kind: EdgeKind::BasedOn,
+            }],
+        };
+
+        let stats = apply_distill_delta(
+            &store,
+            &ws1.id,
+            &topic_ws2.id,
+            AgentSource::Codex,
+            None,
+            &delta,
+        );
+        assert_eq!(stats.edges_created, 0);
+        assert_eq!(stats.skipped_errors, 1);
+        assert!(store.list_edges(&topic_ws2.id).unwrap().is_empty());
+    }
+
+    // (b) Deleted workspace & archived topic handling in `SessionWatcher` when `auto_create_workspace == false`.
+    let tmp = TempDir::new("lifecycle-ws-topic");
+    let codex_root = tmp.path().join("codex");
+    fs::create_dir_all(&codex_root).unwrap();
+    let ws_del_dir = tmp.path().join("ws-del");
+    let ws_arch_dir = tmp.path().join("ws-arch");
+    fs::create_dir_all(&ws_del_dir).unwrap();
+    fs::create_dir_all(&ws_arch_dir).unwrap();
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_del_id, ws_arch_id, arch_topic1_id) = {
+        let g = store.lock().unwrap();
+        let wd = g.get_or_create_workspace(&ws_del_dir, None).unwrap();
+        let _ = g.create_topic(&wd.id, "Del Topic", "", true).unwrap();
+        let wa = g.get_or_create_workspace(&ws_arch_dir, None).unwrap();
+        let ta = g.create_topic(&wa.id, "Arch Topic 1", "", true).unwrap();
+        (wd.id, wa.id, ta.id)
+    };
+
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Codex, &codex_root)],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            auto_create_workspace: false,
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+
+    let dated = codex_root.join("2026/12/29");
+    fs::create_dir_all(&dated).unwrap();
+
+    // Session A: workspace gets deleted after Turn 1 -> Turn 2 must NOT fail with FK error!
+    let log_del = dated.join("rollout-del.jsonl");
+    let del_t1 = format!(
+        "{}\n{}\n",
+        json!({ "type": "session_meta", "payload": { "session_id": "s-del", "cwd": ws_del_dir.to_string_lossy() } }),
+        json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 5000, "cached_input_tokens": 0, "output_tokens": 50, "total_tokens": 5050 }, "model_context_window": 200000 } } })
+    );
+    fs::write(&log_del, del_t1.as_bytes()).unwrap();
+    let sd1 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("s-del") && s.last_input_tokens == 5_000
+    })
+    .await
+    .expect("del turn 1");
+    assert_eq!(sd1.workspace_id.as_deref(), Some(ws_del_id.as_str()));
+
+    store.lock().unwrap().delete_workspace(&ws_del_id).unwrap();
+
+    let del_t2 = json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 8000, "cached_input_tokens": 0, "output_tokens": 80, "total_tokens": 8080 }, "model_context_window": 200000 } } });
+    append_bytes(&log_del, format!("{del_t2}\n").as_bytes());
+    let sd2 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("s-del") && s.last_input_tokens == 8_000
+    })
+    .await
+    .expect("del turn 2 must succeed without FK failure");
+    assert_eq!(sd2.workspace_id, None);
+    assert_eq!(sd2.topic_id, None);
+
+    // Session B: active topic gets archived after Turn 1 -> Turn 2 must NOT bind to archived topic!
+    let log_arch = dated.join("rollout-arch.jsonl");
+    let arch_t1 = format!(
+        "{}\n{}\n",
+        json!({ "type": "session_meta", "payload": { "session_id": "s-arch", "cwd": ws_arch_dir.to_string_lossy() } }),
+        json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 6000, "cached_input_tokens": 0, "output_tokens": 60, "total_tokens": 6060 }, "model_context_window": 200000 } } })
+    );
+    fs::write(&log_arch, arch_t1.as_bytes()).unwrap();
+    let sa1 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("s-arch") && s.last_input_tokens == 6_000
+    })
+    .await
+    .expect("arch turn 1");
+    assert_eq!(sa1.topic_id.as_deref(), Some(arch_topic1_id.as_str()));
+
+    store.lock().unwrap().archive_topic(&arch_topic1_id).unwrap();
+
+    let arch_t2 = json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 9000, "cached_input_tokens": 0, "output_tokens": 90, "total_tokens": 9090 }, "model_context_window": 200000 } } });
+    append_bytes(&log_arch, format!("{arch_t2}\n").as_bytes());
+    let sa2 = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("s-arch") && s.last_input_tokens == 9_000
+    })
+    .await
+    .expect("arch turn 2");
+    assert_eq!(sa2.workspace_id.as_deref(), Some(ws_arch_id.as_str()));
+    assert_ne!(
+        sa2.topic_id.as_deref(),
+        Some(arch_topic1_id.as_str()),
+        "watcher must never remain bound to an archived topic"
+    );
+    let new_tid = sa2.topic_id.expect("fresh non-archived topic bound");
+    assert_eq!(
+        store.lock().unwrap().get_topic(&new_tid).unwrap().status,
+        graft_core::TopicStatus::Active
+    );
+
+    watcher.shutdown().await;
+}
+
+// =============================================================================
+// 6. Targeted Regression Tests for Cold-Start Round 3 Audit Findings (#1 - #4)
+// =============================================================================
+
+#[tokio::test]
+async fn codex_and_claude_home_and_noncanonical_disallowed_paths_never_poison_workspaces() {
+    let tmp = TempDir::new("disallowed-cwds");
+    let codex_root = tmp.path().join("codex");
+    let claude_root = tmp.path().join("claude");
+    let repo_x = tmp.path().join("repo-x");
+    let repo_y = tmp.path().join("repo-y");
+    fs::create_dir_all(&codex_root).unwrap();
+    fs::create_dir_all(&claude_root).unwrap();
+    fs::create_dir_all(&repo_x).unwrap();
+    fs::create_dir_all(&repo_y).unwrap();
+
+    let home_str = dirs::home_dir()
+        .map(|h| h.to_string_lossy().to_string())
+        .unwrap_or_else(|| "/home/testuser".to_string());
+    let home_dot = format!("{home_str}/.");
+    let home_graft = format!("{home_str}/.graft");
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![
+                WatchRoot::new(AgentSource::Codex, &codex_root),
+                WatchRoot::new(AgentSource::ClaudeCode, &claude_root),
+            ],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            auto_create_workspace: true,
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+
+    let dated = codex_root.join("2026/12/29");
+    fs::create_dir_all(&dated).unwrap();
+    let claude_proj = claude_root.join("-misc");
+    fs::create_dir_all(&claude_proj).unwrap();
+
+    // 1. Codex session in `$HOME` -> must NOT auto-create `$HOME` workspace!
+    let codex_home_log = dated.join("rollout-home.jsonl");
+    let codex_home_content = format!(
+        "{}\n{}\n",
+        json!({ "type": "session_meta", "payload": { "session_id": "codex-home", "cwd": home_str } }),
+        json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 10, "total_tokens": 1010 }, "model_context_window": 200000 } } })
+    );
+    fs::write(&codex_home_log, codex_home_content.as_bytes()).unwrap();
+    let s_home = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("codex-home")
+    })
+    .await
+    .expect("codex home session");
+    assert_eq!(s_home.workspace_id, None);
+    assert_eq!(s_home.topic_id, None);
+
+    // 2. Claude Code sessions with non-canonical disallowed paths (`$HOME/.`, `$HOME/.graft`, `/.`, `/./etc/hosts`).
+    for (idx, bad_cwd) in [&home_dot, &home_graft, &"/.".to_string(), &"/./etc/hosts".to_string()]
+        .iter()
+        .enumerate()
+    {
+        let sid = format!("claude-bad-{idx}");
+        let log = claude_proj.join(format!("{sid}.jsonl"));
+        let line = json!({
+            "type": "assistant",
+            "cwd": bad_cwd,
+            "sessionId": sid,
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{ "type": "text", "text": "Testing disallowed cwd" }],
+                "usage": { "input_tokens": 2000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 20 }
+            }
+        });
+        fs::write(&log, format!("{line}\n").as_bytes()).unwrap();
+        let snap = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+            s.external_session_id.as_deref() == Some(sid.as_str())
+        })
+        .await
+        .expect("claude bad cwd session");
+        assert_eq!(
+            snap.workspace_id, None,
+            "disallowed cwd `{bad_cwd}` must never bind or auto-create a workspace"
+        );
+    }
+
+    assert!(
+        store.lock().unwrap().list_workspaces().unwrap().is_empty(),
+        "zero workspaces should exist after disallowed cwd sessions"
+    );
+
+    // 3. Subsequent real repo sessions `repo_x` and `repo_y` get separate, unpoisoned workspaces.
+    for (sid, dir) in [("codex-rx", &repo_x), ("codex-ry", &repo_y)] {
+        let log = dated.join(format!("rollout-{sid}.jsonl"));
+        let body = format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": sid, "cwd": dir.to_string_lossy() } }),
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 3000, "cached_input_tokens": 0, "output_tokens": 30, "total_tokens": 3030 }, "model_context_window": 200000 } } })
+        );
+        fs::write(&log, body.as_bytes()).unwrap();
+    }
+    let sx = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("codex-rx")
+    })
+    .await
+    .expect("repo_x session");
+    let sy = wait_for_session_update(&mut rx, Duration::from_secs(3), |s| {
+        s.external_session_id.as_deref() == Some("codex-ry")
+    })
+    .await
+    .expect("repo_y session");
+    assert!(sx.workspace_id.is_some());
+    assert!(sy.workspace_id.is_some());
+    assert_ne!(sx.workspace_id, sy.workspace_id);
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn cwd_change_to_unregistered_path_with_auto_create_false_does_not_leak_into_prior_workspace() {
+    let tmp = TempDir::new("cwd-no-leak");
+    let claude_root = tmp.path().join("claude");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    fs::create_dir_all(&claude_root).unwrap();
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_a_id, topic_a_id) = {
+        let g = store.lock().unwrap();
+        let ws = g.get_or_create_workspace(&repo_a, Some("repo-a")).unwrap();
+        let topic = g.create_topic(&ws.id, "Repo A Topic", "", true).unwrap();
+        (ws.id, topic.id)
+    };
+
+    let mock_state = MockServerState::new(
+        json!({
+            "nodes_to_upsert": [
+                { "kind": "proposal", "title": "Distilled turn", "detail": "From session" }
+            ],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    let base = spawn_mock_llm_server(mock_state.clone()).await;
+
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::ClaudeCode, &claude_root)],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            auto_create_workspace: false,
+            distiller: DistillerConfig {
+                enabled: true,
+                provider: DistillerProvider::OpenAiCompatible,
+                base_url: format!("{base}/v1"),
+                api_key: Some("sk-leak-check".to_string()),
+                model: "gpt-4o-mini".to_string(),
+                debounce_ms: 80,
+                ..DistillerConfig::default()
+            },
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+
+    let proj_dir = claude_root.join("-repo-a");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let log = proj_dir.join("sess-switch-cwd.jsonl");
+
+    // Turn 1 in registered `repo_a`: binds to `ws_a` and distills once.
+    let turn1 = json!({
+        "type": "assistant",
+        "cwd": repo_a.to_string_lossy(),
+        "sessionId": "sess-switch-cwd",
+        "message": {
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [{ "type": "text", "text": "Working on repo-a" }],
+            "usage": { "input_tokens": 10000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 100 }
+        }
+    });
+    fs::write(&log, format!("{turn1}\n").as_bytes()).unwrap();
+
+    let mut saw_turn1_session = false;
+    let mut saw_turn1_distill = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(saw_turn1_session && saw_turn1_distill) {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for turn 1");
+        if let Ok(Ok(ev)) = tokio::time::timeout(rem, rx.recv()).await {
+            match ev {
+                WatcherEvent::SessionUpdated(s) if s.last_input_tokens == 10_000 => {
+                    assert_eq!(s.workspace_id.as_deref(), Some(ws_a_id.as_str()));
+                    assert_eq!(s.topic_id.as_deref(), Some(topic_a_id.as_str()));
+                    saw_turn1_session = true;
+                }
+                WatcherEvent::DistillCompleted(d) if d.workspace_id == ws_a_id => {
+                    saw_turn1_distill = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(mock_state.hits.load(Ordering::SeqCst), 1);
+
+    // Turn 2 switches `cwd` to UNREGISTERED `repo_b` with `auto_create_workspace: false`.
+    // Must report `(None, None)` on SessionUpdated & TurnDelta and trigger 0 distillations into `ws_a`!
+    let turn2 = json!({
+        "type": "assistant",
+        "cwd": repo_b.to_string_lossy(),
+        "sessionId": "sess-switch-cwd",
+        "message": {
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [{ "type": "text", "text": "UNREGISTERED_REPO_B_TURN_MUST_NOT_LEAK" }],
+            "usage": { "input_tokens": 14000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 150 }
+        }
+    });
+    append_bytes(&log, format!("{turn2}\n").as_bytes());
+
+    let mut saw_turn2_session = false;
+    let mut saw_turn2_delta = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(saw_turn2_session && saw_turn2_delta) {
+        let rem = deadline2.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for turn 2");
+        if let Ok(Ok(ev)) = tokio::time::timeout(rem, rx.recv()).await {
+            match ev {
+                WatcherEvent::SessionUpdated(s) if s.last_input_tokens == 14_000 => {
+                    assert_eq!(
+                        s.workspace_id, None,
+                        "unregistered cwd must NOT inherit stale ws_a via COALESCE"
+                    );
+                    assert_eq!(s.topic_id, None);
+                    saw_turn2_session = true;
+                }
+                WatcherEvent::TurnDelta(td)
+                    if td
+                        .turns
+                        .iter()
+                        .any(|t| t.text.contains("UNREGISTERED_REPO_B_TURN_MUST_NOT_LEAK")) =>
+                {
+                    assert_eq!(td.workspace_id, None);
+                    assert_eq!(td.topic_id, None);
+                    saw_turn2_delta = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Wait past debounce window to ensure zero leaked distillation calls hit `ws_a`.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        mock_state.hits.load(Ordering::SeqCst),
+        1,
+        "turn from unregistered repo-b must NEVER distill into ws_a"
+    );
+
+    watcher.shutdown().await;
+}
+
+#[test]
+fn parse_distill_delta_json_rejects_invalid_objects_containing_nested_empty_braces() {
+    // Failing payloads with nested `{}` MUST return `Err` (never silent `Ok(default())`).
+    assert!(parse_distill_delta_json(
+        r#"{"nodes":[{"kind":"goal","title":"Wrong","meta":{}}]}"#
+    )
+    .is_err());
+    assert!(parse_distill_delta_json(r#"{"error":{}}"#).is_err());
+    assert!(parse_distill_delta_json(
+        r#"{"nodes_to_upsert":[{"kind":"bad_kind","title":"X","meta":{}}]}"#
+    )
+    .is_err());
+    assert!(parse_distill_delta_json(r#"Response: {"error":{}}"#).is_err());
+
+    // Valid bare `{}` and fenced `{}` remain accepted as empty deltas.
+    assert!(parse_distill_delta_json("{}").unwrap().is_empty());
+    assert!(parse_distill_delta_json("```json\n{}\n```")
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn distiller_skips_archived_and_deleted_topics_with_zero_llm_calls_and_zero_mutations() {
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_id, archived_topic_id, active_topic_id, deleted_ws_id, deleted_topic_id) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace("/workspace/archive-guard", None)
+            .unwrap();
+        let t_arch = g.create_topic(&ws.id, "Archived Topic", "", true).unwrap();
+        let t_act = g.create_topic(&ws.id, "Active Topic", "", true).unwrap();
+        g.archive_topic(&t_arch.id).unwrap();
+
+        let ws_del = g
+            .get_or_create_workspace("/workspace/deleted-guard", None)
+            .unwrap();
+        let t_del = g.create_topic(&ws_del.id, "Deleted Topic", "", true).unwrap();
+        g.delete_workspace(&ws_del.id).unwrap();
+
+        (ws.id, t_arch.id, t_act.id, ws_del.id, t_del.id)
+    };
+
+    // 1. Direct `apply_distill_delta` rejects archived topic with zero mutations.
+    {
+        let g = store.lock().unwrap();
+        let delta = DistillDelta {
+            nodes_to_upsert: vec![DistillNodeOp {
+                id: None,
+                temp_id: None,
+                kind: NodeKind::Goal,
+                title: "Should not land in archived topic".to_string(),
+                detail: String::new(),
+                status: None,
+                file_anchors: vec![],
+                confidence: None,
+            }],
+            rejections: vec![],
+            acceptances: vec![],
+            edges: vec![],
+        };
+        let stats = apply_distill_delta(
+            &g,
+            &ws_id,
+            &archived_topic_id,
+            AgentSource::Codex,
+            None,
+            &delta,
+        );
+        assert_eq!(stats.nodes_created, 0);
+        assert_eq!(stats.skipped_errors, 1);
+        assert!(g.list_nodes(&archived_topic_id).unwrap().is_empty());
+    }
+
+    // 2. `Distiller::distill_batch` skips BOTH archived and deleted topics BEFORE calling HTTP.
+    let mock_state = MockServerState::new(
+        json!({
+            "nodes_to_upsert": [
+                { "kind": "proposal", "title": "Must not run", "detail": "" }
+            ],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    let base = spawn_mock_llm_server(mock_state.clone()).await;
+
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::OpenAiCompatible,
+        base_url: format!("{base}/v1"),
+        api_key: Some("sk-arch".to_string()),
+        model: "gpt-4o-mini".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    let archived_batch = DistillBatch {
+        session_key: "sess-arch".to_string(),
+        workspace_id: ws_id.clone(),
+        topic_id: archived_topic_id.clone(),
+        source: AgentSource::Codex,
+        log_path: PathBuf::from("/tmp/arch.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "Archived turn", 1)],
+    };
+    assert!(distiller
+        .distill_batch(Arc::clone(&store), &archived_batch)
+        .await
+        .unwrap()
+        .is_none());
+
+    let deleted_batch = DistillBatch {
+        session_key: "sess-del".to_string(),
+        workspace_id: deleted_ws_id,
+        topic_id: deleted_topic_id,
+        source: AgentSource::Codex,
+        log_path: PathBuf::from("/tmp/del.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "Deleted turn", 2)],
+    };
+    assert!(distiller
+        .distill_batch(Arc::clone(&store), &deleted_batch)
+        .await
+        .unwrap()
+        .is_none());
+
+    assert_eq!(
+        mock_state.hits.load(Ordering::SeqCst),
+        0,
+        "archived and deleted topics must incur 0 LLM HTTP calls"
+    );
+
+    // 3. In-flight archive race: topic is archived WHILE HTTP call is running ->
+    // `distill_batch` returns `Ok(None)` and performs 0 graph mutations.
+    let store_for_hook = Arc::clone(&store);
+    let tid_for_hook = active_topic_id.clone();
+    let inflight_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let store_inner = Arc::clone(&store_for_hook);
+            let tid_inner = tid_for_hook.clone();
+            async move {
+                // Archive the topic mid-flight right before returning a valid LLM delta.
+                store_inner
+                    .lock()
+                    .unwrap()
+                    .archive_topic(&tid_inner)
+                    .unwrap();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": r#"{"nodes_to_upsert":[{"kind":"goal","title":"In-flight archived mutation"}]}"#
+                            }
+                        }]
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, inflight_app).await;
+    });
+
+    let inflight_distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::OpenAiCompatible,
+        base_url: format!("http://{addr}/v1"),
+        api_key: Some("sk-inflight".to_string()),
+        model: "gpt-4o-mini".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+    let inflight_batch = DistillBatch {
+        session_key: "sess-inflight".to_string(),
+        workspace_id: ws_id,
+        topic_id: active_topic_id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: PathBuf::from("/tmp/inflight.jsonl"),
+        external_session_id: None,
+        turns: vec![sample_turn(TurnRole::User, "Archived mid-flight", 3)],
+    };
+    assert!(
+        inflight_distiller
+            .distill_batch(Arc::clone(&store), &inflight_batch)
+            .await
+            .unwrap()
+            .is_none(),
+        "topic archived mid-flight must return Ok(None) without emitting DistillCompleted"
+    );
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .list_nodes(&active_topic_id)
+            .unwrap()
+            .is_empty(),
+        "topic archived mid-flight must have 0 mutated nodes"
+    );
+}

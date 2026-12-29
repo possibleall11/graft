@@ -2,8 +2,17 @@
 //! parser across Antigravity, Codex, and Claude Code transcripts, with
 //! debounced asynchronous extraction respecting the Human Authority Lock.
 
+use std::fmt;
+
+use graft_core::ToolKind;
+
+pub mod distiller;
+pub mod error;
+pub mod parsers;
+pub mod watcher;
+
 /// Supported coding agent transcript sources.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentSource {
     Antigravity,
@@ -11,5 +20,63 @@ pub enum AgentSource {
     ClaudeCode,
 }
 
+impl AgentSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude_code",
+        }
+    }
+
+    pub fn from_tool_kind(tool: ToolKind) -> Option<Self> {
+        match tool {
+            ToolKind::Antigravity => Some(Self::Antigravity),
+            ToolKind::Codex => Some(Self::Codex),
+            ToolKind::Claude => Some(Self::ClaudeCode),
+            ToolKind::Human => None,
+        }
+    }
+}
+
+impl From<AgentSource> for ToolKind {
+    fn from(source: AgentSource) -> Self {
+        match source {
+            AgentSource::Antigravity => ToolKind::Antigravity,
+            AgentSource::Codex => ToolKind::Codex,
+            AgentSource::ClaudeCode => ToolKind::Claude,
+        }
+    }
+}
+
+impl fmt::Display for AgentSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Crate semantic version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub use distiller::{
+    apply_distill_delta, build_gemini_url, build_ollama_url, build_openai_url, build_user_prompt,
+    parse_distill_delta_json, DebouncedDistiller, DistillAcceptanceOp, DistillApplyStats,
+    DistillBatch, DistillDelta, DistillEdgeOp, DistillNodeOp, DistillRejectionOp, Distiller,
+    DistillerConfig, DistillerProvider, DEFAULT_DISTILL_DEBOUNCE_MS, DEFAULT_DISTILL_TIMEOUT_MS,
+    DEFAULT_MAX_DELTA_CHARS, DEFAULT_MAX_TURNS_PER_BATCH, MAX_HTTP_RESPONSE_BYTES,
+};
+pub use error::{Result, WatcherError};
+pub use parsers::{
+    compute_session_status, extract_antigravity_session_id, infer_context_limit,
+    is_transcript_file, parse_transcript_incremental, parse_transcript_incremental_with_limit,
+    strip_user_request_tags, CwdProvenance, IncrementalCursor, ParsedTranscriptDelta,
+    SessionHealthStatus, TokenTelemetry, TurnRecord, TurnRole, DEFAULT_ANTIGRAVITY_CONTEXT_LIMIT,
+    DEFAULT_BLOAT_THRESHOLD, DEFAULT_CLAUDE_CONTEXT_LIMIT, DEFAULT_CODEX_CONTEXT_LIMIT,
+    MAX_JSONL_LINE_BYTES,
+};
+pub use watcher::{
+    default_watch_roots, load_session_meta, save_session_meta, DistillCompletedEvent,
+    DistillErrorEvent, PersistedSessionMeta, SessionSnapshot, SessionWatcher, TurnDeltaEvent,
+    WatchRoot, WatcherConfig, WatcherEvent, DEFAULT_EVENT_CHANNEL_CAPACITY,
+    DEFAULT_FALLBACK_SCAN_MS,
+};
