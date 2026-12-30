@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { formatCompactTokens, isSessionBloated, toolBadge } from "../lib/format";
 import type {
   ActiveSessionView,
@@ -8,19 +9,59 @@ import type {
 } from "../types";
 import "./cartoon-office.css";
 
+/** 24-hour teammate standby window: keeps same-day/overnight collaborators seated together. */
+export const TEAMMATE_STANDBY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 /**
- * Resolves the sessions that should actively represent a room in UI scenes and casts:
- * strictly prefers live (`is_active && liveness !== "idle"`) sessions so mixed live+idle
- * rooms never seat >60m idle ghosts at a Round Table or display `圆桌讨论 · 1 AI`.
- * Falls back cleanly to active sessions (e.g. subagent-kept-alive rooms) or `room.sessions`.
+ * Resolves ALL participating sessions that should represent a Goal/room together:
+ * - Always includes ALL `is_active` sessions whose liveness is `"running"` or `"recent"`
+ *   (backend uses a 6-hour recent window), PLUS any `"idle"` teammates in the same Goal
+ *   whose `last_event_at` is within 24 hours (so earlier-today/overnight collaborators stay
+ *   seated together at the Round Table as calm standby teammates, while ancient >24h ghosts
+ *   stay excluded).
+ * - Only if a room has 0 sessions within 24h (e.g. an archived/hibernating room in `休眠工位`),
+ *   falls back to up to 6 most recent active sessions of that room.
  */
 export function getRoomDisplaySessions(room: OfficeRoomView): ActiveSessionView[] {
-  const activeLive = room.sessions.filter(
-    (sv) => sv.session.is_active && (sv.liveness ?? room.liveness) !== "idle",
-  );
-  if (activeLive.length > 0) return activeLive;
+  const now = Date.now();
+  const participating = room.sessions.filter((sv) => {
+    if (!sv.session.is_active) return false;
+    const liveness = sv.liveness ?? room.liveness;
+    if (liveness !== "idle") return true;
+    const ts = Date.parse(sv.session.last_event_at);
+    return Number.isFinite(ts) && now - ts <= TEAMMATE_STANDBY_WINDOW_MS;
+  });
+  if (participating.length > 0) return participating;
+
   const activeAny = room.sessions.filter((sv) => sv.session.is_active);
-  return activeAny.length > 0 ? activeAny : room.sessions;
+  if (activeAny.length > 0) return activeAny.slice(0, 6);
+  return room.sessions.slice(0, 6);
+}
+
+/**
+ * Assigns distinct numbered coworker labels (`AGY·1`, `AGY·2`, `CDX`, `CLD`) whenever 2+
+ * participating sessions in the same room share a `ToolKind`.
+ */
+export function buildCoworkerLabelMap(
+  sessions: ActiveSessionView[],
+): Map<string, string> {
+  const totals = new Map<ToolKind, number>();
+  for (const sv of sessions) {
+    totals.set(sv.session.tool, (totals.get(sv.session.tool) ?? 0) + 1);
+  }
+  const seen = new Map<ToolKind, number>();
+  const labels = new Map<string, string>();
+  for (const sv of sessions) {
+    const base = toolBadge(sv.session.tool);
+    if ((totals.get(sv.session.tool) ?? 0) >= 2) {
+      const nextIdx = (seen.get(sv.session.tool) ?? 0) + 1;
+      seen.set(sv.session.tool, nextIdx);
+      labels.set(sv.session.id, `${base}·${nextIdx}`);
+    } else {
+      labels.set(sv.session.id, base);
+    }
+  }
+  return labels;
 }
 
 // =============================================================================
@@ -64,14 +105,14 @@ export function getToolAccentClasses(tool: ToolKind): {
   }
 }
 
-export function livenessLabel(liveness: SessionLiveness): string {
+export function livenessLabel(liveness: SessionLiveness, standby = false): string {
   switch (liveness) {
     case "running":
       return "工作中";
     case "recent":
       return "近期活跃";
     case "idle":
-      return "休眠中";
+      return standby ? "今日待命" : "休眠中";
   }
 }
 
@@ -82,7 +123,7 @@ export function subagentStatusLabel(status: SubagentStatus): string {
     case "waiting":
       return "待命中";
     case "completed":
-      return "已完成";
+      return "刚完成";
   }
 }
 
@@ -93,6 +134,7 @@ export function subagentStatusLabel(status: SubagentStatus): string {
 export interface ToolCartoonAvatarProps {
   tool: ToolKind;
   liveness?: SessionLiveness;
+  standby?: boolean;
   bloated?: boolean;
   size?: number;
   compact?: boolean;
@@ -103,6 +145,7 @@ export interface ToolCartoonAvatarProps {
 export function ToolCartoonAvatar({
   tool,
   liveness = "running",
+  standby = false,
   bloated = false,
   size = 44,
   compact = false,
@@ -114,6 +157,7 @@ export function ToolCartoonAvatar({
       return (
         <SpaceCatSprite
           liveness={liveness}
+          standby={standby}
           bloated={bloated}
           size={size}
           compact={compact}
@@ -125,6 +169,7 @@ export function ToolCartoonAvatar({
       return (
         <TerminalBotSprite
           liveness={liveness}
+          standby={standby}
           bloated={bloated}
           size={size}
           compact={compact}
@@ -136,6 +181,7 @@ export function ToolCartoonAvatar({
       return (
         <CraftsmanOwlFoxSprite
           liveness={liveness}
+          standby={standby}
           bloated={bloated}
           size={size}
           compact={compact}
@@ -147,6 +193,7 @@ export function ToolCartoonAvatar({
       return (
         <SpaceCatSprite
           liveness={liveness}
+          standby={standby}
           bloated={bloated}
           size={size}
           compact={compact}
@@ -159,6 +206,7 @@ export function ToolCartoonAvatar({
 
 interface CharacterSpriteProps {
   liveness: SessionLiveness;
+  standby: boolean;
   bloated: boolean;
   size: number;
   compact: boolean;
@@ -169,10 +217,12 @@ interface CharacterSpriteProps {
 /**
  * Antigravity (`AGY`): Zero-Gravity Space Cat
  * Indigo/sky cosmic cat with floating orbit halo, blinking eyes, wiggly typing paws on
- * a glowing holo-pad when `running`, curled nap + Zzz when `idle`, sweat drop when `bloated`.
+ * a glowing holo-pad when `running`, calm relaxed standby at table when `standby`,
+ * curled nap + Zzz when sleeping `idle`, sweat drop when `bloated`.
  */
 function SpaceCatSprite({
   liveness,
+  standby,
   bloated,
   size,
   compact,
@@ -181,12 +231,16 @@ function SpaceCatSprite({
 }: CharacterSpriteProps) {
   const isRunning = liveness === "running";
   const isIdle = liveness === "idle";
+  const isSleeping = isIdle && !standby;
+  const isStandby = isIdle && standby;
   const delayStyle = animDelayMs > 0 ? { animationDelay: `${animDelayMs}ms` } : undefined;
   const bodyAnim = isRunning
     ? "office-cat-float"
     : liveness === "recent"
       ? "office-recent-breathe"
-      : "";
+      : isStandby
+        ? "office-standby-breathe"
+        : "";
 
   return (
     <svg
@@ -202,7 +256,7 @@ function SpaceCatSprite({
         <ellipse
           cx="24"
           cy="44.5"
-          rx={isIdle ? 11 : 9}
+          rx={isSleeping ? 11 : 9}
           ry="2"
           fill="#4338CA"
           fillOpacity="0.16"
@@ -247,7 +301,7 @@ function SpaceCatSprite({
         {/* Torso / Spacesuit (full pose) */}
         {!compact && (
           <g>
-            {isIdle ? (
+            {isSleeping ? (
               /* Cozy curled napping body + wrapped tail */
               <g>
                 <ellipse
@@ -348,7 +402,7 @@ function SpaceCatSprite({
         />
 
         {/* Eyes & Mouth by State */}
-        {isIdle ? (
+        {isSleeping ? (
           <g>
             {/* Peaceful closed sleeping eyes */}
             <path
@@ -365,6 +419,20 @@ function SpaceCatSprite({
             />
             <path
               d="M22.8 24.5Q24 25.6 25.2 24.5"
+              stroke="#2E2564"
+              strokeWidth="1.25"
+              strokeLinecap="round"
+            />
+          </g>
+        ) : isStandby ? (
+          <g>
+            {/* Relaxed calm standby eyes at the table */}
+            <ellipse cx="19.4" cy="21.4" rx="1.7" ry="1.6" fill="#2E2564" fillOpacity="0.86" />
+            <ellipse cx="28.6" cy="21.4" rx="1.7" ry="1.6" fill="#2E2564" fillOpacity="0.86" />
+            <circle cx="18.9" cy="20.8" r="0.6" fill="#FFFFFF" />
+            <circle cx="28.1" cy="20.8" r="0.6" fill="#FFFFFF" />
+            <path
+              d="M22.4 24.5Q24 25.4 25.6 24.5"
               stroke="#2E2564"
               strokeWidth="1.25"
               strokeLinecap="round"
@@ -484,8 +552,8 @@ function SpaceCatSprite({
         />
       )}
 
-      {/* Sleepy Zzz when idle */}
-      {isIdle && (
+      {/* Sleepy Zzz when sleeping idle */}
+      {isSleeping && (
         <g>
           <text
             x="35"
@@ -520,6 +588,7 @@ function SpaceCatSprite({
  */
 function TerminalBotSprite({
   liveness,
+  standby,
   bloated,
   size,
   compact,
@@ -528,12 +597,16 @@ function TerminalBotSprite({
 }: CharacterSpriteProps) {
   const isRunning = liveness === "running";
   const isIdle = liveness === "idle";
+  const isSleeping = isIdle && !standby;
+  const isStandby = isIdle && standby;
   const delayStyle = animDelayMs > 0 ? { animationDelay: `${animDelayMs}ms` } : undefined;
   const bodyAnim = isRunning
     ? "office-bot-bob"
     : liveness === "recent"
       ? "office-recent-breathe"
-      : "";
+      : isStandby
+        ? "office-standby-breathe"
+        : "";
 
   return (
     <svg
@@ -646,7 +719,7 @@ function TerminalBotSprite({
         )}
 
         {/* Phosphor Eyes & Expressions */}
-        {isIdle ? (
+        {isSleeping ? (
           <g>
             <line
               x1="17.5"
@@ -667,6 +740,19 @@ function TerminalBotSprite({
               strokeLinecap="round"
             />
             <circle cx="24" cy="25.8" r="0.9" fill="#34D399" opacity="0.6" />
+          </g>
+        ) : isStandby ? (
+          <g>
+            {/* Calm standby phosphor dots */}
+            <circle cx="19.3" cy="21.9" r="1.6" fill="#6EE7B7" fillOpacity="0.78" />
+            <circle cx="28.7" cy="21.9" r="1.6" fill="#6EE7B7" fillOpacity="0.78" />
+            <path
+              d="M22.4 25.7H25.6"
+              stroke="#6EE7B7"
+              strokeWidth="1.3"
+              strokeLinecap="round"
+              opacity="0.82"
+            />
           </g>
         ) : bloated ? (
           <g>
@@ -821,8 +907,8 @@ function TerminalBotSprite({
         </g>
       )}
 
-      {/* Sleepy Zzz when idle */}
-      {isIdle && (
+      {/* Sleepy Zzz when sleeping idle */}
+      {isSleeping && (
         <g>
           <text
             x="36"
@@ -857,6 +943,7 @@ function TerminalBotSprite({
  */
 function CraftsmanOwlFoxSprite({
   liveness,
+  standby,
   bloated,
   size,
   compact,
@@ -865,12 +952,16 @@ function CraftsmanOwlFoxSprite({
 }: CharacterSpriteProps) {
   const isRunning = liveness === "running";
   const isIdle = liveness === "idle";
+  const isSleeping = isIdle && !standby;
+  const isStandby = isIdle && standby;
   const delayStyle = animDelayMs > 0 ? { animationDelay: `${animDelayMs}ms` } : undefined;
   const bodyAnim = isRunning
     ? "office-owl-sway"
     : liveness === "recent"
       ? "office-recent-breathe"
-      : "";
+      : isStandby
+        ? "office-standby-breathe"
+        : "";
 
   return (
     <svg
@@ -965,7 +1056,7 @@ function CraftsmanOwlFoxSprite({
         />
 
         {/* Eyes Behind Round Craftsman Glasses */}
-        {isIdle ? (
+        {isSleeping ? (
           <g>
             <path
               d="M17.2 22.2Q19 23.6 20.8 22.2"
@@ -979,6 +1070,13 @@ function CraftsmanOwlFoxSprite({
               strokeWidth="1.5"
               strokeLinecap="round"
             />
+          </g>
+        ) : isStandby ? (
+          <g>
+            <circle cx="19" cy="22.1" r="1.55" fill="#431407" fillOpacity="0.86" />
+            <circle cx="29" cy="22.1" r="1.55" fill="#431407" fillOpacity="0.86" />
+            <circle cx="18.5" cy="21.5" r="0.55" fill="#FFFFFF" />
+            <circle cx="28.5" cy="21.5" r="0.55" fill="#FFFFFF" />
           </g>
         ) : (
           <g className="office-eye-blink" style={delayStyle}>
@@ -1086,8 +1184,8 @@ function CraftsmanOwlFoxSprite({
         </g>
       )}
 
-      {/* Sleepy Zzz when idle */}
-      {isIdle && (
+      {/* Sleepy Zzz when sleeping idle */}
+      {isSleeping && (
         <g>
           <text
             x="35.5"
@@ -1134,7 +1232,7 @@ export function inferSubagentArchetype(
   if (/(audit|review|verify|qa|check|inspect|lint|security|guard)/.test(text)) {
     return "detective";
   }
-  if (/(ui|css|pill|design|style|sprite|frontend|ux|visual|canvas|icon|layout)/.test(text)) {
+  if (/(?:\b(?:ui|ux)\b|css|pill|design|style|sprite|frontend|visual|canvas|icon|layout)/.test(text)) {
     return "artist";
   }
   if (/(research|explore|search|investigat|scout|read|doc|plan|discover|crawl)/.test(text)) {
@@ -1405,45 +1503,134 @@ export function SubagentMiniSprite({
 // 3. Illustrated Office Room Stage (Single-AI Desk & Multi-AI Round Table)
 // =============================================================================
 
-function getToolDotColor(tool: ToolKind): string {
-  switch (tool) {
-    case "antigravity":
-      return "bg-indigo-500 dark:bg-indigo-400";
-    case "codex":
-      return "bg-emerald-500 dark:bg-emerald-400";
-    case "claude":
-      return "bg-orange-500 dark:bg-orange-400";
-    case "human":
-      return "bg-neutral-500 dark:bg-neutral-400";
+function NameplateLivenessDot({
+  liveness,
+}: {
+  liveness: SessionLiveness;
+}) {
+  if (liveness === "running") {
+    return (
+      <span className="relative flex h-[6px] w-[6px] shrink-0 items-center justify-center">
+        <span className="office-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+        <span className="relative inline-flex h-[5px] w-[5px] rounded-full bg-emerald-500 dark:bg-emerald-400" />
+      </span>
+    );
   }
+  if (liveness === "recent") {
+    return (
+      <span className="h-[5px] w-[5px] shrink-0 rounded-full bg-sky-500 dark:bg-sky-400" />
+    );
+  }
+  return (
+    <span className="h-[5px] w-[5px] shrink-0 rounded-full bg-slate-400 dark:bg-slate-500" />
+  );
+}
+
+function SubagentCompletedCheck() {
+  return (
+    <svg
+      width="9"
+      height="9"
+      viewBox="0 0 10 10"
+      fill="none"
+      className="shrink-0"
+      aria-hidden="true"
+    >
+      <circle cx="5" cy="5" r="4.4" fill="#10B981" fillOpacity="0.18" />
+      <path
+        d="M3 5.2L4.4 6.6L7.2 3.5"
+        stroke="#059669"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="dark:stroke-emerald-300"
+      />
+    </svg>
+  );
+}
+
+function getArcOffsetClass(count: number, idx: number): string {
+  if (count <= 2) return "";
+  if (count === 3) {
+    return idx === 1 ? "-translate-y-[4px]" : "translate-y-[1px]";
+  }
+  if (count === 4) {
+    return idx === 1 || idx === 2 ? "-translate-y-[4px]" : "translate-y-[2px]";
+  }
+  if (count === 5) {
+    if (idx === 2) return "-translate-y-[5px]";
+    if (idx === 1 || idx === 3) return "-translate-y-[1.5px]";
+    return "translate-y-[3px]";
+  }
+  if (idx === 2 || idx === 3) return "-translate-y-[5px]";
+  if (idx === 1 || idx === 4) return "-translate-y-[1px]";
+  return "translate-y-[3.5px]";
 }
 
 interface OfficeRoomStageProps {
   room: OfficeRoomView;
   bloatThreshold: number;
   variant?: "office" | "pet";
+  onExpandOffice?: () => void;
 }
 
 export function OfficeRoomStage({
   room,
   bloatThreshold,
   variant = "office",
+  onExpandOffice,
 }: OfficeRoomStageProps) {
   const displaySessions = getRoomDisplaySessions(room);
   const isRoundTable = displaySessions.length >= 2;
+  const isWideTeam = displaySessions.length >= 4;
   const visibleSubagents = room.subagents;
   const hasMultipleParentTools =
     new Set(visibleSubagents.map((sub) => sub.parent_tool)).size > 1;
+  const subagentsParadeRef = useRef<HTMLDivElement | null>(null);
+  // Gate `noScrollLimit` on wide team (`>= 4` AIs -> `352px` win) vs `280px`/`304px` wins
+  // so 4 subagents on `304px` (2-3 AI) cleanly scroll via `overflow-x-auto` + wheel.
+  const noScrollLimit = isWideTeam ? 4 : 3;
+  const subagentsOverflowing = visibleSubagents.length > noScrollLimit;
+
+  // Native non-passive vertical->horizontal wheel scrolling on naked subagent parade
+  // when >4 mini-bots on wider team pet (or >3 on narrow solo desk).
+  useEffect(() => {
+    const el = subagentsParadeRef.current;
+    if (!el || variant !== "pet" || !subagentsOverflowing) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      const maxScroll = el.scrollWidth - el.clientWidth;
+      if (maxScroll <= 1) return;
+
+      const delta =
+        e.deltaMode === 1
+          ? e.deltaY * 24
+          : e.deltaMode === 2
+            ? e.deltaY * el.clientWidth
+            : e.deltaY;
+      const prev = el.scrollLeft;
+      const next = Math.max(0, Math.min(maxScroll, prev + delta));
+      if (Math.abs(next - prev) > 0.5) {
+        el.scrollLeft = next;
+        e.preventDefault();
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, [subagentsOverflowing, variant]);
 
   if (variant === "pet") {
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-transparent">
+      <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col items-center justify-center bg-transparent">
         {isRoundTable ? (
           <PetRoundTableScene
             room={room}
             sessions={displaySessions}
             bloatThreshold={bloatThreshold}
             compact={visibleSubagents.length > 0}
+            onExpandOffice={onExpandOffice}
           />
         ) : (
           <PetSingleDeskScene
@@ -1454,17 +1641,19 @@ export function OfficeRoomStage({
           />
         )}
 
-        {/* Naked Dispatched Subagent Mini-Bots bustling directly in open air beneath the desk */}
+        {/* Naked Dispatched Subagent Mini-Bots (working + waiting + recently completed) */}
         {visibleSubagents.length > 0 && (
           <div
+            ref={subagentsParadeRef}
             data-pet-subagents="true"
-            className={`pet-no-scrollbar mt-0.5 flex h-[46px] w-full shrink-0 items-end gap-2 bg-transparent px-1.5 pt-[2px] pb-[6px] ${
-              visibleSubagents.length <= 3
-                ? "justify-center overflow-visible"
-                : "justify-start overflow-x-auto"
+            className={`pet-no-scrollbar mt-1 flex h-[46px] w-full min-w-0 shrink-0 items-end bg-transparent px-1.5 pt-[3px] pb-[6px] ${
+              !subagentsOverflowing
+                ? `justify-center overflow-visible ${visibleSubagents.length >= 3 ? "gap-1.5" : "gap-2"}`
+                : "justify-start gap-1.5 overflow-x-auto"
             }`}
           >
             {visibleSubagents.map((sub, idx) => {
+              const isCompleted = sub.status === "completed";
               const tooltipParts = [
                 sub.name,
                 sub.role ? `角色: ${sub.role}` : null,
@@ -1472,11 +1661,30 @@ export function OfficeRoomStage({
                 `来源: ${toolBadge(sub.parent_tool)} · ${subagentStatusLabel(sub.status)}`,
               ].filter(Boolean);
 
+              const pillNameCapClass = subagentsOverflowing
+                ? "max-w-[54px]"
+                : visibleSubagents.length === 1
+                  ? "max-w-[132px]"
+                  : visibleSubagents.length === 2
+                    ? isRoundTable
+                      ? "max-w-[92px]"
+                      : "max-w-[84px]"
+                    : visibleSubagents.length === 3
+                      ? isWideTeam
+                        ? "max-w-[74px]"
+                        : isRoundTable
+                          ? "max-w-[58px]"
+                          : "max-w-[50px]"
+                      : "max-w-[48px]";
+
               return (
                 <div
                   key={sub.id}
+                  data-subagent-status={sub.status}
                   title={tooltipParts.join(" | ")}
-                  className="flex shrink-0 flex-col items-center"
+                  className={`flex shrink-0 flex-col items-center ${
+                    isCompleted ? "opacity-90" : ""
+                  }`}
                 >
                   <SubagentMiniSprite
                     name={sub.name}
@@ -1486,32 +1694,38 @@ export function OfficeRoomStage({
                     animDelayMs={idx * 160}
                     className="pet-minibot-shadow relative z-10 -mb-[3px] shrink-0"
                   />
-                  <div className="pet-glass-surface relative z-20 flex h-[16px] items-center gap-1 rounded-full px-1.5 text-[8.5px] leading-none ring-1 ring-black/[0.11] dark:ring-white/[0.16]">
+                  <div
+                    className={`pet-glass-surface relative z-20 flex h-[16px] items-center gap-1 rounded-full px-1.5 text-[8.5px] leading-none ring-1 ${
+                      isCompleted
+                        ? "ring-emerald-500/35 dark:ring-emerald-400/35"
+                        : "ring-black/[0.11] dark:ring-white/[0.16]"
+                    }`}
+                  >
                     <span
-                      className={`truncate font-medium text-neutral-900 dark:text-neutral-50 ${
-                        visibleSubagents.length === 1
-                          ? "max-w-[132px]"
-                          : visibleSubagents.length === 2
-                            ? "max-w-[84px]"
-                            : "max-w-[66px]"
-                      }`}
+                      className={`truncate font-medium ${
+                        isCompleted
+                          ? "text-slate-600 dark:text-slate-300"
+                          : "text-neutral-900 dark:text-neutral-50"
+                      } ${pillNameCapClass}`}
                     >
                       {sub.name}
                     </span>
-                    <span className="relative flex h-1.5 w-1.5 shrink-0 items-center justify-center">
-                      {sub.status === "working" && (
-                        <span className="office-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
-                      )}
-                      <span
-                        className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
-                          sub.status === "working"
-                            ? "bg-emerald-500 dark:bg-emerald-400"
-                            : sub.status === "waiting"
-                              ? "bg-amber-500 dark:bg-amber-400"
-                              : "bg-neutral-400"
-                        }`}
-                      />
-                    </span>
+                    {isCompleted ? (
+                      <SubagentCompletedCheck />
+                    ) : (
+                      <span className="relative flex h-1.5 w-1.5 shrink-0 items-center justify-center">
+                        {sub.status === "working" && (
+                          <span className="office-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                        )}
+                        <span
+                          className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
+                            sub.status === "working"
+                              ? "bg-emerald-500 dark:bg-emerald-400"
+                              : "bg-amber-500 dark:bg-amber-400"
+                          }`}
+                        />
+                      </span>
+                    )}
                   </div>
                 </div>
               );
@@ -1521,6 +1735,10 @@ export function OfficeRoomStage({
       </div>
     );
   }
+
+  const completedSubagentCount = visibleSubagents.filter(
+    (s) => s.status === "completed",
+  ).length;
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -1547,15 +1765,17 @@ export function OfficeRoomStage({
                 className={`h-1.5 w-1.5 rounded-full ${
                   room.active_subagent_count > 0
                     ? "bg-emerald-500 dark:bg-emerald-400"
-                    : "bg-neutral-400"
+                    : "bg-slate-400"
                 }`}
               />
               <span>派遣子 Agent 协助区</span>
             </span>
             <span className="font-mono tabular-nums">
-              {room.active_subagent_count > 0
-                ? `${room.active_subagent_count} 运行 · 共 ${visibleSubagents.length}`
-                : `${visibleSubagents.length} 助手`}
+              {room.active_subagent_count > 0 && completedSubagentCount > 0
+                ? `${room.active_subagent_count} 活跃 · ${completedSubagentCount} 刚完成`
+                : room.active_subagent_count > 0
+                  ? `${room.active_subagent_count} 运行中`
+                  : `${completedSubagentCount} 刚完成`}
             </span>
           </div>
 
@@ -1601,15 +1821,16 @@ export function OfficeRoomStage({
                     )}
                   </div>
                   <span
-                    className={`shrink-0 rounded-full px-1.5 py-[1px] font-mono text-[9px] font-medium ${
+                    className={`inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-[1px] font-mono text-[9px] font-medium ${
                       sub.status === "working"
                         ? "bg-emerald-500/15 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
                         : sub.status === "waiting"
                           ? "bg-amber-500/12 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
-                          : "bg-neutral-500/12 text-neutral-600 dark:bg-white/[0.08] dark:text-neutral-300"
+                          : "bg-slate-500/12 text-slate-600 ring-1 ring-emerald-500/25 dark:bg-white/[0.08] dark:text-slate-300 dark:ring-emerald-400/25"
                     }`}
                   >
-                    {subagentStatusLabel(sub.status)}
+                    {sub.status === "completed" && <SubagentCompletedCheck />}
+                    <span>{subagentStatusLabel(sub.status)}</span>
                   </span>
                 </div>
               );
@@ -1768,7 +1989,7 @@ function SingleDeskScene({
   );
 }
 
-/** Multi-AI Shared-Topic Round Discussion Table Scene (圆桌讨论) */
+/** Multi-AI Shared-Topic Round Discussion Table Scene (圆桌讨论 — up to 6 seated) */
 function RoundTableScene({
   room,
   sessions,
@@ -1778,9 +1999,16 @@ function RoundTableScene({
   sessions: ActiveSessionView[];
   bloatThreshold: number;
 }) {
-  const seated = sessions.slice(0, 4);
+  const seated = sessions.slice(0, 6);
   const overflowCount = Math.max(0, sessions.length - seated.length);
   const isRunning = room.liveness === "running";
+  const labelMap = buildCoworkerLabelMap(sessions);
+  const tableWidth = seated.length <= 3 ? 216 : seated.length === 4 ? 248 : 284;
+  const cx = tableWidth / 2;
+  const tableRx = tableWidth / 2 - 18;
+  const innerRx = Math.max(60, tableRx - 14);
+  const shadowRx = Math.max(70, tableRx - 6);
+  const mugOffset = Math.round(tableRx * 0.56);
 
   return (
     <div className="office-stage-roundtable relative flex flex-col gap-2 overflow-hidden rounded-lg border border-black/[0.07] px-2.5 py-2 dark:border-white/[0.09]">
@@ -1814,73 +2042,99 @@ function RoundTableScene({
           </span>
         </div>
 
-        {/* Row of Seated Cartoon Characters Around the Round Table */}
+        {/* Semicircular Arc of Seated Cartoon Characters Around the Round Table */}
         <div
           className={`relative z-10 flex w-full items-end justify-center pt-1 ${
-            seated.length <= 2 ? "gap-5" : "gap-2.5"
+            seated.length <= 2
+              ? "gap-6"
+              : seated.length === 3
+                ? "gap-3"
+                : seated.length === 4
+                  ? "gap-1.5"
+                  : seated.length === 5
+                    ? "gap-1"
+                    : "gap-0.5"
           }`}
         >
           {seated.map((sv, idx) => {
             const live: SessionLiveness = sv.liveness ?? room.liveness;
+            const isStandby = live === "idle" && room.liveness !== "idle";
             const bloated =
               sv.session.is_active &&
               live !== "idle" &&
               isSessionBloated(sv, bloatThreshold);
+            const label = labelMap.get(sv.session.id) ?? toolBadge(sv.session.tool);
+            const arcOffset = getArcOffsetClass(seated.length, idx);
+            const avatarSize =
+              seated.length >= 6
+                ? 34
+                : seated.length === 5
+                  ? 37
+                  : seated.length === 4
+                    ? 40
+                    : 44;
+
             return (
               <div
                 key={sv.session.id}
-                className="flex flex-col items-center"
-                title={`${toolBadge(sv.session.tool)} · ${formatCompactTokens(sv.session.input_tokens)} (${Math.round(sv.usage_ratio * 100)}%)`}
+                className={`flex flex-col items-center ${arcOffset} ${
+                  isStandby ? "opacity-85" : ""
+                }`}
+                title={`${label} · ${livenessLabel(live, isStandby)} · ${formatCompactTokens(sv.session.input_tokens)} (${Math.round(sv.usage_ratio * 100)}%)`}
               >
                 <ToolCartoonAvatar
                   tool={sv.session.tool}
                   liveness={live}
+                  standby={isStandby}
                   bloated={bloated}
-                  size={seated.length >= 4 ? 40 : 44}
-                  animDelayMs={idx * 240}
+                  size={avatarSize}
+                  animDelayMs={idx * 220}
                 />
               </div>
             );
           })}
           {overflowCount > 0 && (
-            <span className="mb-3 rounded-full border border-black/[0.1] bg-white/90 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-neutral-700 dark:border-white/[0.14] dark:bg-[#232530] dark:text-neutral-200">
+            <span
+              title={`还有 ${overflowCount} 个会话参与该话题`}
+              className="mb-3 rounded-full border border-black/[0.1] bg-white/90 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-neutral-700 dark:border-white/[0.14] dark:bg-[#232530] dark:text-neutral-200"
+            >
               +{overflowCount}
             </span>
           )}
         </div>
 
-        {/* Illustrated Oval Round Discussion Table Foreground */}
+        {/* Dynamic Illustrated Oval Round Discussion Table Foreground */}
         <svg
-          width="240"
+          width={tableWidth}
           height="24"
-          viewBox="0 0 240 24"
+          viewBox={`0 0 ${tableWidth} 24`}
           fill="none"
-          className="-mt-3 z-20 w-full max-w-[244px]"
+          className="-mt-3 z-20 max-w-full shrink-0"
           aria-hidden="true"
         >
           {/* Table shadow */}
-          <ellipse cx="120" cy="19.5" rx="92" ry="3.8" fill="#78350F" fillOpacity="0.14" />
+          <ellipse cx={cx} cy="19.5" rx={shadowRx} ry="3.8" fill="#78350F" fillOpacity="0.14" />
           {/* Table rim & warm wood tabletop */}
           <ellipse
-            cx="120"
+            cx={cx}
             cy="12.5"
-            rx="98"
+            rx={tableRx}
             ry="8.5"
             fill="#FDE68A"
             stroke="#92400E"
             strokeWidth="1.35"
           />
           <ellipse
-            cx="120"
+            cx={cx}
             cy="11.2"
-            rx="84"
+            rx={innerRx}
             ry="5.2"
             fill="#FEF3C7"
             fillOpacity="0.65"
           />
-          {/* Tiny shared blueprint / notes sheet on center of round table */}
+          {/* Shared blueprint / notes sheet on center of round table */}
           <rect
-            x="105"
+            x={cx - 15}
             y="8.4"
             width="30"
             height="7.5"
@@ -1889,43 +2143,54 @@ function RoundTableScene({
             stroke="#64748B"
             strokeWidth="0.9"
           />
-          <line x1="109" y1="10.8" x2="124" y2="10.8" stroke="#6366F1" strokeWidth="1" strokeLinecap="round" />
-          <line x1="109" y1="13.2" x2="130" y2="13.2" stroke="#10B981" strokeWidth="1" strokeLinecap="round" />
-          {/* Two tiny coffee mugs on table edges */}
-          <circle cx="76" cy="11.8" r="2.6" fill="#FFFFFF" stroke="#92400E" strokeWidth="0.9" />
-          <circle cx="76" cy="11.8" r="1.4" fill="#92400E" />
-          <circle cx="164" cy="11.8" r="2.6" fill="#FFFFFF" stroke="#92400E" strokeWidth="0.9" />
-          <circle cx="164" cy="11.8" r="1.4" fill="#B45309" />
+          <line x1={cx - 11} y1="10.8" x2={cx + 4} y2="10.8" stroke="#6366F1" strokeWidth="1" strokeLinecap="round" />
+          <line x1={cx - 11} y1="13.2" x2={cx + 10} y2="13.2" stroke="#10B981" strokeWidth="1" strokeLinecap="round" />
+          {/* Tiny coffee mugs symmetrically seated on table edges */}
+          <circle cx={cx - mugOffset} cy="11.8" r="2.6" fill="#FFFFFF" stroke="#92400E" strokeWidth="0.9" />
+          <circle cx={cx - mugOffset} cy="11.8" r="1.4" fill="#92400E" />
+          <circle cx={cx + mugOffset} cy="11.8" r="2.6" fill="#FFFFFF" stroke="#92400E" strokeWidth="0.9" />
+          <circle cx={cx + mugOffset} cy="11.8" r="1.4" fill="#B45309" />
         </svg>
       </div>
 
       {/* Participant Context Gauge Strip */}
       <div className="grid grid-cols-2 gap-1">
         {sessions.map((sv) => {
+          const live: SessionLiveness = sv.liveness ?? room.liveness;
+          const isStandby = live === "idle" && room.liveness !== "idle";
           const bloated =
             sv.session.is_active &&
-            (sv.liveness ?? room.liveness) !== "idle" &&
+            live !== "idle" &&
             isSessionBloated(sv, bloatThreshold);
           const pct = Math.min(100, Math.round(sv.usage_ratio * 100));
           const accent = getToolAccentClasses(sv.session.tool);
+          const label = labelMap.get(sv.session.id) ?? toolBadge(sv.session.tool);
           return (
             <div
               key={sv.session.id}
-              className={`flex items-center gap-1.5 rounded-md border px-1.5 py-1 text-[9.5px] ${
+              title={`${label} · ${livenessLabel(live, isStandby)} · ${formatCompactTokens(sv.session.input_tokens)} (${pct}%)${sv.model ? ` · ${sv.model}` : ""}`}
+              className={`flex items-center gap-1 rounded-md border px-1.5 py-1 text-[9.5px] ${
                 bloated
                   ? "border-amber-500/35 bg-amber-500/10 dark:border-amber-400/35 dark:bg-amber-400/10"
-                  : "border-black/[0.06] bg-white/75 dark:border-white/[0.08] dark:bg-[#1E2028]/80"
+                  : isStandby
+                    ? "border-black/[0.05] bg-white/55 opacity-80 dark:border-white/[0.07] dark:bg-[#1E2028]/60"
+                    : "border-black/[0.06] bg-white/75 dark:border-white/[0.08] dark:bg-[#1E2028]/80"
               }`}
             >
+              <NameplateLivenessDot liveness={live} />
               <span
                 className={`shrink-0 rounded border px-1 py-[0.5px] font-mono text-[8.5px] font-semibold ${accent.badge}`}
               >
-                {toolBadge(sv.session.tool)}
+                {label}
               </span>
               <div className="h-1 flex-1 overflow-hidden rounded-full bg-black/[0.08] dark:bg-white/[0.1]">
                 <div
                   className={`h-full rounded-full ${
-                    bloated ? "bg-amber-500 dark:bg-amber-400" : accent.bar
+                    bloated
+                      ? "bg-amber-500 dark:bg-amber-400"
+                      : isStandby
+                        ? "bg-slate-400 dark:bg-slate-500"
+                        : accent.bar
                   }`}
                   style={{ width: `${Math.max(5, pct)}%` }}
                 />
@@ -1934,7 +2199,9 @@ function RoundTableScene({
                 className={`shrink-0 font-mono font-semibold tabular-nums ${
                   bloated
                     ? "text-amber-700 dark:text-amber-300"
-                    : "text-neutral-600 dark:text-neutral-300"
+                    : isStandby
+                      ? "text-slate-500 dark:text-slate-400"
+                      : "text-neutral-600 dark:text-neutral-300"
                 }`}
               >
                 {pct}%
@@ -1974,7 +2241,9 @@ function PetSingleDeskScene({
   return (
     <div
       data-pet-scene="single-desk"
-      className="relative flex min-h-0 w-full flex-1 flex-col items-center justify-center bg-transparent"
+      className={`relative flex min-h-0 w-full flex-col items-center justify-center bg-transparent ${
+        compact ? "shrink-0" : "flex-1"
+      }`}
     >
       {/* Floating Animated Thought / Work Bubble Directly in Open Air */}
       {liveness !== "idle" && (
@@ -2238,18 +2507,14 @@ function PetSingleDeskScene({
         className="relative z-30 -mt-1 flex items-center justify-center"
       >
         <div
-          title={`${room.workspace_name} · ${toolBadge(tool)} · ${formatCompactTokens(tokens)} (${pct}%)`}
+          title={`${room.workspace_name} · ${toolBadge(tool)} · ${livenessLabel(liveness)} · ${formatCompactTokens(tokens)} (${pct}%)`}
           className={`pet-glass-surface flex h-[19px] items-center gap-1.5 rounded-full px-2 font-mono text-[9px] font-semibold tabular-nums ring-1 ${
             bloated
               ? "text-amber-800 ring-amber-500/55 dark:text-amber-200 dark:ring-amber-400/55"
               : "text-neutral-900 ring-black/[0.11] dark:text-neutral-50 dark:ring-white/[0.16]"
           }`}
         >
-          <span
-            className={`h-[5.5px] w-[5.5px] shrink-0 rounded-full ${
-              bloated ? "bg-amber-500 dark:bg-amber-400" : getToolDotColor(tool)
-            }`}
-          />
+          <NameplateLivenessDot liveness={liveness} />
           <span>{toolBadge(tool)}</span>
           <div className="h-[4px] w-[30px] overflow-hidden rounded-full bg-black/[0.12] dark:bg-white/[0.16]">
             <div
@@ -2266,26 +2531,74 @@ function PetSingleDeskScene({
   );
 }
 
-/** True Borderless Multi-AI Round Discussion Table Desktop Pet Diorama */
+/** True Borderless Full-Team Multi-AI Round Table Desktop Pet Diorama (up to 6 seated) */
 function PetRoundTableScene({
   room,
   sessions,
   bloatThreshold,
   compact,
+  onExpandOffice,
 }: {
   room: OfficeRoomView;
   sessions: ActiveSessionView[];
   bloatThreshold: number;
   compact: boolean;
+  onExpandOffice?: () => void;
 }) {
-  const seated = sessions.slice(0, 4);
+  const seated = sessions.slice(0, 6);
   const overflowCount = Math.max(0, sessions.length - seated.length);
   const isRunning = room.liveness === "running";
+  const labelMap = buildCoworkerLabelMap(sessions);
+
+  // Dynamically scaled wooden conference table: 2-3 AIs -> 216px, 4 AIs -> 248px, 5-6 AIs -> 284px
+  const tableWidth = seated.length <= 3 ? 216 : seated.length === 4 ? 248 : 284;
+  const cx = tableWidth / 2;
+  const tableRx = tableWidth / 2 - 18;
+  const rimRx = tableRx + 1;
+  const innerRx = Math.max(66, tableRx - 13);
+  const shadowRx = Math.max(76, tableRx - 5);
+  const shadowCoreRx = Math.round(tableRx * 0.58);
+  const mugOffset = Math.round(tableRx * 0.52);
+
+  const avatarSize = compact
+    ? seated.length >= 6
+      ? 35
+      : seated.length === 5
+        ? 38
+        : seated.length === 4
+          ? 41
+          : seated.length === 3
+            ? 44
+            : 46
+    : seated.length >= 6
+      ? 38
+      : seated.length === 5
+        ? 42
+        : seated.length === 4
+          ? 46
+          : seated.length === 3
+            ? 49
+            : 52;
+
+  const avatarGapClass =
+    seated.length <= 2
+      ? "gap-7"
+      : seated.length === 3
+        ? "gap-3"
+        : seated.length === 4
+          ? "gap-2"
+          : seated.length === 5
+            ? "gap-1.5"
+            : "gap-1";
 
   return (
     <div
       data-pet-scene="round-table"
-      className="relative flex min-h-0 w-full flex-1 flex-col items-center justify-center bg-transparent"
+      data-table-width={tableWidth}
+      data-seated-count={seated.length}
+      className={`relative flex min-h-0 w-full flex-col items-center justify-center bg-transparent ${
+        compact ? "shrink-0" : "flex-1"
+      }`}
     >
       {/* Floating Animated Lightbulb & Discussion Dots Bouncing Directly in Open Air */}
       <div className="office-idea-bubble pet-bubble-shadow pointer-events-none relative z-30 -mb-1.5 flex flex-col items-center">
@@ -2323,69 +2636,83 @@ function PetRoundTableScene({
         <span className="mt-[2px] h-[4px] w-[4px] rounded-full bg-white/92 shadow-xs dark:bg-[#2B2E3A]" />
       </div>
 
-      {/* Participating Animated Cartoon AIs Seated Around the Cozy Round Table */}
+      {/* Participating Animated Cartoon AIs Seated in a Semicircular Arc */}
       <div
-        className={`relative z-10 flex w-full items-end justify-center pt-0.5 ${
-          seated.length <= 2 ? "gap-6" : seated.length === 3 ? "gap-2.5" : "gap-1"
-        }`}
+        className={`relative z-10 flex w-full items-end justify-center pt-0.5 ${avatarGapClass}`}
       >
         {seated.map((sv, idx) => {
           const live: SessionLiveness = sv.liveness ?? room.liveness;
+          const isStandby = live === "idle" && room.liveness !== "idle";
           const bloated =
             sv.session.is_active &&
             live !== "idle" &&
             isSessionBloated(sv, bloatThreshold);
-          const archOffset =
-            seated.length >= 3 && idx > 0 && idx < seated.length - 1 ? "-translate-y-[3px]" : "";
+          const label = labelMap.get(sv.session.id) ?? toolBadge(sv.session.tool);
+          const archOffset = getArcOffsetClass(seated.length, idx);
 
           return (
             <div
               key={sv.session.id}
-              className={`flex flex-col items-center ${archOffset}`}
-              title={`${toolBadge(sv.session.tool)} · ${formatCompactTokens(sv.session.input_tokens)} (${Math.round(sv.usage_ratio * 100)}%)`}
+              data-seat-liveness={live}
+              className={`flex flex-col items-center ${archOffset} ${
+                isStandby ? "opacity-[0.86]" : ""
+              }`}
+              title={`${label} · ${livenessLabel(live, isStandby)} · ${formatCompactTokens(sv.session.input_tokens)} (${Math.round(sv.usage_ratio * 100)}%)${sv.model ? ` · ${sv.model}` : ""}`}
             >
               <ToolCartoonAvatar
                 tool={sv.session.tool}
                 liveness={live}
+                standby={isStandby}
                 bloated={bloated}
-                size={
-                  compact
-                    ? seated.length >= 4
-                      ? 40
-                      : 46
-                    : seated.length >= 4
-                      ? 44
-                      : 52
-                }
-                animDelayMs={idx * 240}
+                size={avatarSize}
+                animDelayMs={idx * 220}
                 className="pet-float-shadow"
               />
             </div>
           );
         })}
-        {overflowCount > 0 && (
-          <span className="pet-glass-surface mb-3 rounded-full px-1.5 py-0.5 font-mono text-[9px] font-semibold text-neutral-800 ring-1 ring-black/[0.11] dark:text-neutral-100 dark:ring-white/[0.16]">
-            +{overflowCount}
-          </span>
-        )}
+        {overflowCount > 0 &&
+          (onExpandOffice ? (
+            <button
+              type="button"
+              data-no-drag="true"
+              data-tauri-drag-region="false"
+              data-pet-overflow-badge="true"
+              onClick={(e) => {
+                e.stopPropagation();
+                onExpandOffice();
+              }}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+              }}
+              title={`还有 ${overflowCount} 位会话参与此目标 · 点击展开悬浮办公室`}
+              className="pet-glass-surface mb-3 cursor-pointer rounded-full px-1.5 py-0.5 font-mono text-[9px] font-semibold text-neutral-800 ring-1 ring-black/[0.12] transition-colors hover:bg-white hover:text-indigo-700 focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-100 dark:ring-white/[0.18] dark:hover:bg-[#262834] dark:hover:text-indigo-300"
+            >
+              +{overflowCount}
+            </button>
+          ) : (
+            <span className="pet-glass-surface mb-3 rounded-full px-1.5 py-0.5 font-mono text-[9px] font-semibold text-neutral-800 ring-1 ring-black/[0.11] dark:text-neutral-100 dark:ring-white/[0.16]">
+              +{overflowCount}
+            </span>
+          ))}
       </div>
 
-      {/* Illustrated Cozy Round Wooden Conference Table + Grounded Floor Shadow */}
+      {/* Dynamically Scaled Cozy Round Wooden Conference Table + Grounded Floor Shadow */}
       <svg
-        width="216"
+        width={tableWidth}
         height={compact ? 30 : 34}
-        viewBox="0 0 216 34"
+        viewBox={`0 0 ${tableWidth} 34`}
         fill="none"
         className="pet-float-shadow pointer-events-none relative z-20 -mt-3.5 shrink-0"
         aria-hidden="true"
       >
         {/* Soft grounded floor shadow ellipse directly under the round table */}
-        <ellipse cx="108" cy="29.6" rx="84" ry="3.8" fill="#0F172A" fillOpacity="0.16" />
-        <ellipse cx="108" cy="29.8" rx="52" ry="2.2" fill="#0F172A" fillOpacity="0.24" />
+        <ellipse cx={cx} cy="29.6" rx={shadowRx} ry="3.8" fill="#0F172A" fillOpacity="0.16" />
+        <ellipse cx={cx} cy="29.8" rx={shadowCoreRx} ry="2.2" fill="#0F172A" fillOpacity="0.24" />
 
         {/* Central Wooden Pedestal Base */}
         <path
-          d="M99 20H117L122 28.5C122 29.8 115.7 30.8 108 30.8C100.3 30.8 94 29.8 94 28.5Z"
+          d={`M${cx - 9} 20H${cx + 9}L${cx + 14} 28.5C${cx + 14} 29.8 ${cx + 7.7} 30.8 ${cx} 30.8C${cx - 7.7} 30.8 ${cx - 14} 29.8 ${cx - 14} 28.5Z`}
           fill="#B45309"
           stroke="#78350F"
           strokeWidth="1.35"
@@ -2394,9 +2721,9 @@ function PetRoundTableScene({
 
         {/* Thick Beveled Wooden Table Rim */}
         <ellipse
-          cx="108"
+          cx={cx}
           cy="15.8"
-          rx="90"
+          rx={rimRx}
           ry="9.6"
           fill="#D97706"
           stroke="#78350F"
@@ -2404,19 +2731,19 @@ function PetRoundTableScene({
         />
         {/* Warm Oak Tabletop Surface */}
         <ellipse
-          cx="108"
+          cx={cx}
           cy="13.2"
-          rx="89"
+          rx={tableRx}
           ry="8.8"
           fill="#FDE68A"
           stroke="#78350F"
           strokeWidth="1.45"
         />
-        <ellipse cx="108" cy="11.8" rx="76" ry="5.2" fill="#FFFBEB" fillOpacity="0.65" />
+        <ellipse cx={cx} cy="11.8" rx={innerRx} ry="5.2" fill="#FFFBEB" fillOpacity="0.65" />
 
         {/* Shared Blueprint / Notes Sheet in Center of Table */}
         <rect
-          x="93"
+          x={cx - 15}
           y="8.4"
           width="30"
           height="8"
@@ -2426,18 +2753,18 @@ function PetRoundTableScene({
           strokeWidth="1"
         />
         <line
-          x1="97"
+          x1={cx - 11}
           y1="11"
-          x2="112"
+          x2={cx + 4}
           y2="11"
           stroke="#6366F1"
           strokeWidth="1.15"
           strokeLinecap="round"
         />
         <line
-          x1="97"
+          x1={cx - 11}
           y1="13.7"
-          x2="118"
+          x2={cx + 10}
           y2="13.7"
           stroke="#10B981"
           strokeWidth="1.15"
@@ -2445,50 +2772,385 @@ function PetRoundTableScene({
         />
 
         {/* Tiny Coffee Mugs Seated on Table Edges */}
-        <circle cx="64" cy="12.6" r="3" fill="#FFFFFF" stroke="#78350F" strokeWidth="1.05" />
-        <circle cx="64" cy="12.6" r="1.5" fill="#92400E" />
-        <circle cx="152" cy="12.6" r="3" fill="#FFFFFF" stroke="#78350F" strokeWidth="1.05" />
-        <circle cx="152" cy="12.6" r="1.5" fill="#B45309" />
+        <circle cx={cx - mugOffset} cy="12.6" r="3" fill="#FFFFFF" stroke="#78350F" strokeWidth="1.05" />
+        <circle cx={cx - mugOffset} cy="12.6" r="1.5" fill="#92400E" />
+        <circle cx={cx + mugOffset} cy="12.6" r="3" fill="#FFFFFF" stroke="#78350F" strokeWidth="1.05" />
+        <circle cx={cx + mugOffset} cy="12.6" r="1.5" fill="#B45309" />
+        {tableWidth >= 284 && (
+          <g>
+            <circle cx={cx - mugOffset - 22} cy="13.8" r="2.5" fill="#FFFBEB" stroke="#78350F" strokeWidth="1" />
+            <circle cx={cx - mugOffset - 22} cy="13.8" r="1.2" fill="#D97706" />
+          </g>
+        )}
       </svg>
 
-      {/* RPG-Style Floating Translucent Micro-Nameplates Directly Beneath Characters */}
+      {/* RPG-Style Floating Translucent Numbered Coworker Nameplates */}
       <div
         data-pet-nameplates="true"
-        className={`relative z-30 -mt-1 flex w-full items-center justify-center ${
-          seated.length <= 2 ? "gap-4" : seated.length === 3 ? "gap-1.5" : "gap-1"
+        className={`relative z-30 -mt-1 flex flex-wrap items-center justify-center ${
+          seated.length <= 2
+            ? "w-full gap-4"
+            : seated.length === 3
+              ? "w-full gap-1.5"
+              : seated.length <= 5
+                ? "w-full gap-1"
+                : "max-w-[260px] gap-x-1.5 gap-y-1"
         }`}
       >
         {seated.map((sv) => {
+          const live: SessionLiveness = sv.liveness ?? room.liveness;
+          const isStandby = live === "idle" && room.liveness !== "idle";
           const bloated =
             sv.session.is_active &&
-            (sv.liveness ?? room.liveness) !== "idle" &&
+            live !== "idle" &&
             isSessionBloated(sv, bloatThreshold);
           const pct = Math.min(100, Math.round(sv.usage_ratio * 100));
+          const label = labelMap.get(sv.session.id) ?? toolBadge(sv.session.tool);
           return (
             <div
               key={sv.session.id}
-              title={`${toolBadge(sv.session.tool)} · ${formatCompactTokens(sv.session.input_tokens)} (${pct}%)${sv.model ? ` · ${sv.model}` : ""}`}
+              data-nameplate-label={label}
+              data-nameplate-liveness={live}
+              title={`${label} · ${livenessLabel(live, isStandby)} · ${formatCompactTokens(sv.session.input_tokens)} (${pct}%)${sv.model ? ` · ${sv.model}` : ""}`}
               className={`pet-glass-surface flex h-[18px] shrink-0 items-center rounded-full font-mono font-semibold leading-none tabular-nums ring-1 ${
-                seated.length >= 4
-                  ? "gap-0.5 px-1.5 text-[8.5px]"
-                  : "gap-1 px-2 text-[9px]"
+                seated.length === 5
+                  ? "gap-[3px] px-[5px] text-[8px]"
+                  : seated.length >= 4
+                    ? "gap-1 px-1.5 text-[8.5px]"
+                    : "gap-1 px-2 text-[9px]"
               } ${
                 bloated
                   ? "text-amber-800 ring-amber-500/55 dark:text-amber-200 dark:ring-amber-400/55"
-                  : "text-neutral-900 ring-black/[0.11] dark:text-neutral-50 dark:ring-white/[0.16]"
+                  : isStandby
+                    ? "text-slate-600 ring-slate-400/35 dark:text-slate-300 dark:ring-slate-500/40"
+                    : "text-neutral-900 ring-black/[0.11] dark:text-neutral-50 dark:ring-white/[0.16]"
               }`}
             >
-              <span
-                className={`h-[5px] w-[5px] shrink-0 rounded-full ${
-                  bloated ? "bg-amber-500 dark:bg-amber-400" : getToolDotColor(sv.session.tool)
-                }`}
-              />
-              <span>{toolBadge(sv.session.tool)}</span>
+              <NameplateLivenessDot liveness={live} />
+              <span>{label}</span>
               <span className={bloated ? "office-bloat-pulse" : ""}>{pct}%</span>
             </div>
           );
         })}
       </div>
+    </div>
+  );
+}
+
+// =============================================================================
+// 3B. True Borderless `全员` (All-Hands Multi-Work Floor) Scene
+// =============================================================================
+
+export interface PetAllHandsSceneProps {
+  rooms: OfficeRoomView[];
+  bloatThreshold: number;
+  onSelectRoom: (room: OfficeRoomView) => void;
+  onExpandOffice: () => void;
+  onIslandPointerDown?: (
+    e: React.PointerEvent<HTMLButtonElement>,
+    room: OfficeRoomView,
+  ) => void;
+  onIslandClick?: (
+    e: React.MouseEvent<HTMLButtonElement>,
+    room: OfficeRoomView,
+  ) => void;
+}
+
+/**
+ * True Borderless `全员` All-Hands Multi-Work Floor for `"pet"` mode:
+ * floats up to 4 active Goals/Topics side-by-side directly on the transparent macOS desktop
+ * with ZERO outer card/box/border — pure floating mini-desk/round-table islands, avatars,
+ * subagent mini-bot pips, and crisp frosted topic+count pills!
+ */
+export function PetAllHandsScene({
+  rooms,
+  bloatThreshold,
+  onSelectRoom,
+  onExpandOffice,
+  onIslandPointerDown,
+  onIslandClick,
+}: PetAllHandsSceneProps) {
+  const visibleRooms = rooms.slice(0, 4);
+  const overflowCount = Math.max(0, rooms.length - visibleRooms.length);
+  const isTwoRoomRow = visibleRooms.length <= 2;
+
+  return (
+    <div
+      data-pet-scene="all-hands"
+      data-island-count={visibleRooms.length}
+      className="relative flex min-h-0 w-full flex-1 flex-col items-center justify-center bg-transparent"
+    >
+      <div
+        className={`grid w-full grid-cols-2 items-end justify-items-center bg-transparent ${
+          isTwoRoomRow ? "gap-x-2.5 px-1" : "gap-x-2 gap-y-2 px-0.5"
+        }`}
+      >
+        {visibleRooms.map((room, roomIdx) => {
+          const displaySessions = getRoomDisplaySessions(room);
+          const isTeam = displaySessions.length >= 2;
+          const islandAvatars = displaySessions.slice(0, 4);
+          const extraAvatars = Math.max(0, displaySessions.length - islandAvatars.length);
+          const labelMap = buildCoworkerLabelMap(displaySessions);
+          const islandSubagents = room.subagents;
+          const visibleMiniBots = islandSubagents.slice(0, 2);
+          const extraSubagents = Math.max(0, islandSubagents.length - visibleMiniBots.length);
+
+          const roomBloated = displaySessions.some(
+            (sv) =>
+              sv.session.is_active &&
+              (sv.liveness ?? room.liveness) !== "idle" &&
+              isSessionBloated(sv, bloatThreshold),
+          );
+
+          const centerThird = visibleRooms.length === 3 && roomIdx === 2;
+          const isRunning = room.liveness === "running";
+
+          const avatarSize = !isTeam
+            ? isTwoRoomRow
+              ? 42
+              : 34
+            : islandAvatars.length === 2
+              ? isTwoRoomRow
+                ? 36
+                : 30
+              : islandAvatars.length === 3
+                ? isTwoRoomRow
+                  ? 32
+                  : 27
+                : isTwoRoomRow
+                  ? 28
+                  : 25;
+
+          const tooltipLines = [
+            `${room.workspace_name} · ${room.topic_title}`,
+            `${displaySessions.length} AI${islandSubagents.length > 0 ? ` · +${islandSubagents.length} 子Agent` : ""} · ${livenessLabel(room.liveness)}`,
+            "点击跳转主窗并聚焦该话题 · 拖拽移动桌宠",
+          ];
+
+          return (
+            <button
+              key={room.room_key}
+              type="button"
+              data-pet-island="true"
+              data-island-room-key={room.room_key}
+              onPointerDown={(e) => {
+                if (onIslandPointerDown) {
+                  e.stopPropagation();
+                  onIslandPointerDown(e, room);
+                }
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (onIslandClick) {
+                  onIslandClick(e, room);
+                } else {
+                  onSelectRoom(room);
+                }
+              }}
+              title={tooltipLines.join("\n")}
+              className={`pet-island-interactive group/island relative flex min-w-0 max-w-full cursor-pointer flex-col items-center bg-transparent p-0.5 text-center outline-none hover:-translate-y-[2px] active:scale-[0.98] focus-visible:rounded-xl focus-visible:ring-2 focus-visible:ring-indigo-500/60 ${
+                centerThird ? "col-span-2" : ""
+              }`}
+            >
+              {/* Floating Mini-Desk/Mini-Table + Participating Avatars + Perched Subagent Pips */}
+              <div className="relative flex items-end justify-center">
+                <div className="relative flex flex-col items-center">
+                  {/* Seated Avatars Behind Mini Furniture */}
+                  <div
+                    className={`relative z-10 flex items-end justify-center ${
+                      !isTeam
+                        ? isTwoRoomRow
+                          ? "-mb-[14px]"
+                          : "-mb-[11px]"
+                        : isTwoRoomRow
+                          ? "-mb-[11px]"
+                          : "-mb-[9px]"
+                    } ${
+                      islandAvatars.length <= 2
+                        ? "gap-1.5"
+                        : islandAvatars.length === 3
+                          ? "gap-0.5"
+                          : "-space-x-1"
+                    }`}
+                  >
+                    {islandAvatars.map((sv, idx) => {
+                      const live: SessionLiveness = sv.liveness ?? room.liveness;
+                      const isStandby = live === "idle" && room.liveness !== "idle";
+                      const bloated =
+                        sv.session.is_active &&
+                        live !== "idle" &&
+                        isSessionBloated(sv, bloatThreshold);
+                      const label = labelMap.get(sv.session.id) ?? toolBadge(sv.session.tool);
+                      return (
+                        <div
+                          key={sv.session.id}
+                          title={`${label} · ${livenessLabel(live, isStandby)}`}
+                          className={`flex flex-col items-center ${
+                            isTeam ? getArcOffsetClass(islandAvatars.length, idx) : ""
+                          } ${isStandby ? "opacity-85" : ""}`}
+                        >
+                          <ToolCartoonAvatar
+                            tool={sv.session.tool}
+                            liveness={live}
+                            standby={isStandby}
+                            bloated={bloated}
+                            size={avatarSize}
+                            animDelayMs={(roomIdx * 3 + idx) * 180}
+                            className="pet-float-shadow"
+                          />
+                        </div>
+                      );
+                    })}
+                    {extraAvatars > 0 && (
+                      <span className="pet-glass-surface mb-2 ml-0.5 rounded-full px-1 py-[1px] font-mono text-[7.5px] font-semibold leading-none text-neutral-800 ring-1 ring-black/[0.11] dark:text-neutral-100 dark:ring-white/[0.16]">
+                        +{extraAvatars}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Mini Wooden Round Table (2+ AIs) OR Mini Oak Desk (1 AI) */}
+                  {isTeam ? (
+                    <svg
+                      width={isTwoRoomRow ? 114 : 108}
+                      height={isTwoRoomRow ? 23 : 21}
+                      viewBox="0 0 124 24"
+                      fill="none"
+                      className="pet-float-shadow pointer-events-none relative z-20 shrink-0"
+                      aria-hidden="true"
+                    >
+                      <ellipse cx="62" cy="20.8" rx="48" ry="2.8" fill="#0F172A" fillOpacity="0.16" />
+                      <ellipse cx="62" cy="21" rx="30" ry="1.6" fill="#0F172A" fillOpacity="0.22" />
+                      <path
+                        d="M56 14H68L71 20.2C71 21 67 21.6 62 21.6C57 21.6 53 21 53 20.2Z"
+                        fill="#B45309"
+                        stroke="#78350F"
+                        strokeWidth="1.15"
+                      />
+                      <ellipse cx="62" cy="11.2" rx="52" ry="6.8" fill="#D97706" stroke="#78350F" strokeWidth="1.25" />
+                      <ellipse cx="62" cy="9.4" rx="51" ry="6.2" fill="#FDE68A" stroke="#78350F" strokeWidth="1.25" />
+                      <ellipse cx="62" cy="8.4" rx="42" ry="3.5" fill="#FFFBEB" fillOpacity="0.65" />
+                      <rect x="52" y="6" width="20" height="5.4" rx="1.2" fill="#FFFFFF" stroke="#475569" strokeWidth="0.85" />
+                      <line x1="55" y1="7.8" x2="65" y2="7.8" stroke="#6366F1" strokeWidth="0.95" strokeLinecap="round" />
+                      <line x1="55" y1="9.8" x2="68" y2="9.8" stroke="#10B981" strokeWidth="0.95" strokeLinecap="round" />
+                      <circle cx="34" cy="9.2" r="2.1" fill="#FFFFFF" stroke="#78350F" strokeWidth="0.85" />
+                      <circle cx="90" cy="9.2" r="2.1" fill="#FFFFFF" stroke="#78350F" strokeWidth="0.85" />
+                    </svg>
+                  ) : (
+                    <svg
+                      width={isTwoRoomRow ? 104 : 92}
+                      height={isTwoRoomRow ? 26 : 22}
+                      viewBox="0 0 104 26"
+                      fill="none"
+                      className="pet-float-shadow pointer-events-none relative z-20 shrink-0"
+                      aria-hidden="true"
+                    >
+                      <ellipse cx="52" cy="23.2" rx="42" ry="2.4" fill="#0F172A" fillOpacity="0.16" />
+                      <ellipse cx="52" cy="23.4" rx="30" ry="1.4" fill="#0F172A" fillOpacity="0.22" />
+                      <rect x="16" y="17.2" width="4" height="6" rx="1.2" fill="#B45309" stroke="#78350F" strokeWidth="1.1" />
+                      <rect x="84" y="17.2" width="4" height="6" rx="1.2" fill="#B45309" stroke="#78350F" strokeWidth="1.1" />
+                      <rect x="8" y="12.2" width="88" height="5.8" rx="2.3" fill="#FDE68A" stroke="#78350F" strokeWidth="1.25" />
+                      <line x1="13" y1="14" x2="91" y2="14" stroke="#FFFBEB" strokeWidth="1" strokeLinecap="round" opacity="0.82" />
+                      {/* Tiny Potted Plant */}
+                      <path d="M18 12.2L17 8.2H22.6L21.6 12.2Z" fill="#FB923C" stroke="#7C2D12" strokeWidth="1" />
+                      <rect x="18.3" y="3.8" width="3.2" height="4.6" rx="1.6" fill="#34D399" stroke="#065F46" strokeWidth="0.95" />
+                      {/* Tiny Glowing Monitor */}
+                      <rect x="72" y="3" width="16.5" height="9" rx="1.8" fill="#1E293B" stroke="#0F172A" strokeWidth="1.1" />
+                      <g className={isRunning ? "office-monitor-flicker" : ""}>
+                        <line x1="74.5" y1="6" x2="82" y2="6" stroke="#38BDF8" strokeWidth="1" strokeLinecap="round" />
+                        <line x1="74.5" y1="8.4" x2="85.5" y2="8.4" stroke="#34D399" strokeWidth="1" strokeLinecap="round" />
+                      </g>
+                      <circle
+                        cx="86.2"
+                        cy="9.8"
+                        r="0.8"
+                        fill={isRunning ? "#34D399" : "#38BDF8"}
+                        className="office-led-blink"
+                      />
+                    </svg>
+                  )}
+                </div>
+
+                {/* Tiny Bouncing Subagent Mini-Bot Pips Perched Right Beside the Island */}
+                {visibleMiniBots.length > 0 && (
+                  <div
+                    data-island-subagents="true"
+                    className="pointer-events-none relative z-30 -ml-3.5 mb-[2px] flex items-end -space-x-1.5"
+                  >
+                    {visibleMiniBots.map((sub, sIdx) => (
+                      <SubagentMiniSprite
+                        key={sub.id}
+                        name={sub.name}
+                        role={sub.role}
+                        status={sub.status}
+                        size={16}
+                        animDelayMs={(roomIdx * 2 + sIdx) * 150}
+                        className="pet-minibot-shadow shrink-0"
+                      />
+                    ))}
+                    {extraSubagents > 0 && (
+                      <span className="pet-glass-surface mb-0.5 ml-0.5 rounded-full px-1 py-[0.5px] font-mono text-[7px] font-semibold leading-none text-emerald-700 ring-1 ring-emerald-500/35 dark:text-emerald-300 dark:ring-emerald-400/35">
+                        +{extraSubagents}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Crisp Floating Frosted Topic + Count Pill Directly Underneath */}
+              <div
+                data-island-pill="true"
+                className={`pet-glass-surface relative z-30 -mt-[2px] flex h-[19px] items-center gap-1 rounded-full px-2 leading-none ring-1 transition-colors group-hover/island:bg-white dark:group-hover/island:bg-[#232532] ${
+                  isTwoRoomRow ? "max-w-[150px]" : "max-w-[162px]"
+                } ${
+                  roomBloated
+                    ? "ring-amber-500/55 dark:ring-amber-400/55"
+                    : room.is_focused
+                      ? "ring-indigo-500/45 dark:ring-indigo-400/50"
+                      : "ring-black/[0.11] dark:ring-white/[0.16]"
+                }`}
+              >
+                <NameplateLivenessDot liveness={room.liveness} />
+                <span className="truncate text-[8.5px] font-semibold tracking-tight text-neutral-900 group-hover/island:text-indigo-700 dark:text-neutral-50 dark:group-hover/island:text-indigo-300">
+                  {room.topic_title}
+                </span>
+                <span className="shrink-0 text-[8px] text-neutral-400">·</span>
+                <span className="shrink-0 font-mono text-[8px] font-semibold tabular-nums text-neutral-700 dark:text-neutral-200">
+                  {displaySessions.length} AI
+                </span>
+                {islandSubagents.length > 0 && (
+                  <span
+                    className={`shrink-0 font-mono text-[8px] font-semibold tabular-nums ${
+                      room.active_subagent_count > 0
+                        ? "text-emerald-700 dark:text-emerald-300"
+                        : "text-slate-500 dark:text-slate-400"
+                    }`}
+                  >
+                    +{islandSubagents.length}子
+                  </span>
+                )}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Floating `+N 话题` Pill When >4 Live Rooms Exist -> Opens Full Office */}
+      {overflowCount > 0 && (
+        <button
+          type="button"
+          data-no-drag="true"
+          data-tauri-drag-region="false"
+          data-all-hands-overflow="true"
+          onClick={(e) => {
+            e.stopPropagation();
+            onExpandOffice();
+          }}
+          title={`还有 ${overflowCount} 个活跃话题 · 点击展开悬浮办公室`}
+          className="pet-glass-surface mt-1.5 flex h-[19px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 font-mono text-[8.5px] font-semibold text-neutral-800 ring-1 ring-black/[0.12] transition-colors hover:bg-white hover:text-indigo-700 active:scale-[0.96] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-100 dark:ring-white/[0.18] dark:hover:bg-[#262834] dark:hover:text-indigo-300"
+        >
+          <span>+{overflowCount} 话题</span>
+        </button>
+      )}
     </div>
   );
 }

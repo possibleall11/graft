@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   FoldVertical,
+  LayoutGrid,
   Maximize2,
   Minimize2,
   PanelRightOpen,
@@ -43,6 +44,7 @@ import {
   EmptyOfficeScene,
   GraftingCourierSprite,
   OfficeRoomStage,
+  PetAllHandsScene,
   ToolCartoonAvatar,
   getRoomDisplaySessions,
   livenessLabel,
@@ -51,6 +53,19 @@ import {
 type PillState = "pet" | "office" | "capsule" | "grafting";
 type RestingMode = "pet" | "capsule";
 type GraftingPhase = "pruning" | "press" | "confirmed";
+type PetViewSelection =
+  | { kind: "auto" }
+  | { kind: "all_hands" }
+  | { kind: "room"; roomKey: string };
+type ResolvedPetView =
+  | { kind: "empty" }
+  | { kind: "all_hands" }
+  | { kind: "room"; room: OfficeRoomView };
+
+interface PetWindowSize {
+  width: number;
+  height: number;
+}
 
 interface GraftingSession {
   phase: GraftingPhase;
@@ -64,16 +79,16 @@ interface GraftingSession {
 
 const RESTING_MODE_STORAGE_KEY = "graft.office.restingMode";
 
-// Window dimensions give crisp outer margin (`10px` total) for 1px hairline border +
-// ambient shadow without clipping across all 4 modes:
-// - Desktop Pet: `280 × 188..236` (`280×204` default matches `tauri.conf.json`)
+// Adaptive window dimensions give crisp outer margin (`10px` total) without clipping:
+// - Pre-hydration default: `280 × 204` (matches `tauri.conf.json`)
+// - Empty / 1-AI solo desk: `280 × 188..232`
+// - 2–3 AI Round Table: `304 × 210..236`
+// - 4–6 AI Full-Team Round Table: `352 × 218..244`
+// - `全员` All-Hands borderless floor: `348 × 214` (2 rooms) / `368 × 256` (3–4 rooms)
 // - Full Office: `352 × 300..396`
 // - Minimized Capsule: `188 × 48`
 // - Grafting Toast: `256 × 52`
-const PET_WIN_WIDTH = 280;
-const PET_EMPTY_HEIGHT = 188;
-const PET_DEFAULT_HEIGHT = 204;
-const PET_RICH_HEIGHT = 232;
+const PET_DEFAULT_SIZE: PetWindowSize = { width: 280, height: 204 };
 
 const OFFICE_WIN_WIDTH = 352;
 const OFFICE_MIN_HEIGHT = 300;
@@ -129,16 +144,22 @@ function resolveConfirmationLabel(result: HandoffResult): string {
 
 /**
  * Picks up to 3 active sessions for the Minimized Capsule avatar cluster.
- * When >3 sessions are active, prioritizes distinct AI tools (`AGY`/`CDX`/`CLD`) first
- * so the user immediately sees the full multi-AI cast at a glance.
+ * Prioritizes currently live (`liveness !== "idle"`) sessions and distinct AI tools
+ * (`AGY`/`CDX`/`CLD`) first so the user immediately sees the full multi-AI cast.
  */
 function selectCompactCast(liveRooms: OfficeRoomView[]): ActiveSessionView[] {
-  const ordered: ActiveSessionView[] = [];
+  const liveFirst: ActiveSessionView[] = [];
+  const standby: ActiveSessionView[] = [];
   for (const room of liveRooms) {
     for (const sv of getRoomDisplaySessions(room)) {
-      ordered.push(sv);
+      if ((sv.liveness ?? room.liveness) !== "idle") {
+        liveFirst.push(sv);
+      } else {
+        standby.push(sv);
+      }
     }
   }
+  const ordered = [...liveFirst, ...standby];
   if (ordered.length <= 3) return ordered;
 
   const picked: ActiveSessionView[] = [];
@@ -159,16 +180,30 @@ function selectCompactCast(liveRooms: OfficeRoomView[]): ActiveSessionView[] {
   return picked;
 }
 
-function computePetHeight(
+function computePetSize(
   hydrated: boolean,
   liveRooms: OfficeRoomView[],
-  activePetRoom: OfficeRoomView | null,
-): number {
-  if (!hydrated) return PET_DEFAULT_HEIGHT;
-  if (liveRooms.length === 0) return PET_EMPTY_HEIGHT;
-  const hasSubagents = (activePetRoom?.subagents.length ?? 0) > 0;
-  if (hasSubagents) return PET_RICH_HEIGHT;
-  return PET_DEFAULT_HEIGHT;
+  resolvedPetView: ResolvedPetView,
+): PetWindowSize {
+  if (!hydrated) return PET_DEFAULT_SIZE;
+  if (liveRooms.length === 0 || resolvedPetView.kind === "empty") {
+    return { width: 280, height: 188 };
+  }
+  if (resolvedPetView.kind === "all_hands") {
+    return liveRooms.length <= 2
+      ? { width: 348, height: 214 }
+      : { width: 368, height: 256 };
+  }
+  const room = resolvedPetView.room;
+  const sessionCount = getRoomDisplaySessions(room).length;
+  const hasSubagents = room.subagents.length > 0;
+  if (sessionCount >= 4) {
+    return { width: 352, height: hasSubagents ? 244 : 218 };
+  }
+  if (sessionCount >= 2) {
+    return { width: 304, height: hasSubagents ? 236 : 210 };
+  }
+  return { width: 280, height: hasSubagents ? 232 : 204 };
 }
 
 function computeOfficeHeight(
@@ -210,7 +245,9 @@ export function DynamicMicroPill() {
   const [dashboard, setDashboard] = useState<DashboardState | null>(null);
   const [restingMode, setRestingMode] = useState<RestingMode>(() => readStoredRestingMode());
   const [pillState, setPillState] = useState<PillState>(restingMode);
-  const [selectedPetRoomKey, setSelectedPetRoomKey] = useState<string | null>(null);
+  const [petViewSelection, setPetViewSelection] = useState<PetViewSelection>({
+    kind: "auto",
+  });
   const [petHovered, setPetHovered] = useState(false);
   const [petFocusWithin, setPetFocusWithin] = useState(false);
   const [petDragging, setPetDragging] = useState(false);
@@ -266,7 +303,7 @@ export function DynamicMicroPill() {
     x: number;
     y: number;
     dragged: boolean;
-    action: "drag-only" | "jump";
+    action: "drag-only" | "jump" | { kind: "jump-room"; room: OfficeRoomView };
   } | null>(null);
   const suppressPetClickUntilRef = useRef<number>(0);
   const petRootRef = useRef<HTMLDivElement | null>(null);
@@ -386,14 +423,30 @@ export function DynamicMicroPill() {
     () => liveRooms.filter((r) => r.liveness === "running").length,
     [liveRooms],
   );
-  const liveMainCount = useMemo(
-    () => liveRooms.reduce((sum, r) => sum + r.main_ai_count, 0),
+  const liveSessionCount = useMemo(
+    () => liveRooms.reduce((sum, r) => sum + getRoomDisplaySessions(r).length, 0),
     [liveRooms],
   );
-  const liveSubagentCount = useMemo(
+  const liveActiveSubagentCount = useMemo(
     () => liveRooms.reduce((sum, r) => sum + r.active_subagent_count, 0),
     [liveRooms],
   );
+  const liveVisibleSubagentCount = useMemo(
+    () => liveRooms.reduce((sum, r) => sum + r.subagents.length, 0),
+    [liveRooms],
+  );
+  const liveCompletedSubagentCount = Math.max(
+    0,
+    liveVisibleSubagentCount - liveActiveSubagentCount,
+  );
+  const subagentSummaryHint =
+    liveActiveSubagentCount > 0 && liveCompletedSubagentCount > 0
+      ? `${liveActiveSubagentCount} 活跃 · ${liveCompletedSubagentCount} 刚完成`
+      : liveActiveSubagentCount > 0
+        ? `${liveActiveSubagentCount} 活跃子Agent`
+        : liveCompletedSubagentCount > 0
+          ? `${liveCompletedSubagentCount} 刚完成子Agent`
+          : "";
 
   const compactCast = useMemo(() => selectCompactCast(liveRooms), [liveRooms]);
 
@@ -407,16 +460,38 @@ export function DynamicMicroPill() {
     [liveRooms],
   );
 
-  const activePetRoom = useMemo<OfficeRoomView | null>(() => {
-    if (selectedPetRoomKey) {
-      const matched = liveRooms.find((r) => r.room_key === selectedPetRoomKey);
-      if (matched) return matched;
+  const resolvedPetView = useMemo<ResolvedPetView>(() => {
+    if (liveRooms.length === 0) return { kind: "empty" };
+    if (liveRooms.length === 1) return { kind: "room", room: liveRooms[0] };
+
+    if (petViewSelection.kind === "all_hands") {
+      return { kind: "all_hands" };
     }
-    return focusedLiveRoom;
-  }, [focusedLiveRoom, liveRooms, selectedPetRoomKey]);
+    if (petViewSelection.kind === "room") {
+      const matched = liveRooms.find((r) => r.room_key === petViewSelection.roomKey);
+      if (matched) return { kind: "room", room: matched };
+    }
+
+    // Smart Default View when user has not pinned a specific tab (`"auto"`):
+    // - If focused Goal already has >= 2 participating sessions OR >= 1 subagent -> show its rich Round Table/Team!
+    // - If focused Goal only has 1 solo session and 0 subagents AND >= 2 live rooms exist -> auto-show `全员`!
+    const focused = focusedLiveRoom ?? liveRooms[0];
+    const focusedTeamCount = getRoomDisplaySessions(focused).length;
+    const focusedSubCount = focused.subagents.length;
+    if (focusedTeamCount >= 2 || focusedSubCount >= 1) {
+      return { kind: "room", room: focused };
+    }
+    return { kind: "all_hands" };
+  }, [focusedLiveRoom, liveRooms, petViewSelection]);
+
+  const isAllHandsView = resolvedPetView.kind === "all_hands";
+  const activePetRoom = useMemo<OfficeRoomView | null>(
+    () => (resolvedPetView.kind === "room" ? resolvedPetView.room : null),
+    [resolvedPetView],
+  );
 
   // Resume auto-following whenever Main Window focus genuinely switches to a different live
-  // room, while keeping manual preview tab selection intact across routine liveness polls.
+  // room, while keeping an explicit pinned `全员` view intact across routine polls.
   const isDashboardHydrated = dashboard !== null;
   useEffect(() => {
     if (!isDashboardHydrated) return;
@@ -428,16 +503,23 @@ export function DynamicMicroPill() {
     const prevKey = prevActualFocusedRoomKeyRef.current;
     prevActualFocusedRoomKeyRef.current = actualFocusedLiveRoomKey;
     if (actualFocusedLiveRoomKey !== null && prevKey !== actualFocusedLiveRoomKey) {
-      setSelectedPetRoomKey(null);
+      setPetViewSelection((prev) =>
+        prev.kind === "room" && prev.roomKey !== actualFocusedLiveRoomKey
+          ? { kind: "auto" }
+          : prev,
+      );
     }
   }, [actualFocusedLiveRoomKey, isDashboardHydrated]);
 
-  // Drop manual preview tab key if that room leaves `liveRooms`
+  // Drop manual room tab selection if that room leaves `liveRooms`
   useEffect(() => {
-    if (selectedPetRoomKey && !liveRooms.some((r) => r.room_key === selectedPetRoomKey)) {
-      setSelectedPetRoomKey(null);
+    if (
+      petViewSelection.kind === "room" &&
+      !liveRooms.some((r) => r.room_key === petViewSelection.roomKey)
+    ) {
+      setPetViewSelection({ kind: "auto" });
     }
-  }, [liveRooms, selectedPetRoomKey]);
+  }, [liveRooms, petViewSelection]);
 
   const bloatThreshold = dashboard?.settings.bloat_threshold ?? 0.45;
 
@@ -460,8 +542,10 @@ export function DynamicMicroPill() {
   }, [focusedLiveRoom, liveRooms]);
 
   const bloatedAlertSession = useMemo(() => {
-    const pickWorstBloated = (rooms: OfficeRoomView[]): ActiveSessionView | null => {
-      let worst: ActiveSessionView | null = null;
+    const pickWorstBloated = (
+      rooms: OfficeRoomView[],
+    ): { room: OfficeRoomView; sv: ActiveSessionView } | null => {
+      let worst: { room: OfficeRoomView; sv: ActiveSessionView } | null = null;
       for (const room of rooms) {
         for (const sv of getRoomDisplaySessions(room)) {
           if (
@@ -469,8 +553,8 @@ export function DynamicMicroPill() {
             (sv.liveness ?? room.liveness) !== "idle" &&
             isSessionBloated(sv, bloatThreshold)
           ) {
-            if (!worst || sv.usage_ratio > worst.usage_ratio) {
-              worst = sv;
+            if (!worst || sv.usage_ratio > worst.sv.usage_ratio) {
+              worst = { room, sv };
             }
           }
         }
@@ -482,9 +566,10 @@ export function DynamicMicroPill() {
     const worst = focusedBloated ?? pickWorstBloated(liveRooms);
     if (!worst) return null;
     return {
-      inputTokens: worst.session.input_tokens,
-      usageRatio: worst.usage_ratio,
-      tool: worst.session.tool,
+      room: worst.room,
+      inputTokens: worst.sv.session.input_tokens,
+      usageRatio: worst.sv.usage_ratio,
+      tool: worst.sv.session.tool,
     };
   }, [bloatThreshold, focusedLiveRoom, liveRooms]);
 
@@ -554,12 +639,12 @@ export function DynamicMicroPill() {
 
   const proxyRunning = Boolean(dashboard?.proxy_telemetry.running);
 
-  const targetPetHeight = useMemo(
-    () => computePetHeight(dashboard !== null, liveRooms, activePetRoom),
-    [activePetRoom, dashboard, liveRooms],
+  const targetPetSize = useMemo(
+    () => computePetSize(dashboard !== null, liveRooms, resolvedPetView),
+    [dashboard, liveRooms, resolvedPetView],
   );
-  const targetPetHeightRef = useRef(targetPetHeight);
-  targetPetHeightRef.current = targetPetHeight;
+  const targetPetSizeRef = useRef<PetWindowSize>(targetPetSize);
+  targetPetSizeRef.current = targetPetSize;
 
   const targetOfficeHeight = useMemo(
     () => computeOfficeHeight(liveRooms, idleRooms, idleDrawerOpen),
@@ -594,7 +679,11 @@ export function DynamicMicroPill() {
         // geometry so `"pet"` never flashes clipped inside `256×52` or `188×48`.
         expandingRef.current = true;
         try {
-          await enqueuePillResize(PET_WIN_WIDTH, targetPetHeightRef.current, true);
+          await enqueuePillResize(
+            targetPetSizeRef.current.width,
+            targetPetSizeRef.current.height,
+            true,
+          );
         } finally {
           if (transitionSeqRef.current === seq) {
             expandingRef.current = false;
@@ -612,7 +701,11 @@ export function DynamicMicroPill() {
       setGrafting(null);
       pillStateRef.current = "pet";
       setPillState("pet");
-      await enqueuePillResize(PET_WIN_WIDTH, targetPetHeightRef.current, true);
+      await enqueuePillResize(
+        targetPetSizeRef.current.width,
+        targetPetSizeRef.current.height,
+        true,
+      );
       if (transitionSeqRef.current !== seq) return;
     },
     [clearTimers, enqueuePillResize, refreshDashboard],
@@ -668,7 +761,11 @@ export function DynamicMicroPill() {
     setRestingMode("pet");
     void refreshDashboard();
     try {
-      await enqueuePillResize(PET_WIN_WIDTH, targetPetHeightRef.current, true);
+      await enqueuePillResize(
+        targetPetSizeRef.current.width,
+        targetPetSizeRef.current.height,
+        true,
+      );
     } finally {
       if (transitionSeqRef.current === seq) {
         expandingRef.current = false;
@@ -726,12 +823,12 @@ export function DynamicMicroPill() {
     setPillState("office");
   }, [enqueuePillResize, refreshDashboard, returnToPet]);
 
-  // Keep desktop-pet window height smoothly synced as rooms/subagents change
-  // (never collide with an in-flight `"pet"` -> `"office"` resize).
+  // Keep adaptive desktop-pet window size `(width, height)` smoothly synced as rooms,
+  // team size, subagents, or `全员` view change (never collide with `"pet"` -> `"office"`).
   useEffect(() => {
     if (pillState !== "pet" || expandingRef.current) return;
-    void enqueuePillResize(PET_WIN_WIDTH, targetPetHeight, true);
-  }, [enqueuePillResize, pillState, targetPetHeight]);
+    void enqueuePillResize(targetPetSize.width, targetPetSize.height, true);
+  }, [enqueuePillResize, pillState, targetPetSize.height, targetPetSize.width]);
 
   // Keep full office window height smoothly synced as rooms or idle drawer change
   useEffect(() => {
@@ -999,10 +1096,21 @@ export function DynamicMicroPill() {
       if (localHandoffInFlightRef.current || pillStateRef.current === "grafting") return;
       const originState = pillStateRef.current;
       if (originState !== "pet" && originState !== "office") return;
-      // Sync Desktop Pet immediately to the jumped room (clearing stale manual preview tabs).
-      setSelectedPetRoomKey(
-        room.liveness !== "idle" && !room.is_focused ? room.room_key : null,
-      );
+      // Pin `petViewSelection` ONLY when intentionally navigating into a specific room from
+      // `全员` (`isAllHandsView`), `"office"`, or a different room while >= 2 live rooms exist;
+      // preserve `{ kind: "auto" }` on already-active single-room clicks so Smart Default still
+      // auto-switches to `全员` when a 2nd live room later appears.
+      const shouldPinRoom =
+        room.liveness !== "idle" &&
+        liveRooms.length >= 2 &&
+        (originState === "office" ||
+          isAllHandsView ||
+          activePetRoom?.room_key !== room.room_key);
+      if (shouldPinRoom) {
+        setPetViewSelection({ kind: "room", roomKey: room.room_key });
+      } else if (room.liveness === "idle") {
+        setPetViewSelection({ kind: "auto" });
+      }
       const seq = ++jumpSeqRef.current;
       const isStillCurrent = () =>
         !disposedRef.current &&
@@ -1047,7 +1155,7 @@ export function DynamicMicroPill() {
         }
       }
     },
-    [refreshDashboard, returnToPet],
+    [activePetRoom?.room_key, isAllHandsView, liveRooms.length, refreshDashboard, returnToPet],
   );
 
   const handleManualFold = useCallback(async () => {
@@ -1126,7 +1234,11 @@ export function DynamicMicroPill() {
     if (restingModeRef.current === "capsule") {
       void enqueuePillResize(CAPSULE_WIN.width, CAPSULE_WIN.height, true);
     } else {
-      void enqueuePillResize(PET_WIN_WIDTH, targetPetHeightRef.current, true);
+      void enqueuePillResize(
+        targetPetSizeRef.current.width,
+        targetPetSizeRef.current.height,
+        true,
+      );
     }
 
     let disposed = false;
@@ -1518,14 +1630,23 @@ export function DynamicMicroPill() {
     }
   }, [activePetRoom, handleJumpToRoom, handleShowMainWindow]);
 
+  const handleSelectAllHandsRoom = useCallback(
+    (room: OfficeRoomView) => {
+      void handleJumpToRoom(room);
+    },
+    [handleJumpToRoom],
+  );
+
   const handlePetPointerDown = (
     e: React.PointerEvent<HTMLElement>,
-    action: "drag-only" | "jump",
+    action: "drag-only" | "jump" | { kind: "jump-room"; room: OfficeRoomView },
   ) => {
     if (e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest("button, a, input, [data-no-drag='true']")) {
-      return;
+    if (typeof action === "string") {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("button, a, input, [data-no-drag='true']")) {
+        return;
+      }
     }
     petPointerStartRef.current = {
       pointerId: e.pointerId,
@@ -1565,6 +1686,12 @@ export function DynamicMicroPill() {
   };
 
   const handlePetPointerLeave = (e: React.PointerEvent<HTMLElement>) => {
+    if (
+      e.relatedTarget instanceof Node &&
+      petRootRef.current?.contains(e.relatedTarget)
+    ) {
+      return;
+    }
     const start = petPointerStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
     petPointerStartRef.current = null;
@@ -1582,8 +1709,23 @@ export function DynamicMicroPill() {
     const start = petPointerStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
     petPointerStartRef.current = null;
-    if (e.button === 0 && !start.dragged && start.action === "jump") {
-      triggerPetStageJump();
+    if (e.button === 0 && !start.dragged) {
+      if (start.action === "jump") {
+        triggerPetStageJump();
+      } else if (typeof start.action === "object" && start.action.kind === "jump-room") {
+        handleSelectAllHandsRoom(start.action.room);
+      }
+    }
+  };
+
+  const handleAllHandsIslandClick = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    room: OfficeRoomView,
+  ) => {
+    // Support keyboard activation (Enter/Space), VoiceOver AXPress & programmatic `.click()`
+    // without duplicating mouse clicks or firing after a drag.
+    if (e.detail === 0 && Date.now() >= suppressPetClickUntilRef.current) {
+      handleSelectAllHandsRoom(room);
     }
   };
 
@@ -1596,6 +1738,7 @@ export function DynamicMicroPill() {
   };
 
   const handlePetStageKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       triggerPetStageJump();
@@ -1684,12 +1827,19 @@ export function DynamicMicroPill() {
 
   const isAmberRim = pillState === "capsule" && isBloated;
 
-  // Strictly scope the pet bottom bar's amber bloat CTA to `activePetRoom`'s own live
-  // sessions so token count, percentage, and handoff target always match 1:1.
-  // (Global `bloatedAlertSession` remains used by `"capsule"` and `"office"` header,
-  // and any other bloated room's top switcher dot glows amber at rest.)
-  const petBloatTarget =
-    activePetRoom && activePetTelemetry.bloated
+  // Strictly scope the pet bottom bar's amber bloat CTA:
+  // - Single-room pet view: strictly `activePetRoom`'s own live sessions (1:1 match).
+  // - `全员` All-Hands view: all live rooms are visible simultaneously, so offer 1:1
+  //   room-scoped handoff for the focused/worst bloated live room on screen.
+  const petBloatTarget = isAllHandsView
+    ? bloatedAlertSession
+      ? {
+          room: bloatedAlertSession.room,
+          tokens: bloatedAlertSession.inputTokens,
+          pct: bloatedPct,
+        }
+      : null
+    : activePetRoom && activePetTelemetry.bloated
       ? {
           room: activePetRoom,
           tokens: activePetTelemetry.tokens,
@@ -1714,7 +1864,7 @@ export function DynamicMicroPill() {
         }}
       >
         <motion.div
-          layout
+          layout={!isBorderlessPet}
           transition={SPRING_PILL}
           animate={
             pillState === "grafting" && grafting?.phase === "press"
@@ -1736,7 +1886,7 @@ export function DynamicMicroPill() {
         >
           <AnimatePresence mode="popLayout" initial={false}>
             {/* ============================================================== */}
-            {/* MODE 1 — TRUE BORDERLESS DESKTOP PET (`280 × 188..232` win)    */}
+            {/* MODE 1 — TRUE BORDERLESS DESKTOP PET (adaptive 280..368px)     */}
             {/* Zero outer card/box/border — floats naked over user's desktop! */}
             {/* ============================================================== */}
             {pillState === "pet" && (
@@ -1744,12 +1894,19 @@ export function DynamicMicroPill() {
                 ref={petRootRef}
                 key="pet"
                 data-pill-state="pet"
+                data-pet-view={resolvedPetView.kind}
+                data-pet-width={targetPetSize.width}
+                data-pet-height={targetPetSize.height}
                 data-pet-hovered={showPetChrome ? "true" : "false"}
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.14 }}
-                style={{ height: targetPetHeight - 10 }}
+                style={{
+                  width: targetPetSize.width - 10,
+                  maxWidth: "100%",
+                  height: targetPetSize.height - 10,
+                }}
                 onMouseEnter={(e) => {
                   if (!petDraggingRef.current && (e.buttons & 1) === 0) {
                     setPetHovered(true);
@@ -1795,31 +1952,49 @@ export function DynamicMicroPill() {
                     setPetFocusWithin(false);
                   }
                 }}
-                className="relative flex w-[270px] flex-col border-0 bg-transparent shadow-none"
+                onPointerMove={handlePetPointerMove}
+                onPointerLeave={handlePetPointerLeave}
+                onPointerUp={handlePetPointerUp}
+                onPointerCancel={() => {
+                  petPointerStartRef.current = null;
+                }}
+                className="relative flex flex-col border-0 bg-transparent shadow-none"
               >
                 {/* TOP FLOATING MICRO-CONTROLS SLOT (fixed 26px tall — ZERO layout shift on hover) */}
                 <div
                   data-pet-top-slot="true"
                   onPointerDown={(e) => handlePetPointerDown(e, "drag-only")}
-                  onPointerMove={handlePetPointerMove}
-                  onPointerLeave={handlePetPointerLeave}
-                  onPointerUp={handlePetPointerUp}
-                  onPointerCancel={() => {
-                    petPointerStartRef.current = null;
-                  }}
                   className="relative flex h-[26px] w-full shrink-0 items-center justify-center bg-transparent"
                 >
-                  {/* At-Rest Minimal Multi-Room Indicator Dots (only when >= 2 live rooms & unhovered) */}
+                  {/* At-Rest Minimal Multi-Room Indicator Dots (`全员` grid pip + room dots) */}
                   {liveRooms.length >= 2 && (
                     <div
                       aria-hidden="true"
                       data-pet-rest-dots="true"
-                      className={`pet-chrome-fade pet-glass-subtle pointer-events-none absolute flex h-[13px] items-center gap-1 rounded-full px-1.5 ring-1 ring-black/[0.09] dark:ring-white/[0.14] ${
+                      className={`pet-chrome-fade pet-glass-subtle pointer-events-none absolute flex h-[14px] items-center gap-1 rounded-full px-1.5 ring-1 ring-black/[0.09] dark:ring-white/[0.14] ${
                         showPetChrome ? "opacity-0" : "opacity-90"
                       }`}
                     >
+                      {/* Subtle 2x2 grid indicator for `全员` All-Hands view */}
+                      <span
+                        data-rest-all-hands={isAllHandsView ? "active" : "inactive"}
+                        className="grid grid-cols-2 gap-[1.5px]"
+                      >
+                        {[0, 1, 2, 3].map((dot) => (
+                          <span
+                            key={dot}
+                            className={`h-[2.5px] w-[2.5px] rounded-[0.5px] ${
+                              isAllHandsView
+                                ? "bg-indigo-500 dark:bg-indigo-400"
+                                : "bg-neutral-500/70 dark:bg-neutral-400/70"
+                            }`}
+                          />
+                        ))}
+                      </span>
+                      <span className="h-[6px] w-[1px] bg-black/[0.14] dark:bg-white/[0.18]" />
                       {liveRooms.map((room) => {
-                        const isSelected = activePetRoom?.room_key === room.room_key;
+                        const isSelected =
+                          !isAllHandsView && activePetRoom?.room_key === room.room_key;
                         const roomBloated = getRoomDisplaySessions(room).some(
                           (sv) =>
                             sv.session.is_active &&
@@ -1855,7 +2030,7 @@ export function DynamicMicroPill() {
                         : "pointer-events-none opacity-0"
                     }`}
                   >
-                    {/* Left: Multi-Room Quick Switcher Pill (>=2 live rooms) OR Topic Count Glass Badge */}
+                    {/* Left: Seamless Switcher (`全员` | Goal 1 | Goal 2 | ...) OR Summary Glass Badge */}
                     {liveRooms.length >= 2 ? (
                       <div
                         data-tauri-drag-region="false"
@@ -1865,12 +2040,31 @@ export function DynamicMicroPill() {
                         <div
                           ref={roomTabsRef}
                           role="tablist"
-                          aria-label="活跃话题切换"
+                          aria-label="全员与活跃话题切换"
                           className="pet-no-scrollbar flex h-full min-w-0 flex-1 items-center gap-0.5 overflow-x-auto px-[2px]"
                         >
+                          {/* First Tab: `全员` All-Hands Multi-Work Floor */}
+                          <button
+                            type="button"
+                            role="tab"
+                            data-pet-tab="all_hands"
+                            aria-selected={isAllHandsView}
+                            onClick={() => setPetViewSelection({ kind: "all_hands" })}
+                            title={`全员协作 · ${liveRoomCount} 话题 · ${liveSessionCount} 会话${liveVisibleSubagentCount > 0 ? ` · +${liveVisibleSubagentCount} 子 (${subagentSummaryHint})` : ""}`}
+                            className={`flex h-[18px] shrink-0 cursor-pointer items-center gap-[3px] rounded-full px-1.5 text-[8.5px] font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
+                              isAllHandsView
+                                ? "bg-indigo-500/16 text-indigo-800 ring-1 ring-indigo-500/50 dark:bg-indigo-400/22 dark:text-indigo-200 dark:ring-indigo-400/55"
+                                : "text-neutral-600 hover:bg-black/[0.06] hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-white/[0.1] dark:hover:text-neutral-50"
+                            }`}
+                          >
+                            <LayoutGrid className="h-[9px] w-[9px] shrink-0" strokeWidth={1.7} />
+                            <span>全员</span>
+                          </button>
+
                           {liveRooms.map((room) => {
                             const displaySessions = getRoomDisplaySessions(room);
-                            const isSelected = activePetRoom?.room_key === room.room_key;
+                            const isSelected =
+                              !isAllHandsView && activePetRoom?.room_key === room.room_key;
                             const roomBloated = displaySessions.some(
                               (sv) =>
                                 sv.session.is_active &&
@@ -1879,24 +2073,26 @@ export function DynamicMicroPill() {
                             );
                             const countTag =
                               displaySessions.length >= 2
-                                ? `圆桌 ${displaySessions.length}`
-                                : `${displaySessions.length} AI`;
+                                ? `圆桌 ${displaySessions.length} 会话`
+                                : `${displaySessions.length} 会话`;
+                            const subTag =
+                              room.subagents.length > 0 ? ` · +${room.subagents.length} 子` : "";
 
                             return (
                               <button
                                 key={room.room_key}
                                 type="button"
                                 role="tab"
+                                data-pet-tab={room.room_key}
                                 aria-selected={isSelected}
                                 onClick={() =>
-                                  setSelectedPetRoomKey(
-                                    room.room_key === focusedLiveRoom?.room_key
-                                      ? null
-                                      : room.room_key,
-                                  )
+                                  setPetViewSelection({
+                                    kind: "room",
+                                    roomKey: room.room_key,
+                                  })
                                 }
-                                title={`${room.workspace_name} · ${room.topic_title} (${countTag})`}
-                                className={`flex h-[18px] max-w-[92px] shrink-0 cursor-pointer items-center gap-[3px] rounded-full px-1.5 text-[8.5px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
+                                title={`${room.workspace_name} · ${room.topic_title} (${countTag}${subTag})`}
+                                className={`flex h-[18px] max-w-[96px] shrink-0 cursor-pointer items-center gap-[3px] rounded-full px-1.5 text-[8.5px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
                                   isSelected
                                     ? roomBloated
                                       ? "bg-amber-500/18 text-amber-800 ring-1 ring-amber-500/50 dark:bg-amber-400/20 dark:text-amber-200 dark:ring-amber-400/50"
@@ -1921,8 +2117,12 @@ export function DynamicMicroPill() {
                       </div>
                     ) : (
                       <div
-                        title="拖拽移动桌宠办公室"
-                        className="pet-glass-surface flex h-[22px] max-w-[186px] cursor-grab items-center gap-1.5 rounded-full px-2.5 ring-1 ring-black/[0.11] select-none active:cursor-grabbing dark:ring-white/[0.16]"
+                        title={
+                          subagentSummaryHint
+                            ? `拖拽移动桌宠办公室 · ${subagentSummaryHint}`
+                            : "拖拽移动桌宠办公室"
+                        }
+                        className="pet-glass-surface flex h-[22px] max-w-[230px] cursor-grab items-center gap-1.5 rounded-full px-2.5 ring-1 ring-black/[0.11] select-none active:cursor-grabbing dark:ring-white/[0.16]"
                       >
                         <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
                           {runningRoomCount > 0 && (
@@ -1942,11 +2142,17 @@ export function DynamicMicroPill() {
                           {liveRoomCount > 0 ? (
                             <>
                               <span className="shrink-0">
-                                {liveRoomCount} 话题 · {liveMainCount} AI
+                                {liveRoomCount} 话题 · {liveSessionCount} 会话
                               </span>
-                              {liveSubagentCount > 0 && (
-                                <span className="shrink-0 rounded-full bg-emerald-500/15 px-1 py-[0.5px] text-[8px] font-semibold text-emerald-700 dark:bg-emerald-400/20 dark:text-emerald-300">
-                                  +{liveSubagentCount} 子
+                              {liveVisibleSubagentCount > 0 && (
+                                <span
+                                  className={`shrink-0 rounded-full px-1 py-[0.5px] text-[8px] font-semibold ${
+                                    liveActiveSubagentCount > 0
+                                      ? "bg-emerald-500/15 text-emerald-700 dark:bg-emerald-400/20 dark:text-emerald-300"
+                                      : "bg-slate-500/12 text-slate-600 dark:bg-white/[0.1] dark:text-slate-300"
+                                  }`}
+                                >
+                                  +{liveVisibleSubagentCount} 子
                                 </span>
                               )}
                             </>
@@ -1995,59 +2201,69 @@ export function DynamicMicroPill() {
                 </div>
 
                 {/* CENTER LIVING BORDERLESS DIORAMA STAGE (Always 100% visible & draggable!) */}
-                <div
-                  role="button"
-                  tabIndex={0}
-                  data-pet-stage="true"
-                  onPointerDown={(e) => handlePetPointerDown(e, "jump")}
-                  onPointerMove={handlePetPointerMove}
-                  onPointerLeave={handlePetPointerLeave}
-                  onPointerUp={handlePetPointerUp}
-                  onPointerCancel={() => {
-                    petPointerStartRef.current = null;
-                  }}
-                  onClick={handlePetStageClick}
-                  onKeyDown={handlePetStageKeyDown}
-                  title={
-                    activePetRoom
-                      ? `${activePetRoom.workspace_name} · ${activePetRoom.topic_title}\n点击在主窗定位该话题 · 拖拽移动桌宠`
-                      : "点击打开主窗 · 拖拽移动桌宠"
-                  }
-                  className="flex min-h-0 flex-1 cursor-grab flex-col items-center justify-center bg-transparent px-1 py-0.5 text-left outline-none active:cursor-grabbing focus-visible:rounded-2xl focus-visible:ring-2 focus-visible:ring-indigo-500/60"
-                >
-                  {activePetRoom ? (
-                    <OfficeRoomStage
-                      room={activePetRoom}
+                {isAllHandsView ? (
+                  <div
+                    data-pet-stage="true"
+                    onPointerDown={(e) => handlePetPointerDown(e, "drag-only")}
+                    className="flex min-h-0 flex-1 cursor-grab flex-col items-center justify-center bg-transparent px-0.5 py-0.5 active:cursor-grabbing"
+                  >
+                    <PetAllHandsScene
+                      rooms={liveRooms}
                       bloatThreshold={bloatThreshold}
-                      variant="pet"
+                      onSelectRoom={handleSelectAllHandsRoom}
+                      onExpandOffice={() => void expandToOffice()}
+                      onIslandPointerDown={(e, room) =>
+                        handlePetPointerDown(e, { kind: "jump-room", room })
+                      }
+                      onIslandClick={handleAllHandsIslandClick}
                     />
-                  ) : (
-                    <EmptyOfficeScene compact />
-                  )}
-                </div>
+                  </div>
+                ) : (
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    data-pet-stage="true"
+                    onPointerDown={(e) => handlePetPointerDown(e, "jump")}
+                    onClick={handlePetStageClick}
+                    onKeyDown={handlePetStageKeyDown}
+                    title={
+                      activePetRoom
+                        ? `${activePetRoom.workspace_name} · ${activePetRoom.topic_title}\n点击在主窗定位该话题 · 拖拽移动桌宠`
+                        : "点击打开主窗 · 拖拽移动桌宠"
+                    }
+                    className="flex min-h-0 flex-1 cursor-grab flex-col items-center justify-center bg-transparent px-1 py-0.5 text-left outline-none active:cursor-grabbing focus-visible:rounded-2xl focus-visible:ring-2 focus-visible:ring-indigo-500/60"
+                  >
+                    {activePetRoom ? (
+                      <OfficeRoomStage
+                        room={activePetRoom}
+                        bloatThreshold={bloatThreshold}
+                        variant="pet"
+                        onExpandOffice={() => void expandToOffice()}
+                      />
+                    ) : (
+                      <EmptyOfficeScene compact />
+                    )}
+                  </div>
+                )}
 
                 {/* BOTTOM WHISPER-SLIM FLOATING STATUS & ACTION PILL SLOT (fixed 28px tall) */}
                 <div
                   data-pet-bottom-slot="true"
                   onPointerDown={(e) => handlePetPointerDown(e, "drag-only")}
-                  onPointerMove={handlePetPointerMove}
-                  onPointerLeave={handlePetPointerLeave}
-                  onPointerUp={handlePetPointerUp}
-                  onPointerCancel={() => {
-                    petPointerStartRef.current = null;
-                  }}
                   className="flex h-[28px] w-full shrink-0 items-center justify-center bg-transparent px-0.5"
                 >
-                  {/* Floating Sleek Status Pill (Always visible at rest, clickable to focus topic) */}
+                  {/* Floating Sleek Status Pill (Always visible at rest, clickable to focus topic/window) */}
                   <button
                     type="button"
                     data-tauri-drag-region="false"
                     data-no-drag="true"
-                    onClick={triggerPetStageJump}
+                    onClick={isAllHandsView ? () => void handleShowMainWindow() : triggerPetStageJump}
                     title={
-                      activePetRoom
-                        ? `${activePetRoom.workspace_name} · ${activePetRoom.topic_title}（点击定位主窗）`
-                        : "点击打开主窗"
+                      isAllHandsView
+                        ? `全员协作 · ${liveRoomCount} 话题 · ${liveSessionCount} 会话${subagentSummaryHint ? ` · ${subagentSummaryHint}` : ""}（点击打开主窗）`
+                        : activePetRoom
+                          ? `${activePetRoom.workspace_name} · ${activePetRoom.topic_title}（点击定位主窗）`
+                          : "点击打开主窗"
                     }
                     className="pet-glass-surface group/chip flex h-[24px] min-w-0 shrink cursor-pointer items-center gap-1 rounded-full px-2.5 text-left ring-1 ring-black/[0.11] transition-colors hover:bg-white focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:ring-white/[0.16] dark:hover:bg-[#222430]"
                   >
@@ -2072,30 +2288,51 @@ export function DynamicMicroPill() {
                       />
                     </span>
 
-                    <span className="truncate text-[9.5px] font-semibold tracking-tight text-neutral-900 group-hover/chip:text-indigo-700 dark:text-neutral-50 dark:group-hover/chip:text-indigo-300">
-                      {activePetRoom ? activePetRoom.topic_title : "桌宠待命中"}
-                    </span>
-
-                    {activePetRoom ? (
+                    {isAllHandsView ? (
                       <>
-                        <span className="shrink-0 text-[9px] text-neutral-400 dark:text-neutral-400">
-                          ·
+                        <span className="truncate font-mono text-[9px] font-semibold tracking-tight tabular-nums text-neutral-900 group-hover/chip:text-indigo-700 dark:text-neutral-50 dark:group-hover/chip:text-indigo-300">
+                          {liveRoomCount} 话题 · {liveSessionCount} 会话
                         </span>
-                        <span className="shrink-0 font-mono text-[9px] font-semibold tabular-nums text-neutral-700 dark:text-neutral-200">
-                          <NumberFlow
-                            value={petParts.value}
-                            suffix={petParts.suffix}
-                            format={{
-                              minimumFractionDigits: petParts.fractionDigits,
-                              maximumFractionDigits: petParts.fractionDigits,
-                            }}
-                          />
-                        </span>
+                        {liveVisibleSubagentCount > 0 && (
+                          <span
+                            className={`shrink-0 rounded-full px-1 py-[0.5px] font-mono text-[8px] font-semibold tabular-nums ${
+                              liveActiveSubagentCount > 0
+                                ? "bg-emerald-500/15 text-emerald-700 dark:bg-emerald-400/20 dark:text-emerald-300"
+                                : "bg-slate-500/12 text-slate-600 dark:bg-white/[0.1] dark:text-slate-300"
+                            }`}
+                          >
+                            +{liveVisibleSubagentCount} 子
+                          </span>
+                        )}
                       </>
                     ) : (
-                      <span className="shrink-0 text-[9px] text-neutral-500 dark:text-neutral-400">
-                        · 等待会话
-                      </span>
+                      <>
+                        <span className="truncate text-[9.5px] font-semibold tracking-tight text-neutral-900 group-hover/chip:text-indigo-700 dark:text-neutral-50 dark:group-hover/chip:text-indigo-300">
+                          {activePetRoom ? activePetRoom.topic_title : "桌宠待命中"}
+                        </span>
+
+                        {activePetRoom ? (
+                          <>
+                            <span className="shrink-0 text-[9px] text-neutral-400 dark:text-neutral-400">
+                              ·
+                            </span>
+                            <span className="shrink-0 font-mono text-[9px] font-semibold tabular-nums text-neutral-700 dark:text-neutral-200">
+                              <NumberFlow
+                                value={petParts.value}
+                                suffix={petParts.suffix}
+                                format={{
+                                  minimumFractionDigits: petParts.fractionDigits,
+                                  maximumFractionDigits: petParts.fractionDigits,
+                                }}
+                              />
+                            </span>
+                          </>
+                        ) : (
+                          <span className="shrink-0 text-[9px] text-neutral-500 dark:text-neutral-400">
+                            · 等待会话
+                          </span>
+                        )}
+                      </>
                     )}
                   </button>
 
@@ -2135,8 +2372,8 @@ export function DynamicMicroPill() {
                         type="button"
                         onClick={() =>
                           void handleHandoffAntigravity(
-                            activePetRoom,
-                            activePetTelemetry.tokens,
+                            isAllHandsView ? focusedLiveRoom : activePetRoom,
+                            isAllHandsView ? liveTokens : activePetTelemetry.tokens,
                           )
                         }
                         title="编译确定性简报并无损开新窗"
@@ -2227,8 +2464,12 @@ export function DynamicMicroPill() {
                         </span>
                       )}
                     </div>
-                    <div className="truncate font-mono text-[9.5px] tabular-nums text-neutral-500 dark:text-neutral-400">
-                      {liveRoomCount} 话题 · {liveMainCount} AI · {liveSubagentCount} 子Agent
+                    <div
+                      title={subagentSummaryHint || undefined}
+                      className="truncate font-mono text-[9.5px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                    >
+                      {liveRoomCount} 话题 · {liveSessionCount} 会话
+                      {liveVisibleSubagentCount > 0 ? ` · +${liveVisibleSubagentCount} 子` : ""}
                     </div>
                   </div>
 
@@ -2410,7 +2651,7 @@ export function DynamicMicroPill() {
                           <span>休眠工位 · {idleRooms.length}</span>
                         </span>
                         <span className="font-mono text-[9.5px] opacity-70">
-                          {idleDrawerOpen ? "收起" : "超过 60 分钟"}
+                          {idleDrawerOpen ? "收起" : "已休眠"}
                         </span>
                       </button>
 
@@ -2459,13 +2700,23 @@ export function DynamicMicroPill() {
                   {/* Primary: Lossless New Window */}
                   <button
                     type="button"
-                    onClick={() => void handleHandoffAntigravity()}
+                    data-office-handoff-btn="true"
+                    onClick={() =>
+                      void handleHandoffAntigravity(
+                        bloatedAlertSession?.room ?? focusedLiveRoom,
+                        liveTokens,
+                      )
+                    }
                     className={`flex h-[30px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-3 text-[11.5px] font-semibold transition-all active:scale-[0.97] ${
                       isBloated
                         ? "bg-amber-600 text-white shadow-xs hover:bg-amber-700 dark:bg-amber-500 dark:text-neutral-950 dark:hover:bg-amber-400"
                         : "bg-neutral-900 text-white shadow-xs hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-white"
                     }`}
-                    title="编译确定性简报并在 Antigravity 无损开新窗"
+                    title={
+                      bloatedAlertSession
+                        ? `${bloatedAlertSession.room.topic_title} 上下文偏满 (${bloatedPct}%) · 点击编译确定性简报并无损开新窗`
+                        : "编译确定性简报并在 Antigravity 无损开新窗"
+                    }
                   >
                     <ArrowUpRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
                     <span className="truncate">无损新窗</span>
@@ -2556,6 +2807,7 @@ export function DynamicMicroPill() {
                           <ToolCartoonAvatar
                             tool={sv.session.tool}
                             liveness={sv.liveness ?? "running"}
+                            standby={(sv.liveness ?? "running") === "idle"}
                             bloated={
                               sv.session.is_active &&
                               (sv.liveness ?? "running") !== "idle" &&
@@ -2579,17 +2831,31 @@ export function DynamicMicroPill() {
                     </div>
                   )}
 
-                  {/* Animated bouncing mini-bot pips when subagents are working */}
-                  {liveSubagentCount > 0 && (
+                  {/* Animated bouncing mini-bot pips when subagents are working/waiting */}
+                  {liveVisibleSubagentCount > 0 && (
                     <span
-                      aria-label={`${liveSubagentCount} 个子 Agent 运行中`}
-                      className="absolute -right-0.5 -bottom-0.5 z-10 flex items-center gap-[1.5px] rounded-full border border-white bg-emerald-500 px-[3px] py-[1px] shadow-xs dark:border-[#16171C]"
+                      aria-label={subagentSummaryHint || `${liveVisibleSubagentCount} 个子 Agent`}
+                      className={`absolute -right-0.5 -bottom-0.5 z-10 flex items-center gap-[1.5px] rounded-full border border-white px-[3px] py-[1px] shadow-xs dark:border-[#16171C] ${
+                        liveActiveSubagentCount > 0
+                          ? "bg-emerald-500"
+                          : "bg-slate-500"
+                      }`}
                     >
-                      <span className="office-minibot-pip h-[3px] w-[3px] rounded-full bg-white" />
-                      {liveSubagentCount > 1 && (
+                      <span
+                        className={`h-[3px] w-[3px] rounded-full bg-white ${
+                          liveActiveSubagentCount > 0 ? "office-minibot-pip" : ""
+                        }`}
+                      />
+                      {liveVisibleSubagentCount > 1 && (
                         <span
-                          className="office-minibot-pip h-[3px] w-[3px] rounded-full bg-amber-200"
-                          style={{ animationDelay: "180ms" }}
+                          className={`h-[3px] w-[3px] rounded-full bg-amber-200 ${
+                            liveActiveSubagentCount > 0 ? "office-minibot-pip" : ""
+                          }`}
+                          style={
+                            liveActiveSubagentCount > 0
+                              ? { animationDelay: "180ms" }
+                              : undefined
+                          }
                         />
                       )}
                     </span>
@@ -2620,11 +2886,17 @@ export function DynamicMicroPill() {
 
                   <div className="flex items-center gap-[3px] font-mono text-[8.5px] leading-tight tracking-[-0.03em] tabular-nums text-neutral-500 dark:text-neutral-400">
                     <span className="shrink-0 font-medium text-neutral-700 dark:text-neutral-300">
-                      {liveMainCount} AI
+                      {liveSessionCount} 会话
                     </span>
-                    {liveSubagentCount > 0 && (
-                      <span className="shrink-0 font-medium text-emerald-700 dark:text-emerald-300">
-                        ·+{liveSubagentCount}子
+                    {liveVisibleSubagentCount > 0 && (
+                      <span
+                        className={`shrink-0 font-medium ${
+                          liveActiveSubagentCount > 0
+                            ? "text-emerald-700 dark:text-emerald-300"
+                            : "text-slate-500 dark:text-slate-400"
+                        }`}
+                      >
+                        ·+{liveVisibleSubagentCount}子
                       </span>
                     )}
                     <span className="opacity-45">·</span>
