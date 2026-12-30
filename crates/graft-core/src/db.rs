@@ -853,6 +853,51 @@ impl GraftStore {
         })
     }
 
+    /// Rename a Topic's display title, monotonically bumping `revision` so compiled briefs
+    /// and `graft-proxy` revision caches stay consistent with the new header title.
+    ///
+    /// Trims surrounding spaces, rejects empty strings, control characters (including
+    /// `\u{2028}`/`\u{2029}` line separators), and titles exceeding 256 characters.
+    /// A no-op rename to the identical title returns the existing topic unchanged without
+    /// bumping `revision`. Returns `GraftError::NotFound` if the topic does not exist.
+    pub fn rename_topic(&self, topic_id: &str, title: &str) -> Result<Topic> {
+        const MAX_TOPIC_TITLE_CHARS: usize = 256;
+
+        if title
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(GraftError::InvalidInput(
+                "topic title cannot contain control or line-separator characters".to_string(),
+            ));
+        }
+        let trimmed_title = title.trim();
+        if trimmed_title.is_empty() {
+            return Err(GraftError::InvalidInput(
+                "topic title cannot be empty".to_string(),
+            ));
+        }
+        if trimmed_title.chars().count() > MAX_TOPIC_TITLE_CHARS {
+            return Err(GraftError::InvalidInput(format!(
+                "topic title cannot exceed {MAX_TOPIC_TITLE_CHARS} characters"
+            )));
+        }
+
+        self.with_write_tx(|| {
+            let existing = self.get_topic(topic_id)?;
+            if existing.title == trimmed_title {
+                return Ok(existing);
+            }
+
+            let now = now_rfc3339();
+            self.conn.execute(
+                "UPDATE topics SET title = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3",
+                params![trimmed_title, now, topic_id],
+            )?;
+            self.get_topic(topic_id)
+        })
+    }
+
     /// Update a Topic's lifecycle status (`Active`, `Completed`, or `Archived`).
     ///
     /// If the currently active topic is archived, automatically promotes the most recent
@@ -2057,6 +2102,76 @@ impl GraftStore {
                 .ok_or_else(|| GraftError::NotFound {
                     entity: "session",
                     id: log_path.to_string(),
+                })
+        })
+    }
+
+    /// Rebind an existing session (keyed by `log_path`, falling back to its canonicalized
+    /// filesystem path on macOS/symlinked paths) to another non-archived Topic belonging to
+    /// `workspace_id`.
+    pub fn rebind_session_topic(
+        &self,
+        log_path: &str,
+        workspace_id: &str,
+        topic_id: &str,
+    ) -> Result<Session> {
+        let trimmed_path = log_path.trim();
+        if trimmed_path.is_empty() {
+            return Err(GraftError::InvalidInput(
+                "session log_path cannot be empty".to_string(),
+            ));
+        }
+
+        self.with_write_tx(|| {
+            let topic = self.get_topic(topic_id)?;
+            if topic.workspace_id != workspace_id {
+                return Err(GraftError::InvalidInput(format!(
+                    "topic `{topic_id}` does not belong to workspace `{workspace_id}`"
+                )));
+            }
+            if topic.status == TopicStatus::Archived {
+                return Err(GraftError::InvalidInput(format!(
+                    "cannot rebind session to archived topic `{topic_id}`"
+                )));
+            }
+
+            let now = now_rfc3339();
+            let mut matched_path = trimmed_path.to_string();
+            let mut affected = self.conn.execute(
+                "UPDATE sessions
+                 SET workspace_id = ?1, topic_id = ?2, updated_at = ?3
+                 WHERE log_path = ?4",
+                params![workspace_id, topic_id, now, &matched_path],
+            )?;
+
+            if affected == 0 {
+                let canon_path = canonicalize_workspace_path(trimmed_path)
+                    .to_string_lossy()
+                    .to_string();
+                if canon_path != matched_path {
+                    affected = self.conn.execute(
+                        "UPDATE sessions
+                         SET workspace_id = ?1, topic_id = ?2, updated_at = ?3
+                         WHERE log_path = ?4",
+                        params![workspace_id, topic_id, now, &canon_path],
+                    )?;
+                    if affected > 0 {
+                        matched_path = canon_path;
+                    }
+                }
+            }
+
+            if affected == 0 {
+                return Err(GraftError::NotFound {
+                    entity: "session",
+                    id: trimmed_path.to_string(),
+                });
+            }
+
+            self.get_session_by_log_path(&matched_path)?
+                .ok_or_else(|| GraftError::NotFound {
+                    entity: "session",
+                    id: matched_path,
                 })
         })
     }

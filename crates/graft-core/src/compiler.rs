@@ -1,9 +1,13 @@
 //! Deterministic `<50ms` Brief compiler (zero LLM calls) and opt-in atomic
 //! project export (`<target_dir>/.graft/BRIEF.md` + `graph.json`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::config_bridge::atomic_write_bytes_no_follow;
 use crate::db::{is_cjk_char, GraftStore};
@@ -41,6 +45,200 @@ const SECTION_REDLINES: &str = "[REJECTED & RED-LINES — DO NOT RE-PROPOSE]";
 const SECTION_ACCEPTED: &str = "[ACCEPTED SPINE]";
 const SECTION_STALE: &str = "[STALE — NEEDS RE-THINK]";
 const SECTION_FRONTIER: &str = "[OPEN FRONTIER — NEXT FOCUS]";
+
+/// Maximum UTF-8 user-content characters scanned when parsing a pasted Graft Brief header
+/// (after skipping Codex/agent wrapper blocks like `<INSTRUCTIONS>` and `<environment_context>`).
+const MAX_ROUTING_SCAN_CHARS: usize = 32_768;
+
+/// Hard upper bound on total raw characters examined (including skipped system wrapper blocks)
+/// so multi-megabyte transcripts remain strictly O(1) bounded.
+const MAX_TOTAL_RAW_SCAN_CHARS: usize = 262_144;
+
+/// Maximum lines scanned after a legacy `Graft Brief` heading when looking for `Workspace:`.
+const MAX_LEGACY_HEADER_LOOKAHEAD_LINES: usize = 4;
+
+/// Routing reference extracted from a pasted Graft Brief preamble so a newly opened
+/// Antigravity / Codex / Claude session can be routed back to its original workspace
+/// and topic on Turn 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefRoutingRef {
+    pub workspace_id: Option<String>,
+    pub topic_id: Option<String>,
+    pub workspace_name: Option<String>,
+}
+
+/// Parse routing metadata from the bounded prefix of a user message containing a raw or
+/// Markdown-escaped (e.g. Codex Desktop) Graft Brief.
+///
+/// Runs a single bounded, CommonMark-fence-aware pass over the input so wrapper skipping,
+/// `<USER_REQUEST>` unwrapping, backslash/hard-break unescaping, and fenced code blocks
+/// stay strictly synchronized:
+/// - Skips top-level `<INSTRUCTIONS>...</INSTRUCTIONS>` and
+///   `<environment_context>...</environment_context>` wrapper blocks outside code fences.
+/// - Unwraps line-start `<USER_REQUEST>` / line-end `</USER_REQUEST>` (raw or escaped)
+///   strictly outside code fences and before opening fence checks.
+/// - Handles CommonMark backslash escapes and trailing-`\` hard line breaks, skipping all
+///   lines inside CommonMark fenced (```` ``` ```` / `~~~`) and indented code blocks.
+/// - Primary match: standalone `graft-ref: <workspace_uuid> / <topic_uuid>` line with strict
+///   hyphenated UUID validation (normalized to lowercase).
+/// - Legacy fallback: `Graft Brief` heading line followed in the header block by
+///   `Workspace: <name>` (stopping at `|` or newline, trimming whitespace, rejecting
+///   empty or control-character values).
+/// - Returns `None` for normal prose or quoted briefs inside code blocks/blockquotes.
+pub fn parse_brief_routing_ref(text: &str) -> Option<BriefRoutingRef> {
+    let raw_slice = take_prefix_chars(text, MAX_TOTAL_RAW_SCAN_CHARS);
+    let raw_truncated = raw_slice.len() < text.len();
+
+    let mut pos: usize = 0;
+    let mut kept_chars: usize = 0;
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut exact_ids: Option<(String, String)> = None;
+    let mut workspace_name: Option<String> = None;
+    let mut header_lookahead: usize = 0;
+
+    while pos < raw_slice.len() {
+        let rem = &raw_slice[pos..];
+
+        // 1. Strictly outside active code fences, skip top-level `<INSTRUCTIONS>` and
+        //    `<environment_context>` wrapper blocks without consuming `kept_chars`.
+        if active_fence.is_none() {
+            if let Some(unindented) = strip_non_code_indent(rem) {
+                if let Some((open_len, close_tag)) = match_skipped_wrapper_open(unindented) {
+                    let indent_bytes = rem.len() - unindented.len();
+                    let body_start = pos + indent_bytes + open_len;
+                    if let Some(rel_close) =
+                        find_ascii_ignore_case(&raw_slice[body_start..], close_tag)
+                    {
+                        pos = body_start + rel_close + close_tag.len();
+                        header_lookahead = 0;
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Read the next line and enforce bounded scan & mid-line truncation guards.
+        let (line_content, line_with_eol) = next_line_span(rem);
+        let line_end = pos + line_with_eol.len();
+        let has_eol = line_with_eol.len() > line_content.len();
+
+        if line_end == raw_slice.len() && raw_truncated && !has_eol {
+            let next_ch = text[raw_slice.len()..].chars().next();
+            if !matches!(next_ch, Some('\n' | '\r')) {
+                break;
+            }
+        }
+
+        let content_chars = line_content.chars().count();
+        if content_chars > MAX_ROUTING_SCAN_CHARS.saturating_sub(kept_chars) {
+            // Line would be cut mid-line at `MAX_ROUTING_SCAN_CHARS` -> drop partial line.
+            break;
+        }
+        kept_chars = kept_chars.saturating_add(line_with_eol.chars().count());
+        pos = line_end;
+
+        // 3. Inside an active fenced code block: NEVER strip `<USER_REQUEST>` / `</USER_REQUEST>`
+        //    and NEVER parse routing markers; only check for a valid closing fence (unescaping
+        //    backslash punctuation / trailing-`\` hard breaks so raw and Codex-escaped fences
+        //    stay 100% synchronized).
+        if let Some((open_char, open_len)) = active_fence {
+            if let Some(unindented) = strip_non_code_indent(line_content) {
+                let candidate = if unindented.contains('\\') {
+                    Cow::Owned(unescape_markdown_punctuation(unindented))
+                } else {
+                    Cow::Borrowed(unindented)
+                };
+                if is_fence_close(&candidate, open_char, open_len) {
+                    active_fence = None;
+                }
+            }
+            if kept_chars >= MAX_ROUTING_SCAN_CHARS {
+                break;
+            }
+            continue;
+        }
+
+        // 4. Outside code fences: unwrap raw `<USER_REQUEST>` / `</USER_REQUEST>` at line
+        //    boundaries (preserving trailing-`\` hard breaks before `</USER_REQUEST>`),
+        //    unescape Markdown punctuation / hard breaks, then unwrap any Codex-escaped
+        //    `\<USER\_REQUEST\>` / `\<\/USER\_REQUEST\>` at line boundaries.
+        let pre_unwrapped = strip_user_request_line_tags(line_content);
+        let unescaped = if pre_unwrapped.contains('\\') {
+            Cow::Owned(unescape_markdown_punctuation(pre_unwrapped))
+        } else {
+            Cow::Borrowed(pre_unwrapped)
+        };
+        let normalized_line = strip_user_request_line_tags(&unescaped);
+
+        // 5. Check for opening CommonMark fenced code block AFTER unwrapping top-level
+        //    `<USER_REQUEST>` and unescaping Codex-escaped fences.
+        if let Some(fence_line) = strip_non_code_indent(normalized_line) {
+            if let Some(fence) = parse_fence_open(fence_line) {
+                active_fence = Some(fence);
+                header_lookahead = 0;
+                if kept_chars >= MAX_ROUTING_SCAN_CHARS {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        // 6. Parse exact `graft-ref:` and legacy `Graft Brief` + `Workspace:` header.
+        if exact_ids.is_none() {
+            if let Some(ids) = parse_graft_ref_line(normalized_line) {
+                exact_ids = Some(ids);
+            }
+        }
+
+        if workspace_name.is_none() {
+            if is_graft_brief_header_line(normalized_line) {
+                header_lookahead = MAX_LEGACY_HEADER_LOOKAHEAD_LINES;
+            } else if header_lookahead > 0 {
+                if normalized_line.trim().is_empty() {
+                    header_lookahead -= 1;
+                } else {
+                    match strip_non_code_indent(normalized_line) {
+                        None => {
+                            // CommonMark indented code block inside header lookahead.
+                            header_lookahead = 0;
+                        }
+                        Some(unindented) if unindented.starts_with('#') => {
+                            header_lookahead = 0;
+                        }
+                        Some(_) => {
+                            if let Some(name) = parse_workspace_header_line(normalized_line) {
+                                workspace_name = Some(name);
+                                header_lookahead = 0;
+                            } else {
+                                header_lookahead -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (exact_ids.is_some() && workspace_name.is_some()) || kept_chars >= MAX_ROUTING_SCAN_CHARS
+        {
+            break;
+        }
+    }
+
+    match exact_ids {
+        Some((workspace_id, topic_id)) => Some(BriefRoutingRef {
+            workspace_id: Some(workspace_id),
+            topic_id: Some(topic_id),
+            workspace_name,
+        }),
+        None => workspace_name.map(|name| BriefRoutingRef {
+            workspace_id: None,
+            topic_id: None,
+            workspace_name: Some(name),
+        }),
+    }
+}
 
 struct CandidateLine {
     node_id: String,
@@ -316,6 +514,8 @@ impl GraftStore {
         // Build budget-bounded header preamble (never allowed to exceed token_budget or
         // starve critical red-lines when topic/workspace names are long CJK strings).
         let preamble = build_bounded_preamble(
+            &workspace.id,
+            &topic.id,
             &topic.title,
             &workspace.name,
             topic.revision,
@@ -719,7 +919,10 @@ fn validate_export_file_targets(
     Ok((brief_path, graph_path))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_bounded_preamble(
+    workspace_id: &str,
+    topic_id: &str,
     topic_title: &str,
     workspace_name: &str,
     revision: i64,
@@ -729,20 +932,41 @@ fn build_bounded_preamble(
 ) -> String {
     let clean_title = single_line(topic_title);
     let clean_ws = single_line(workspace_name);
+    let routing_line = format_brief_routing_line(workspace_id, topic_id);
 
     let max_preamble_tokens = if has_candidates && token_budget >= 30 {
-        pct_floor(token_budget, 30).max(12).min(token_budget)
+        let base_cap = pct_floor(token_budget, 30).max(12);
+        if token_budget >= 120 && routing_line.is_some() {
+            // Reserve enough preamble room at normal budgets (>= 120) so the compact
+            // ASCII `graft-ref:` routing line fits alongside the header without starving
+            // `[REJECTED & RED-LINES]`.
+            base_cap.max(44).min(token_budget)
+        } else {
+            base_cap.min(token_budget)
+        }
     } else {
         token_budget
     };
 
+    let include_routing = routing_line.as_deref().filter(|line| {
+        let ref_tokens = estimate_tokens(line);
+        (!has_candidates || token_budget >= 120)
+            && max_preamble_tokens >= ref_tokens.saturating_add(6)
+    });
+
+    // Tier 1: Full header (+ markdown-escape-safe routing line + optional summary).
     let mut full = format!(
         "# Graft Brief — {clean_title}\nWorkspace: {clean_ws} | Topic Revision: r{revision}\n"
     );
+    if let Some(ref_line) = include_routing {
+        full.push_str(ref_line);
+    }
     if !summary.trim().is_empty() && token_budget >= 180 {
         let summary_line = format!("Summary: {}\n", truncate_chars(summary.trim(), 160));
-        if estimate_tokens(&full) + estimate_tokens(&summary_line) <= max_preamble_tokens {
-            full.push_str(&summary_line);
+        let mut with_summary = full.clone();
+        with_summary.push_str(&summary_line);
+        if estimate_tokens(&with_summary) <= max_preamble_tokens {
+            full = with_summary;
         }
     }
 
@@ -750,17 +974,298 @@ fn build_bounded_preamble(
         return full;
     }
 
+    // Tier 2 & 3: Compact header + intact routing marker (truncating only the header if
+    // the topic title is verbose CJK so `graft-ref:` still survives at budgets >= 120).
     let compact = format!("# Graft: {clean_title} (r{revision})\n");
+    if let Some(ref_line) = include_routing {
+        let compact_with_ref = format!("{compact}{ref_line}");
+        if estimate_tokens(&compact_with_ref) <= max_preamble_tokens {
+            return compact_with_ref;
+        }
+
+        let ref_tokens = estimate_tokens(ref_line);
+        let header_budget = max_preamble_tokens.saturating_sub(ref_tokens.saturating_add(1));
+        if header_budget >= 4 {
+            let trimmed_header =
+                truncate_to_token_budget(compact.trim_end_matches('\n'), header_budget);
+            if !trimmed_header.is_empty() {
+                let candidate = format!("{trimmed_header}\n{ref_line}");
+                if estimate_tokens(&candidate) <= max_preamble_tokens {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    // Tier 4: Compact header without routing marker for tiny budgets.
     if estimate_tokens(&compact) <= max_preamble_tokens {
         return compact;
     }
 
-    let mut trimmed = truncate_to_token_budget(compact.trim_end_matches('\n'), max_preamble_tokens.saturating_sub(1));
+    let mut trimmed = truncate_to_token_budget(
+        compact.trim_end_matches('\n'),
+        max_preamble_tokens.saturating_sub(1),
+    );
     if !trimmed.is_empty() && estimate_tokens(&format!("{trimmed}\n")) <= max_preamble_tokens {
         trimmed.push('\n');
         return trimmed;
     }
     truncate_to_token_budget(&compact, max_preamble_tokens)
+}
+
+fn take_prefix_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    debug_assert!(needle.is_ascii());
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    if h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len())
+        .position(|win| win.eq_ignore_ascii_case(n))
+}
+
+fn match_skipped_wrapper_open(rem: &str) -> Option<(usize, &'static str)> {
+    const WRAPPERS: [(&str, &str); 2] = [
+        ("<instructions>", "</instructions>"),
+        ("<environment_context>", "</environment_context>"),
+    ];
+    for (open, close) in WRAPPERS {
+        if strip_ascii_prefix_ignore_case(rem, open).is_some() {
+            return Some((open.len(), close));
+        }
+    }
+    None
+}
+
+/// Strip an optional UTF-8 BOM and up to 3 leading ASCII spaces (CommonMark §4.4).
+/// Returns `None` for CommonMark indented code blocks (`>= 4` leading spaces or a leading `\t`).
+fn strip_non_code_indent(line: &str) -> Option<&str> {
+    let no_bom = line.strip_prefix('\u{feff}').unwrap_or(line);
+    let mut spaces = 0usize;
+    let mut byte_idx = 0usize;
+    for ch in no_bom.chars() {
+        match ch {
+            ' ' => {
+                spaces += 1;
+                if spaces >= 4 {
+                    return None;
+                }
+                byte_idx += 1;
+            }
+            '\t' => return None,
+            _ => break,
+        }
+    }
+    Some(&no_bom[byte_idx..])
+}
+
+/// Split `s` into `(line_content_without_eol, line_slice_including_eol)` safely on UTF-8 boundaries.
+fn next_line_span(s: &str) -> (&str, &str) {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            return (&s[..i], &s[..i + 1]);
+        }
+        if b == b'\r' {
+            let end = if bytes.get(i + 1) == Some(&b'\n') {
+                i + 2
+            } else {
+                i + 1
+            };
+            return (&s[..i], &s[..end]);
+        }
+    }
+    (s, s)
+}
+
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(start..)?;
+    if tail.eq_ignore_ascii_case(suffix) {
+        s.get(..start)
+    } else {
+        None
+    }
+}
+
+/// Strip `<USER_REQUEST>` only at the start of a non-indented line (after optional BOM +
+/// 0..=3 ASCII spaces) and `</USER_REQUEST>` only at the end of a line (followed only by
+/// optional horizontal whitespace), so blockquotes, inline code, and mid-line prose examples
+/// are never split onto fake standalone lines.
+fn strip_user_request_line_tags(line: &str) -> &str {
+    let mut body = line;
+    if let Some(unindented) = strip_non_code_indent(body) {
+        if let Some(after_open) = strip_ascii_prefix_ignore_case(unindented, "<user_request>") {
+            body = after_open;
+        }
+    }
+    let rtrimmed = body.trim_end_matches([' ', '\t']);
+    if let Some(before_close) = strip_ascii_suffix_ignore_case(rtrimmed, "</user_request>") {
+        body = before_close;
+    }
+    body
+}
+
+fn unescape_markdown_punctuation(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut iter = text.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if ch == '\\' {
+            if let Some(&(_, next)) = iter.peek() {
+                // Single-pass escaped literal backslash `\\` -> `\`, never confused with a
+                // trailing hard line break.
+                if next == '\\' {
+                    out.push('\\');
+                    iter.next();
+                    continue;
+                }
+                // CommonMark §2.4 ASCII punctuation escape (`\#`, `\*`, `\_`, `\-`, `\|`, `\/`,
+                // `\:`, `` \` ``, `\~`, `\(`, `\)`, `\+`, `\!`, `\[`, `\]`, `\.`, `\<`, `\>`, ...).
+                if next.is_ascii_punctuation() {
+                    out.push(next);
+                    iter.next();
+                    continue;
+                }
+            }
+            // CommonMark backslash hard line break (`\` followed by optional spaces/tabs then
+            // `\n`, `\r`, or EOF): strip the trailing `\`.
+            let rest = &text[idx + 1..];
+            let after_ws = rest.trim_start_matches([' ', '\t']);
+            if after_ws.is_empty() || after_ws.starts_with('\n') || after_ws.starts_with('\r') {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_fence_open(trimmed_start: &str) -> Option<(char, usize)> {
+    let first = trimmed_start.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let fence_len = trimmed_start
+        .bytes()
+        .take_while(|&b| b == first as u8)
+        .count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = &trimmed_start[fence_len..];
+    // CommonMark §4.5: backtick fence info strings cannot contain backticks.
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, fence_len))
+}
+
+fn is_fence_close(trimmed_start: &str, open_char: char, open_len: usize) -> bool {
+    let close_len = trimmed_start
+        .bytes()
+        .take_while(|&b| b == open_char as u8)
+        .count();
+    close_len >= open_len && trimmed_start[close_len..].trim().is_empty()
+}
+
+fn parse_strict_hyphenated_uuid(raw: &str) -> Option<String> {
+    if raw.len() != 36 || !raw.is_ascii() {
+        return None;
+    }
+    for (idx, &b) in raw.as_bytes().iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return None;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return None;
+        }
+    }
+    let parsed = Uuid::parse_str(raw).ok()?;
+    Some(parsed.hyphenated().to_string())
+}
+
+fn format_brief_routing_line(workspace_id: &str, topic_id: &str) -> Option<String> {
+    let ws = parse_strict_hyphenated_uuid(workspace_id)?;
+    let topic = parse_strict_hyphenated_uuid(topic_id)?;
+    Some(format!("graft-ref: {ws} / {topic}\n"))
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn parse_graft_ref_line(line: &str) -> Option<(String, String)> {
+    let unindented = strip_non_code_indent(line)?.trim_end();
+    let rest = strip_ascii_prefix_ignore_case(unindented, "graft-ref:")?;
+    let mut parts = rest.split('/');
+    let raw_ws = parts.next()?.trim();
+    let raw_topic = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    let ws_id = parse_strict_hyphenated_uuid(raw_ws)?;
+    let topic_id = parse_strict_hyphenated_uuid(raw_topic)?;
+    Some((ws_id, topic_id))
+}
+
+fn is_graft_brief_header_line(line: &str) -> bool {
+    let Some(unindented) = strip_non_code_indent(line) else {
+        return false;
+    };
+    let trimmed = unindented.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
+    let after_hashes = if (1..=6).contains(&hash_count) {
+        let rest = &trimmed[hash_count..];
+        let after_space = rest.trim_start_matches([' ', '\t']);
+        if after_space.len() == rest.len() {
+            return false;
+        }
+        after_space
+    } else if hash_count == 0 {
+        trimmed
+    } else {
+        return false;
+    };
+
+    let Some(rest) = strip_ascii_prefix_ignore_case(after_hashes, "Graft Brief") else {
+        return false;
+    };
+
+    let rest_trimmed = rest.trim_start_matches([' ', '\t']);
+    rest_trimmed.is_empty() || rest_trimmed.starts_with(['—', '–', '-', ':'])
+}
+
+fn parse_workspace_header_line(line: &str) -> Option<String> {
+    let unindented = strip_non_code_indent(line)?.trim_end();
+    let rest = strip_ascii_prefix_ignore_case(unindented, "Workspace:")?;
+    let raw_name = rest.split('|').next().unwrap_or(rest).trim();
+    if raw_name.is_empty() || raw_name.chars().count() > 256 {
+        return None;
+    }
+    if raw_name.chars().any(char::is_control) {
+        return None;
+    }
+    Some(raw_name.to_string())
 }
 
 /// Strictly UTF-8 char-boundary-safe truncation guaranteeing `estimate_tokens(&result) <= max_tokens`.

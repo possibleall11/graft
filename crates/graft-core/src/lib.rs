@@ -20,7 +20,7 @@ pub const DEFAULT_BRIEF_TOKEN_BUDGET: usize = 1_800;
 /// Crate semantic version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub use compiler::estimate_tokens;
+pub use compiler::{estimate_tokens, parse_brief_routing_ref, BriefRoutingRef};
 pub use config_bridge::{
     CodexProfileOptions, CodexUpstreamInfo, ConfigSnippetPreview, ConfigTarget, ConfigWriteResult,
 };

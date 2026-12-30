@@ -13,10 +13,11 @@ use graft_core::config_bridge::{
     unregister_codex_mcp_at, CodexProfileOptions,
 };
 use graft_core::{
-    compute_translation_source_hash, estimate_tokens, normalize_lang_code, AutoNodeInput,
-    AutoUpsertResult, ClearAutoNodesOutcome, CreateNodeInput, EdgeKind, GraftError, GraftStore,
-    NodeKind, NodeStatus, ToolKind, TopicGraph, TopicStatus, UpdateNodeInput,
-    UpsertNodeTranslationInput, UpsertSessionInput, VerdictBy,
+    compute_translation_source_hash, estimate_tokens, normalize_lang_code,
+    parse_brief_routing_ref, AutoNodeInput, AutoUpsertResult, BriefRoutingRef,
+    ClearAutoNodesOutcome, CreateNodeInput, EdgeKind, GraftError, GraftStore, NodeKind,
+    NodeStatus, ToolKind, TopicGraph, TopicStatus, UpdateNodeInput, UpsertNodeTranslationInput,
+    UpsertSessionInput, VerdictBy,
 };
 use uuid::Uuid;
 
@@ -3790,4 +3791,861 @@ fn test_r2_audit_bcp47_lang_validation_and_stale_upsert_guard() {
         .unwrap();
     assert_eq!(map_after[&n1.id].title, "标题v2-精修");
     assert_eq!(map_after[&n1.id].source_hash, h2);
+}
+
+// =============================================================================
+// Feature 7A: Brief Routing Marker, Parser, Topic Rename & Session Rebinding
+// =============================================================================
+
+#[test]
+fn test_compile_brief_emits_routing_marker_and_respects_all_budgets() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store
+        .get_or_create_workspace("/tmp/graft-routing-marker", Some("graft"))
+        .unwrap();
+    let topic = store
+        .create_topic(
+            &ws.id,
+            "Cross-Window Routing",
+            "Preserve exact workspace and topic routing across handoffs",
+            true,
+        )
+        .unwrap();
+
+    let mut goal = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::Goal,
+        "Route pasted briefs back to original topic on Turn 0",
+    );
+    goal.status = NodeStatus::Accepted;
+    goal.human_locked = true;
+    store.create_node(goal).unwrap();
+
+    let mut rl = CreateNodeInput::new(
+        &ws.id,
+        &topic.id,
+        NodeKind::RedLine,
+        "Never drop routing marker at normal budgets",
+    );
+    rl.status = NodeStatus::Accepted;
+    rl.is_global_redline = true;
+    rl.human_locked = true;
+    store.create_node(rl).unwrap();
+
+    let expected_marker = format!("graft-ref: {} / {}", ws.id, topic.id);
+
+    for budget in [0_usize, 1, 20, 50, 80, 120, 200, 1_800, usize::MAX] {
+        let brief = store.compile_brief(&ws.id, &topic.id, None, budget).unwrap();
+        assert!(
+            brief.estimated_tokens <= budget,
+            "budget={budget} exceeded: estimated_tokens={} md={:?}",
+            brief.estimated_tokens,
+            brief.rendered_markdown
+        );
+
+        if budget >= 120 {
+            assert!(
+                brief.rendered_markdown.contains(&expected_marker),
+                "budget={budget} missing expected routing marker `{expected_marker}` in:\n{}",
+                brief.rendered_markdown
+            );
+            // Round-trip via parse_brief_routing_ref.
+            let parsed = parse_brief_routing_ref(&brief.rendered_markdown)
+                .expect("compiled brief must round-trip through parse_brief_routing_ref");
+            assert_eq!(parsed.workspace_id.as_deref(), Some(ws.id.as_str()));
+            assert_eq!(parsed.topic_id.as_deref(), Some(topic.id.as_str()));
+            if budget >= 200 {
+                assert_eq!(parsed.workspace_name.as_deref(), Some("graft"));
+            }
+        }
+    }
+
+    // Verify marker contains zero markdown-mangled characters (`_`, `*`, `#`, `[`, `]`).
+    assert!(!expected_marker.contains(['_', '*', '#', '[', ']']));
+
+    // Even with a huge CJK workspace name and topic title, budget = 120 still emits intact
+    // `graft-ref:` AND stays strictly <= 120 tokens AND preserves the red-line!
+    let cjk_ws = store
+        .get_or_create_workspace(
+            "/tmp/graft-routing-cjk",
+            Some("超长中文工作区名称测试路由标记保留"),
+        )
+        .unwrap();
+    let cjk_topic = store
+        .create_topic(
+            &cjk_ws.id,
+            "超长中文议题标题测试确定性简报编译器路由标记与红线保留机制",
+            "摘要",
+            true,
+        )
+        .unwrap();
+    let mut cjk_rl = CreateNodeInput::new(
+        &cjk_ws.id,
+        &cjk_topic.id,
+        NodeKind::RedLine,
+        "严禁破坏用户原有配置文件",
+    );
+    cjk_rl.status = NodeStatus::Accepted;
+    cjk_rl.is_global_redline = true;
+    cjk_rl.human_locked = true;
+    store.create_node(cjk_rl).unwrap();
+
+    let cjk_brief = store
+        .compile_brief(&cjk_ws.id, &cjk_topic.id, None, 120)
+        .unwrap();
+    assert!(cjk_brief.estimated_tokens <= 120);
+    assert!(cjk_brief.rendered_markdown.contains("严禁"));
+    let cjk_parsed = parse_brief_routing_ref(&cjk_brief.rendered_markdown)
+        .expect("CJK compact brief at budget=120 must still round-trip");
+    assert_eq!(cjk_parsed.workspace_id.as_deref(), Some(cjk_ws.id.as_str()));
+    assert_eq!(cjk_parsed.topic_id.as_deref(), Some(cjk_topic.id.as_str()));
+}
+
+#[test]
+fn test_parse_brief_routing_ref_raw_codex_escaped_legacy_and_rejections() {
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store
+        .get_or_create_workspace("/tmp/graft-parse-test", Some("my_graft.repo"))
+        .unwrap();
+    let topic = store
+        .create_topic(&ws.id, "Sawtooth Proxy", "Keep cache warm", true)
+        .unwrap();
+    store
+        .create_node(CreateNodeInput::new(
+            &ws.id,
+            &topic.id,
+            NodeKind::Goal,
+            "Deterministic handoff",
+        ))
+        .unwrap();
+
+    // 1. Raw `compile_brief` output round-trips exact IDs + workspace_name.
+    let brief = store.compile_brief(&ws.id, &topic.id, None, 1_800).unwrap();
+    let parsed_raw = parse_brief_routing_ref(&brief.rendered_markdown).unwrap();
+    assert_eq!(
+        parsed_raw,
+        BriefRoutingRef {
+            workspace_id: Some(ws.id.clone()),
+            topic_id: Some(topic.id.clone()),
+            workspace_name: Some("my_graft.repo".to_string()),
+        }
+    );
+
+    // Serde JSON round-trip on `BriefRoutingRef`.
+    let json = serde_json::to_string(&parsed_raw).unwrap();
+    let decoded: BriefRoutingRef = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, parsed_raw);
+
+    // 2. Codex Desktop escaped paste (with user prefix + blank lines + escaped punctuation).
+    let escaped_ws_id = ws.id.replace('-', r"\-");
+    let escaped_topic_id = topic.id.to_ascii_uppercase().replace('-', r"\-");
+    let codex_escaped = format!(
+        "请接着这个上下文继续实现：\n\n\\# Graft Brief — Sawtooth Proxy\n\nWorkspace\\: my\\_graft\\.repo \\| Topic Revision\\: r531\n\ngraft\\-ref\\: {escaped_ws_id} \\/ {escaped_topic_id}\n\n## \\[GOAL\\]\n\\- \\*\\*Deterministic handoff\\*\\*\n"
+    );
+    let parsed_codex = parse_brief_routing_ref(&codex_escaped).unwrap();
+    assert_eq!(
+        parsed_codex,
+        BriefRoutingRef {
+            workspace_id: Some(ws.id.clone()),
+            topic_id: Some(topic.id.clone()),
+            workspace_name: Some("my_graft.repo".to_string()),
+        }
+    );
+
+    // 3. Legacy Graft Brief (no `graft-ref:` line): both raw and Codex-escaped.
+    let legacy_raw = "# Graft Brief — Architecture\nWorkspace: graft | Topic Revision: r531\n\n## [GOAL]\n- Ship Feature 7\n";
+    assert_eq!(
+        parse_brief_routing_ref(legacy_raw),
+        Some(BriefRoutingRef {
+            workspace_id: None,
+            topic_id: None,
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    let legacy_codex =
+        "\\# Graft Brief — Architecture\nWorkspace: graft \\| Topic Revision: r531\n";
+    assert_eq!(
+        parse_brief_routing_ref(legacy_codex),
+        Some(BriefRoutingRef {
+            workspace_id: None,
+            topic_id: None,
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    // Rendered plain-text legacy brief (without `#`, newline-terminated `Workspace:`).
+    let legacy_plain = "Graft Brief — Legacy Handoff\nWorkspace: my-cool-workspace\n";
+    assert_eq!(
+        parse_brief_routing_ref(legacy_plain),
+        Some(BriefRoutingRef {
+            workspace_id: None,
+            topic_id: None,
+            workspace_name: Some("my-cool-workspace".to_string()),
+        })
+    );
+
+    // 4. Reject non-UUID junk in `graft-ref` (unhyphenated, braced, non-hex, trailing junk, extra `/`).
+    let unhyphenated_ws = ws.id.replace('-', "");
+    let unhyphenated_topic = topic.id.replace('-', "");
+    for bad_ref in [
+        "graft-ref: not-a-uuid / also-not-a-uuid".to_string(),
+        format!("graft-ref: {} / not-a-uuid", ws.id),
+        format!("graft-ref: {unhyphenated_ws} / {unhyphenated_topic}"),
+        format!("graft-ref: {{{}}} / {{{}}}", ws.id, topic.id),
+        format!("graft-ref: {} / {} trailing", ws.id, topic.id),
+        format!("graft-ref: {} / {} / {}", ws.id, topic.id, ws.id),
+        format!("Example prose: graft-ref: {} / {}", ws.id, topic.id),
+        format!("- graft-ref: {} / {}", ws.id, topic.id),
+    ] {
+        assert_eq!(
+            parse_brief_routing_ref(&bad_ref),
+            None,
+            "expected None for malformed/prose ref: {bad_ref:?}"
+        );
+    }
+
+    // Legacy brief with corrupted `graft-ref:` must reject the junk IDs and fall back cleanly to `workspace_name`.
+    let corrupted_ref_with_legacy =
+        "# Graft Brief — Fallback\nWorkspace: graft | Topic Revision: r12\ngraft-ref: bad / junk\n";
+    assert_eq!(
+        parse_brief_routing_ref(corrupted_ref_with_legacy),
+        Some(BriefRoutingRef {
+            workspace_id: None,
+            topic_id: None,
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    // 5. Normal user prose containing `"Workspace: foo"` (zero false positives!).
+    for prose in [
+        "",
+        "   \n\t  ",
+        "Workspace: foo",
+        "Please check Workspace: foo | bar and fix the build.",
+        "We need to update the Graft Brief parser so lines like\nWorkspace: foo\nwork cleanly.",
+        "Graft Brief parser should ignore:\nWorkspace: foo",
+        "# Graft Brief — Empty Workspace\nWorkspace:   | Topic Revision: r1",
+        "# Graft Brief — Control Char\nWorkspace: bad\0name | Topic Revision: r1",
+        "# Graft Brief — Tab Control\nWorkspace: bad\tname | Topic Revision: r1",
+        "# Graft Brief — Escape Control\nWorkspace: bad\x1bname | Topic Revision: r1",
+        "# Graft Brief — Section Boundary\n## [GOAL]\nWorkspace: not-a-header",
+    ] {
+        assert_eq!(
+            parse_brief_routing_ref(prose),
+            None,
+            "expected None for normal/invalid prose: {prose:?}"
+        );
+    }
+
+    // 6. UTF-8-safe bounded scan window: no panic on multi-byte CJK/emoji,
+    //    and markers placed strictly past 32_768 user-content chars are ignored.
+    let cjk_pad = "中".repeat(32_800);
+    let far_away = format!("{cjk_pad}\ngraft-ref: {} / {}\n", ws.id, topic.id);
+    assert_eq!(parse_brief_routing_ref(&far_away), None);
+
+    let emoji_prefix = format!("{}🚀\ngraft-ref: {} / {}\n", "✨".repeat(50), ws.id, topic.id);
+    assert_eq!(
+        parse_brief_routing_ref(&emoji_prefix),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws.id.clone()),
+            topic_id: Some(topic.id.clone()),
+            workspace_name: None,
+        })
+    );
+}
+
+#[test]
+fn test_r1_audit_codex_hard_breaks_fences_wrappers_and_truncation_safety() {
+    let ws_id = "11111111-2222-3333-4444-555555555555";
+    let topic_id = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+
+    // 1. Codex Desktop trailing-backslash (`\`) hard line breaks on LF, CRLF, spaces-before-LF, and EOF.
+    let codex_lf = format!(
+        "\\# Graft Brief — Active Session\\\nWorkspace: graft | Topic Revision: r531\\\ngraft-ref: {ws_id} / {topic_id}\\\n"
+    );
+    assert_eq!(
+        parse_brief_routing_ref(&codex_lf),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    let codex_legacy_lf = "\\# Graft Brief — Active Session\\\nWorkspace: graft\\\n";
+    assert_eq!(
+        parse_brief_routing_ref(codex_legacy_lf),
+        Some(BriefRoutingRef {
+            workspace_id: None,
+            topic_id: None,
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    let codex_bare_header = "\\# Graft Brief\\\nWorkspace: graft\\\n";
+    assert_eq!(
+        parse_brief_routing_ref(codex_bare_header),
+        Some(BriefRoutingRef {
+            workspace_id: None,
+            topic_id: None,
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    let codex_crlf_and_eof = format!(
+        "\\# Graft Brief — CRLF\\   \r\nWorkspace: my\\+app\\(v2\\)\\!\\~\\`x\\`\\\r\ngraft\\-ref: {ws_id} / {topic_id}\\"
+    );
+    assert_eq!(
+        parse_brief_routing_ref(&codex_crlf_and_eof),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("my+app(v2)!~`x`".to_string()),
+        })
+    );
+
+    // Escaped literal backslash `\\` is preserved and NOT confused with a hard line break or `-` escape.
+    let escaped_backslash_ref = format!("graft\\\\-ref: {ws_id} / {topic_id}\n");
+    assert_eq!(parse_brief_routing_ref(&escaped_backslash_ref), None);
+
+    // 2. Quoted Graft Briefs inside Markdown fenced code blocks (```, ````, ~~~; raw & Codex-escaped)
+    //    and blockquotes + loose `# Graft Brief parser notes` prose MUST return `None`.
+    let fenced_backticks = format!(
+        "Debug this:\n\n```markdown\n# Graft Brief — Other\nWorkspace: other | Topic Revision: r9\ngraft-ref: {ws_id} / {topic_id}\n```\n"
+    );
+    assert_eq!(parse_brief_routing_ref(&fenced_backticks), None);
+
+    let fenced_codex_escaped = format!(
+        "Debug this:\n\n\\`\\`\\`markdown\\\n\\# Graft Brief — Other\\\nWorkspace: other \\| Topic Revision: r9\\\ngraft\\-ref: {ws_id} \\/ {topic_id}\\\n\\`\\`\\`\n"
+    );
+    assert_eq!(parse_brief_routing_ref(&fenced_codex_escaped), None);
+
+    let fenced_tildes = format!(
+        "Example:\n~~~markdown\n# Graft Brief — Tilde\nWorkspace: tilde\ngraft-ref: {ws_id} / {topic_id}\n~~~\n"
+    );
+    assert_eq!(parse_brief_routing_ref(&fenced_tildes), None);
+
+    let fenced_four_backticks = format!(
+        "````md\n```\n# Graft Brief — Nested\nWorkspace: nested\ngraft-ref: {ws_id} / {topic_id}\n````\n"
+    );
+    assert_eq!(parse_brief_routing_ref(&fenced_four_backticks), None);
+
+    let header_then_fence = "# Graft Brief\n```\nWorkspace: fake\n```\n";
+    assert_eq!(parse_brief_routing_ref(header_then_fence), None);
+
+    let blockquoted = format!(
+        "> # Graft Brief — Quoted\n> Workspace: quoted | Topic Revision: r2\n> graft-ref: {ws_id} / {topic_id}\n"
+    );
+    assert_eq!(parse_brief_routing_ref(&blockquoted), None);
+
+    let loose_prose_heading = "# Graft Brief parser notes\nWorkspace: foo\n";
+    assert_eq!(parse_brief_routing_ref(loose_prose_heading), None);
+
+    // Inline triple-backtick code span on a prose line must NOT swallow a real brief below it.
+    let inline_backticks_before_brief = format!(
+        "Check ```foo``` output:\n\n# Graft Brief — Real\nWorkspace: real | Topic Revision: r3\ngraft-ref: {ws_id} / {topic_id}\n"
+    );
+    assert_eq!(
+        parse_brief_routing_ref(&inline_backticks_before_brief),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("real".to_string()),
+        })
+    );
+
+    // 3. Large `# AGENTS.md` + `<INSTRUCTIONS>...</INSTRUCTIONS>` + `<environment_context>` wrappers
+    //    (including decoy brief text inside `<INSTRUCTIONS>`) + inline `<USER_REQUEST>...</USER_REQUEST>`.
+    let big_agents_body = format!(
+        "Rule line for AGENTS.md.\n{}\n# Graft Brief — Decoy Inside Instructions\nWorkspace: decoy-ws | Topic Revision: r99\ngraft-ref: 99999999-9999-9999-9999-999999999999 / 88888888-8888-8888-8888-888888888888\n",
+        "Repository guideline paragraph for testing wrapper skipping.\n".repeat(160)
+    );
+    assert!(big_agents_body.len() > 8_000);
+    let wrapped_codex_turn0 = format!(
+        "# AGENTS.md instructions for /tmp/repo\n\n<INSTRUCTIONS>\n{big_agents_body}</INSTRUCTIONS>\n<environment_context>\n  <cwd>/tmp/repo</cwd>\n</environment_context>\n<USER_REQUEST># Graft Brief — Active Session\\\nWorkspace: graft | Topic Revision: r531\\\ngraft-ref: {ws_id} / {topic_id}\\</USER_REQUEST>"
+    );
+    assert_eq!(
+        parse_brief_routing_ref(&wrapped_codex_turn0),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    // Plain > 5K char `# AGENTS.md` prefix without XML tags also succeeds within 32_768 scan limit.
+    let plain_agents_prefix = format!(
+        "# AGENTS.md instructions\n{}\n# Graft Brief — After Agents\nWorkspace: graft | Topic Revision: r5\ngraft-ref: {ws_id} / {topic_id}\n",
+        "Guideline text.\n".repeat(400)
+    );
+    assert!(plain_agents_prefix.len() > 6_000);
+    assert_eq!(
+        parse_brief_routing_ref(&plain_agents_prefix),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    // Mid-line boundary truncation at `MAX_ROUTING_SCAN_CHARS` (32_768): drop partial trailing
+    // `Workspace:` line instead of returning a silently corrupted truncated workspace name!
+    let header_block = "# Graft Brief — Boundary\nWorkspace: my-long-workspace-name | Topic Revision: r1\n";
+    let pad_len = 32_768 - "# Graft Brief — Boundary\nWorkspace: my-long-wo".len();
+    let pad = format!("{}\n", "x".repeat(pad_len - 1));
+    let straddling = format!("{pad}{header_block}");
+    assert_eq!(
+        parse_brief_routing_ref(&straddling),
+        None,
+        "truncated partial Workspace line must NOT return corrupted name"
+    );
+}
+
+#[test]
+fn test_r2_audit_midline_wrappers_user_request_boundaries_indented_code_and_bom_fences() {
+    let ws_id = "11111111-2222-3333-4444-555555555555";
+    let topic_id = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+
+    // 1A. `compile_brief` -> `parse_brief_routing_ref` round-trip when topic title mentions
+    //     `<INSTRUCTIONS>` or `<environment_context>` (and even `</INSTRUCTIONS>` in a node detail).
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws = store
+        .get_or_create_workspace("/tmp/graft-r2-wrapper-title", Some("graft"))
+        .unwrap();
+    let t_inst = store
+        .create_topic(&ws.id, "Fix <INSTRUCTIONS> wrapper parsing", "", true)
+        .unwrap();
+    let mut node_in = CreateNodeInput::new(
+        &ws.id,
+        &t_inst.id,
+        NodeKind::Goal,
+        "Handle <environment_context> and </INSTRUCTIONS> safely",
+    );
+    node_in.status = NodeStatus::Accepted;
+    store.create_node(node_in).unwrap();
+
+    let compiled_inst = store.compile_brief(&ws.id, &t_inst.id, None, 1_800).unwrap();
+    assert_eq!(
+        parse_brief_routing_ref(&compiled_inst.rendered_markdown),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws.id.clone()),
+            topic_id: Some(t_inst.id.clone()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    let t_env = store
+        .create_topic(&ws.id, "Fix <environment_context> cwd detection", "", false)
+        .unwrap();
+    let compiled_env = store.compile_brief(&ws.id, &t_env.id, None, 1_800).unwrap();
+    assert_eq!(
+        parse_brief_routing_ref(&compiled_env.rendered_markdown),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws.id.clone()),
+            topic_id: Some(t_env.id.clone()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    // 1B. User intro line mentioning `<environment_context>` mid-line before a pasted brief.
+    let intro_with_tag = format!(
+        "Debug why <environment_context> broke Turn 0:\n\n# Graft Brief — Routing\nWorkspace: graft | Topic Revision: r1\ngraft-ref: {ws_id} / {topic_id}\n"
+    );
+    assert_eq!(
+        parse_brief_routing_ref(&intro_with_tag),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    // 1C. Mid-line `<INSTRUCTIONS>` followed by a fenced code block containing `</INSTRUCTIONS>`
+    //     and a quoted brief MUST NOT swallow the opening fence!
+    let fence_bypass_attempt = format!(
+        "Check why <INSTRUCTIONS> fails:\n\n```markdown\n</INSTRUCTIONS>\n# Graft Brief — Quoted\nWorkspace: quoted\ngraft-ref: {ws_id} / {topic_id}\n```\n"
+    );
+    assert_eq!(parse_brief_routing_ref(&fence_bypass_attempt), None);
+
+    // Top-level `<INSTRUCTIONS>` quoted INSIDE a fenced code block must NOT swallow a real brief after it.
+    let fenced_unclosed_instructions = format!(
+        "```xml\n<INSTRUCTIONS>\nunclosed example\n```\n\n# Graft Brief — Real After Fence\nWorkspace: graft | Topic Revision: r2\ngraft-ref: {ws_id} / {topic_id}\n"
+    );
+    assert_eq!(
+        parse_brief_routing_ref(&fenced_unclosed_instructions),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    // 1D. Mid-line `<INSTRUCTIONS>...</INSTRUCTIONS>` MUST NOT inject a newline that promotes
+    //     trailing prose `graft-ref:` into a standalone line.
+    let midline_split_attempt =
+        format!("Example <INSTRUCTIONS>x</INSTRUCTIONS> graft-ref: {ws_id} / {topic_id}\n");
+    assert_eq!(parse_brief_routing_ref(&midline_split_attempt), None);
+
+    // Chained top-level `</environment_context><USER_REQUEST>...` with no newline still parses!
+    let chained_wrappers = format!(
+        "<environment_context><cwd>/tmp/repo</cwd></environment_context><USER_REQUEST># Graft Brief — Chained\\\nWorkspace: graft | Topic Revision: r7\\\ngraft-ref: {ws_id} / {topic_id}\\</USER_REQUEST>"
+    );
+    assert_eq!(
+        parse_brief_routing_ref(&chained_wrappers),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    // 2. `<USER_REQUEST>` / `</USER_REQUEST>` inside blockquotes, inline code, or mid-line prose
+    //    MUST NOT split onto fake standalone lines (both raw and Codex-escaped).
+    for false_pos in [
+        format!("> <USER_REQUEST>graft-ref: {ws_id} / {topic_id}</USER_REQUEST>"),
+        format!(
+            "\\> \\<USER\\_REQUEST\\>graft\\-ref: {ws_id} \\/ {topic_id}\\<\\/USER\\_REQUEST\\>"
+        ),
+        format!(
+            "In `parsers.rs`, `<USER_REQUEST>graft-ref: {ws_id} / {topic_id}</USER_REQUEST>` is stripped."
+        ),
+        format!("Example: <USER_REQUEST>graft-ref: {ws_id} / {topic_id}</USER_REQUEST>"),
+        format!("    <USER_REQUEST>graft-ref: {ws_id} / {topic_id}</USER_REQUEST>"),
+    ] {
+        assert_eq!(
+            parse_brief_routing_ref(&false_pos),
+            None,
+            "expected None for mid-line/quoted USER_REQUEST: {false_pos:?}"
+        );
+    }
+
+    // Valid Codex-escaped line-start/line-end `<USER_REQUEST>` still parses cleanly!
+    let escaped_line_user_req = format!(
+        "\\<USER\\_REQUEST\\>\\# Graft Brief — Escaped Wrapper\\\nWorkspace: graft \\| Topic Revision: r9\\\ngraft\\-ref: {ws_id} \\/ {topic_id}\\<\\/USER\\_REQUEST\\>"
+    );
+    assert_eq!(
+        parse_brief_routing_ref(&escaped_line_user_req),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    // 3. CommonMark §4.4 indented code blocks (4+ spaces or leading `\t`) and BOM-prefixed fences.
+    for indented_or_bom_fenced in [
+        format!(
+            "    # Graft Brief — Other\n    Workspace: other\n    graft-ref: {ws_id} / {topic_id}\n"
+        ),
+        format!("\t# Graft Brief — Tab\n\tWorkspace: tab\n\tgraft-ref: {ws_id} / {topic_id}\n"),
+        format!("  \tgraft-ref: {ws_id} / {topic_id}\n"),
+        "# Graft Brief — Indented WS\n    Workspace: fake\n".to_string(),
+        "# Graft Brief — Tab WS\n\tWorkspace: fake\n".to_string(),
+        format!(
+            "\u{feff}```markdown\n# Graft Brief — BOM Fenced\nWorkspace: fenced\ngraft-ref: {ws_id} / {topic_id}\n```\n"
+        ),
+    ] {
+        assert_eq!(
+            parse_brief_routing_ref(&indented_or_bom_fenced),
+            None,
+            "expected None for indented code block / BOM-fenced brief: {indented_or_bom_fenced:?}"
+        );
+    }
+
+    // 0..=3 leading ASCII spaces remain valid non-code lines.
+    let valid_three_spaces = format!(
+        "   # Graft Brief — Indented 3\n   Workspace: graft | Topic Revision: r4\n   graft-ref: {ws_id} / {topic_id}\n"
+    );
+    assert_eq!(
+        parse_brief_routing_ref(&valid_three_spaces),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+}
+
+#[test]
+fn test_r3_audit_unified_fence_user_request_and_hard_break_sync() {
+    let ws_id = "11111111-2222-3333-4444-555555555555";
+    let topic_id = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+
+    // Repro A: ` ```</USER_REQUEST> ` inside a fenced code block MUST NOT close the fence early.
+    let repro_a = format!(
+        "```xml\n<USER_REQUEST>hello\n```</USER_REQUEST>\n# Graft Brief — Quoted Example\nWorkspace: decoy | Topic Revision: r9\ngraft-ref: {ws_id} / {topic_id}\n```\n"
+    );
+    assert_eq!(parse_brief_routing_ref(&repro_a), None);
+
+    // Repro B: `<USER_REQUEST>``` ` inside a fenced code block MUST NOT close the fence early.
+    let repro_b = format!(
+        "```markdown\n<USER_REQUEST>```\n# Graft Brief — Quoted Example\nWorkspace: decoy | Topic Revision: r9\ngraft-ref: {ws_id} / {topic_id}\n```\n"
+    );
+    assert_eq!(parse_brief_routing_ref(&repro_b), None);
+
+    // Repro C: Top-level `<USER_REQUEST>```xml` opens the fence immediately so an unclosed
+    // `<INSTRUCTIONS>` inside that fence does NOT abort scanning before the real brief below!
+    let repro_c = format!(
+        "<USER_REQUEST>```xml\n<INSTRUCTIONS>\npartial snippet\n```\n\n# Graft Brief — Active Topic\nWorkspace: graft | Topic Revision: r12\ngraft-ref: {ws_id} / {topic_id}</USER_REQUEST>"
+    );
+    assert_eq!(
+        parse_brief_routing_ref(&repro_c),
+        Some(BriefRoutingRef {
+            workspace_id: Some(ws_id.to_string()),
+            topic_id: Some(topic_id.to_string()),
+            workspace_name: Some("graft".to_string()),
+        })
+    );
+
+    // Repro D: `<USER_REQUEST>```markdown` opens the fence immediately so `<INSTRUCTIONS>...</INSTRUCTIONS>``` `
+    // inside the fence is NOT skipped or turned into a premature closing fence!
+    let repro_d = format!(
+        "<USER_REQUEST>```markdown\n<INSTRUCTIONS>\nexample\n</INSTRUCTIONS>```\n# Graft Brief — Quoted Inside Code Block\nWorkspace: decoy\ngraft-ref: {ws_id} / {topic_id}\n```</USER_REQUEST>"
+    );
+    assert_eq!(parse_brief_routing_ref(&repro_d), None);
+
+    // Repro E: Raw fence with trailing-`\` hard line breaks (` ```xml\ ... ```\ `) closes
+    // cleanly so a subsequent `<INSTRUCTIONS>` decoy block IS skipped!
+    let repro_e = format!(
+        "```xml\\\nsnippet\\\n```\\\n\n<INSTRUCTIONS>\n# Graft Brief — Decoy Inside Instructions\nWorkspace: decoy | Topic Revision: r99\ngraft-ref: {ws_id} / {topic_id}\n</INSTRUCTIONS>\n"
+    );
+    assert_eq!(parse_brief_routing_ref(&repro_e), None);
+
+    // Bonus repro: `<USER_REQUEST>\n```xml\nsnippet\n```</USER_REQUEST>\n<INSTRUCTIONS>\ndecoy\n</INSTRUCTIONS>`
+    let repro_bonus = format!(
+        "<USER_REQUEST>\n```xml\nsnippet\n```</USER_REQUEST>\n<INSTRUCTIONS>\n# Graft Brief — Decoy\nWorkspace: decoy | Topic Revision: r99\ngraft-ref: {ws_id} / {topic_id}\n</INSTRUCTIONS>\n"
+    );
+    assert_eq!(parse_brief_routing_ref(&repro_bonus), None);
+}
+
+#[test]
+fn test_rename_topic_and_rebind_session_topic() {
+    let dir = TempDir::new("rebind-topic");
+    let store = GraftStore::open_in_memory().unwrap();
+    let ws1 = store
+        .get_or_create_workspace(dir.path().join("ws1"), Some("ws1"))
+        .unwrap();
+    let ws2 = store
+        .get_or_create_workspace(dir.path().join("ws2"), Some("ws2"))
+        .unwrap();
+
+    let t1 = store
+        .create_topic(&ws1.id, "Original Topic", "Keep summary", true)
+        .unwrap();
+    let t2 = store
+        .create_topic(&ws1.id, "Split Topic", "Target topic", false)
+        .unwrap();
+    let t_completed = store
+        .create_topic(&ws1.id, "Completed Topic", "", false)
+        .unwrap();
+    store
+        .set_topic_status(&t_completed.id, TopicStatus::Completed)
+        .unwrap();
+    let t_archived = store
+        .create_topic(&ws1.id, "Archived Topic", "", false)
+        .unwrap();
+    store.archive_topic(&t_archived.id).unwrap();
+    let t_ws2 = store
+        .create_topic(&ws2.id, "Workspace 2 Topic", "", true)
+        .unwrap();
+
+    // 1. `rename_topic`: trims spaces, updates title & updated_at, preserves summary,
+    //    and bumps `revision` so `compile_brief` / `graft-proxy` revision caches invalidate.
+    let renamed = store.rename_topic(&t1.id, "  Renamed Topic  ").unwrap();
+    assert_eq!(renamed.id, t1.id);
+    assert_eq!(renamed.title, "Renamed Topic");
+    assert_eq!(renamed.summary, "Keep summary");
+    assert_eq!(renamed.revision, t1.revision + 1);
+    assert!(renamed.updated_at >= t1.updated_at);
+
+    // No-op rename to the exact same title MUST NOT bump revision or updated_at.
+    let noop = store.rename_topic(&t1.id, "  Renamed Topic  ").unwrap();
+    assert_eq!(noop.revision, renamed.revision);
+    assert_eq!(noop.updated_at, renamed.updated_at);
+
+    // Exact 256-char boundary succeeds; 257-char title is rejected.
+    let max_title = "a".repeat(256);
+    let max_renamed = store.rename_topic(&t1.id, &max_title).unwrap();
+    assert_eq!(max_renamed.title, max_title);
+    assert_eq!(max_renamed.revision, renamed.revision + 1);
+    assert!(matches!(
+        store.rename_topic(&t1.id, &"a".repeat(257)),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // Renaming an archived topic updates its title & bumps revision while staying Archived.
+    let archived_before = store.get_topic(&t_archived.id).unwrap();
+    let archived_renamed = store
+        .rename_topic(&t_archived.id, "Archived Topic Renamed")
+        .unwrap();
+    assert_eq!(archived_renamed.title, "Archived Topic Renamed");
+    assert_eq!(archived_renamed.status, TopicStatus::Archived);
+    assert_eq!(archived_renamed.revision, archived_before.revision + 1);
+    assert_eq!(
+        store.get_active_topic(&ws1.id).unwrap().unwrap().id,
+        t1.id
+    );
+
+    // Rejects empty, whitespace-only, ASCII control chars, and Unicode line/paragraph separators.
+    for bad_title in [
+        "",
+        "   ",
+        "Bad\nTitle",
+        "Bad\rTitle",
+        "Bad\tTitle",
+        "Bad\0Title",
+        "Bad\x1bTitle",
+        "Bad\u{2028}Title",
+        "Bad\u{2029}Title",
+    ] {
+        assert!(
+            matches!(store.rename_topic(&t1.id, bad_title), Err(GraftError::InvalidInput(_))),
+            "expected InvalidInput for bad title {bad_title:?}"
+        );
+    }
+    // Missing topic returns NotFound.
+    assert!(matches!(
+        store.rename_topic("nonexistent-topic-id", "Valid Title"),
+        Err(GraftError::NotFound { entity: "topic", .. })
+    ));
+
+    // 2. `rebind_session_topic`: rejects empty/whitespace `log_path` with InvalidInput.
+    for empty_path in ["", "   ", "\t\n"] {
+        assert!(matches!(
+            store.rebind_session_topic(empty_path, &ws1.id, &t2.id),
+            Err(GraftError::InvalidInput(_))
+        ));
+    }
+
+    // Rebinds session to another topic (same or cross workspace) while preserving all counters.
+    let log_path = "/tmp/fake-codex/rollout-rebind.jsonl";
+    let sess = store
+        .upsert_session(UpsertSessionInput {
+            workspace_id: Some(ws1.id.clone()),
+            topic_id: Some(t1.id.clone()),
+            tool: ToolKind::Codex,
+            external_session_id: Some("codex-rebind-1".to_string()),
+            log_path: log_path.to_string(),
+            cwd: Some(ws1.root_path.clone()),
+            input_tokens: 18_500,
+            output_tokens: 1_200,
+            cached_tokens: 12_000,
+            total_tokens: 19_700,
+            byte_offset: 8_192,
+            line_cursor: 44,
+            epoch: 3,
+            is_active: true,
+            last_event_at: None,
+        })
+        .unwrap();
+
+    // Same-workspace rebind: t1 -> t2.
+    let rebound_same = store
+        .rebind_session_topic(log_path, &ws1.id, &t2.id)
+        .unwrap();
+    assert_eq!(rebound_same.id, sess.id);
+    assert_eq!(rebound_same.workspace_id.as_deref(), Some(ws1.id.as_str()));
+    assert_eq!(rebound_same.topic_id.as_deref(), Some(t2.id.as_str()));
+    assert_eq!(rebound_same.input_tokens, 18_500);
+    assert_eq!(rebound_same.output_tokens, 1_200);
+    assert_eq!(rebound_same.cached_tokens, 12_000);
+    assert_eq!(rebound_same.total_tokens, 19_700);
+    assert_eq!(rebound_same.byte_offset, 8_192);
+    assert_eq!(rebound_same.line_cursor, 44);
+    assert_eq!(rebound_same.epoch, 3);
+    assert!(rebound_same.is_active);
+    assert!(rebound_same.updated_at >= sess.updated_at);
+
+    // Completed (non-archived) topic is allowed.
+    let rebound_completed = store
+        .rebind_session_topic(log_path, &ws1.id, &t_completed.id)
+        .unwrap();
+    assert_eq!(
+        rebound_completed.topic_id.as_deref(),
+        Some(t_completed.id.as_str())
+    );
+
+    // Cross-workspace rebind: (ws1, t_completed) -> (ws2, t_ws2).
+    let rebound_cross = store
+        .rebind_session_topic(log_path, &ws2.id, &t_ws2.id)
+        .unwrap();
+    assert_eq!(rebound_cross.workspace_id.as_deref(), Some(ws2.id.as_str()));
+    assert_eq!(rebound_cross.topic_id.as_deref(), Some(t_ws2.id.as_str()));
+
+    // Missing topic returns NotFound.
+    assert!(matches!(
+        store.rebind_session_topic(log_path, &ws1.id, "missing-topic"),
+        Err(GraftError::NotFound { entity: "topic", .. })
+    ));
+
+    // Topic belonging to a different workspace returns InvalidInput.
+    assert!(matches!(
+        store.rebind_session_topic(log_path, &ws1.id, &t_ws2.id),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // Archived topic returns InvalidInput.
+    assert!(matches!(
+        store.rebind_session_topic(log_path, &ws1.id, &t_archived.id),
+        Err(GraftError::InvalidInput(_))
+    ));
+
+    // Missing session returns NotFound.
+    assert!(matches!(
+        store.rebind_session_topic("/tmp/does-not-exist.jsonl", &ws1.id, &t2.id),
+        Err(GraftError::NotFound { entity: "session", .. })
+    ));
+
+    // Canonical symlink fallback (macOS `/tmp` -> `/private/tmp` or symlink -> real log file).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let real_log = dir.path().join("real-session.jsonl");
+        fs::write(&real_log, "{}\n").unwrap();
+        let canon_real_log = fs::canonicalize(&real_log)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let symlink_log = dir.path().join("symlink-session.jsonl");
+        symlink(&real_log, &symlink_log).unwrap();
+
+        let canon_sess = store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws1.id.clone()),
+                topic_id: Some(t1.id.clone()),
+                tool: ToolKind::Codex,
+                external_session_id: Some("codex-canon-1".to_string()),
+                log_path: canon_real_log.clone(),
+                cwd: Some(ws1.root_path.clone()),
+                input_tokens: 9_100,
+                output_tokens: 450,
+                cached_tokens: 6_000,
+                total_tokens: 9_550,
+                byte_offset: 4_096,
+                line_cursor: 21,
+                epoch: 2,
+                is_active: true,
+                last_event_at: None,
+            })
+            .unwrap();
+
+        let rebound_via_symlink = store
+            .rebind_session_topic(&symlink_log.to_string_lossy(), &ws2.id, &t_ws2.id)
+            .unwrap();
+        assert_eq!(rebound_via_symlink.id, canon_sess.id);
+        assert_eq!(rebound_via_symlink.log_path, canon_real_log);
+        assert_eq!(rebound_via_symlink.workspace_id.as_deref(), Some(ws2.id.as_str()));
+        assert_eq!(rebound_via_symlink.topic_id.as_deref(), Some(t_ws2.id.as_str()));
+        assert_eq!(rebound_via_symlink.input_tokens, 9_100);
+        assert_eq!(rebound_via_symlink.output_tokens, 450);
+        assert_eq!(rebound_via_symlink.cached_tokens, 6_000);
+        assert_eq!(rebound_via_symlink.total_tokens, 9_550);
+        assert_eq!(rebound_via_symlink.byte_offset, 4_096);
+        assert_eq!(rebound_via_symlink.line_cursor, 21);
+        assert_eq!(rebound_via_symlink.epoch, 2);
+        assert!(rebound_via_symlink.is_active);
+    }
 }
