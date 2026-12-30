@@ -39,10 +39,10 @@ pub const PILL_MIN_WIDTH: f64 = 48.0;
 pub const PILL_MIN_HEIGHT: f64 = 24.0;
 
 /// Default logical width of the Micro-Pill at startup (matches `tauri.conf.json`).
-pub const PILL_DEFAULT_WIDTH: f64 = 96.0;
+pub const PILL_DEFAULT_WIDTH: f64 = 188.0;
 
 /// Default logical height of the Micro-Pill at startup (matches `tauri.conf.json`).
-pub const PILL_DEFAULT_HEIGHT: f64 = 42.0;
+pub const PILL_DEFAULT_HEIGHT: f64 = 48.0;
 
 /// Right-edge margin (logical pixels) used when placing the Micro-Pill on startup.
 const PILL_STARTUP_MARGIN_RIGHT: f64 = 20.0;
@@ -252,8 +252,20 @@ pub fn compute_initial_pill_position(
     if !work_area.is_valid() {
         return (20.0, 40.0);
     }
-    let w = pill_width.clamp(1.0, work_area.width);
-    let h = pill_height.clamp(1.0, work_area.height);
+    let safe_w = if pill_width.is_finite() && pill_width > 0.0 {
+        pill_width
+    } else {
+        PILL_DEFAULT_WIDTH
+    };
+    let safe_h = if pill_height.is_finite() && pill_height > 0.0 {
+        pill_height
+    } else {
+        PILL_DEFAULT_HEIGHT
+    };
+    let min_w = 1.0_f64.min(work_area.width);
+    let min_h = 1.0_f64.min(work_area.height);
+    let w = safe_w.clamp(min_w, work_area.width);
+    let h = safe_h.clamp(min_h, work_area.height);
     let max_x = (work_area.right() - w).max(work_area.x);
     let max_y = (work_area.bottom() - h).max(work_area.y);
     let x = (work_area.right() - w - PILL_STARTUP_MARGIN_RIGHT).clamp(work_area.x, max_x);
@@ -683,9 +695,105 @@ mod tests {
 
     #[test]
     fn initial_pill_position_sits_top_right_with_margin() {
-        let (x, y) = compute_initial_pill_position(96.0, 42.0, STANDARD_WORK_AREA);
-        assert_eq!(x, 1440.0 - 96.0 - 20.0);
+        assert_eq!(PILL_DEFAULT_WIDTH, 188.0);
+        assert_eq!(PILL_DEFAULT_HEIGHT, 48.0);
+        let (x, y) = compute_initial_pill_position(
+            PILL_DEFAULT_WIDTH,
+            PILL_DEFAULT_HEIGHT,
+            STANDARD_WORK_AREA,
+        );
+        assert_eq!(x, 1440.0 - 188.0 - 20.0);
         assert_eq!(y, 25.0 + 16.0);
+    }
+
+    #[test]
+    fn floating_office_pill_expands_right_anchored_up_to_388px_and_clamps_cleanly() {
+        // Startup compact bar (188x48) anchored 20px from right edge of 1440px display (right = 1420).
+        let compact = WindowRect {
+            x: 1232.0,
+            y: 41.0,
+            width: PILL_DEFAULT_WIDTH,
+            height: PILL_DEFAULT_HEIGHT,
+        };
+        // Expand into Floating Office panel (352x388) preserving right edge at 1420.
+        let expanded =
+            compute_pill_resize_rect(compact, 352.0, 388.0, true, STANDARD_WORK_AREA).unwrap();
+        assert_eq!(expanded.width, 352.0);
+        assert_eq!(expanded.height, 388.0);
+        assert_eq!(expanded.x + expanded.width, 1420.0);
+        assert_eq!(expanded.x, 1068.0);
+        assert_eq!(expanded.y, 41.0);
+
+        // Transition to Grafting toast (256x52) still right-anchored at 1420.
+        let toast =
+            compute_pill_resize_rect(expanded, 256.0, 52.0, true, STANDARD_WORK_AREA).unwrap();
+        assert_eq!(toast.x + toast.width, 1420.0);
+        assert_eq!(toast.width, 256.0);
+        assert_eq!(toast.height, 52.0);
+
+        // Collapse back to 188x48 returns to exact original coordinates.
+        let restored = compute_pill_resize_rect(
+            toast,
+            PILL_DEFAULT_WIDTH,
+            PILL_DEFAULT_HEIGHT,
+            true,
+            STANDARD_WORK_AREA,
+        )
+        .unwrap();
+        assert_eq!(restored, compact);
+
+        // Near bottom of screen, expanding to 388px height clamps y cleanly inside work_area.
+        let near_bottom = WindowRect {
+            x: 1232.0,
+            y: 840.0,
+            width: PILL_DEFAULT_WIDTH,
+            height: PILL_DEFAULT_HEIGHT,
+        };
+        let clamped_bottom =
+            compute_pill_resize_rect(near_bottom, 352.0, 388.0, true, STANDARD_WORK_AREA)
+                .unwrap();
+        assert_eq!(clamped_bottom.y, STANDARD_WORK_AREA.bottom() - 388.0);
+        assert_eq!(clamped_bottom.x + clamped_bottom.width, 1420.0);
+    }
+
+    #[test]
+    fn initial_pill_position_handles_tiny_subpixel_work_area_and_non_finite_dimensions() {
+        // Sub-1.0 logical work_area (e.g. 1px virtual screen at 2x scale = 0.5) must NEVER panic.
+        let subpixel = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 0.5,
+            height: 0.5,
+        };
+        let (sx, sy) =
+            compute_initial_pill_position(PILL_DEFAULT_WIDTH, PILL_DEFAULT_HEIGHT, subpixel);
+        assert!(sx.is_finite() && sy.is_finite());
+        assert_eq!((sx, sy), (0.0, 0.0));
+
+        // Tiny monitor smaller than pill dimensions clamps cleanly inside bounds.
+        let small = WorkArea {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 80.0,
+        };
+        let (tx, ty) =
+            compute_initial_pill_position(PILL_DEFAULT_WIDTH, PILL_DEFAULT_HEIGHT, small);
+        assert_eq!(tx, 10.0);
+        assert_eq!(ty, 20.0 + 16.0);
+
+        // Non-finite or non-positive pill dimensions sanitize to defaults without emitting NaN.
+        for (w, h) in [
+            (f64::NAN, 48.0),
+            (188.0, f64::INFINITY),
+            (-10.0, 0.0),
+            (f64::NEG_INFINITY, f64::NAN),
+        ] {
+            let (nx, ny) = compute_initial_pill_position(w, h, STANDARD_WORK_AREA);
+            assert!(nx.is_finite() && ny.is_finite());
+            assert_eq!(nx, 1440.0 - PILL_DEFAULT_WIDTH - 20.0);
+            assert_eq!(ny, 25.0 + 16.0);
+        }
     }
 
     /// Simulates macOS AppKit / `tao` window geometry semantics:

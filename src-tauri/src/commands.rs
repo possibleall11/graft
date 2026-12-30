@@ -1100,6 +1100,7 @@ mod tests {
         assert!(dash_json["settings"]["display_language"].is_null());
         assert_eq!(dash_json["settings"]["auto_follow_active_session"], true);
         assert!(dash_json["active_session_views"].is_array());
+        assert!(dash_json["office_rooms"].is_array());
         assert!(dash_json["sessions"].is_array());
 
         // Verify TranslateStats and ClearAutoNodesOutcome IPC serialization matches snake_case.

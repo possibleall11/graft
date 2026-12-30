@@ -49,6 +49,11 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::handoff::{is_accessibility_trusted, validate_allowlisted_app_name};
+use crate::office::{
+    build_office_rooms, classify_session_liveness, compare_active_session_views,
+    extract_topic_office_summary, SubagentDiscoveryCache, TopicOfficeSummary,
+};
+pub use crate::office::{OfficeRoomView, SessionLiveness, SubagentActivityView, SubagentStatus};
 
 /// Tauri event emitted when `SessionWatcher` detects updated token usage or a new session.
 pub const EVENT_SESSION_UPDATED: &str = "graft://session-updated";
@@ -327,7 +332,8 @@ pub struct SessionView {
 }
 
 /// Multi-workspace active session view enriched with resolved workspace/topic labels,
-/// shared-topic collaborator counts, and context window telemetry.
+/// shared-topic collaborator counts, context window telemetry, liveness tier, and
+/// read-only discovered subagents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveSessionView {
     pub session: Session,
@@ -340,6 +346,9 @@ pub struct ActiveSessionView {
     pub status: SessionHealthStatus,
     pub model: Option<String>,
     pub uncached_input_tokens: u64,
+    pub liveness: SessionLiveness,
+    pub live_shared_topic_session_count: usize,
+    pub subagents: Vec<SubagentActivityView>,
 }
 
 /// Unified dashboard hydration payload returned by `get_dashboard_state()`.
@@ -353,6 +362,7 @@ pub struct DashboardState {
     pub global_redlines: Vec<Node>,
     pub sessions: Vec<SessionView>,
     pub active_session_views: Vec<ActiveSessionView>,
+    pub office_rooms: Vec<OfficeRoomView>,
     pub proxy_telemetry: ProxyTelemetry,
     pub sawtooth_config: SawtoothConfig,
     pub settings: AppSettings,
@@ -914,6 +924,7 @@ pub struct AppState {
     watcher: Mutex<WatcherSlot>,
     proxy_handle: AsyncMutex<Option<ProxyHandle>>,
     proxy_telemetry: Arc<ProxyTelemetryState>,
+    subagent_cache: Arc<Mutex<SubagentDiscoveryCache>>,
     forwarder_tasks: AsyncMutex<Vec<JoinHandle<()>>>,
     quitting: AtomicBool,
     shutdown_complete: AtomicBool,
@@ -1026,6 +1037,7 @@ impl AppState {
             }),
             proxy_handle: AsyncMutex::new(None),
             proxy_telemetry,
+            subagent_cache: Arc::new(Mutex::new(SubagentDiscoveryCache::new())),
             forwarder_tasks: AsyncMutex::new(Vec::new()),
             quitting: AtomicBool::new(false),
             shutdown_complete: AtomicBool::new(false),
@@ -1973,23 +1985,81 @@ impl AppState {
 
         // Resolve display language inside `spawn_blocking` BEFORE acquiring the SQLite
         // mutex so any one-time OS locale probe never blocks async workers or DB locks.
+        // Release the SQLite mutex BEFORE running read-only bounded subagent discovery so
+        // filesystem reads never contend with SQLite writes.
         let store_arc = self.store_arc();
+        let subagent_cache = Arc::clone(&self.subagent_cache);
         let db_fut = tokio::task::spawn_blocking(move || {
             let resolved_display_language =
                 resolve_display_language(configured_display_language.as_deref());
-            let guard = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-            let snapshot = load_dashboard_from_store(
-                &guard,
-                preferred_ws_id,
-                bloat_threshold,
-                &resolved_display_language,
-            )?;
-            Ok::<_, String>((resolved_display_language, snapshot))
+            let mut snapshot = {
+                let guard = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+                load_dashboard_from_store(
+                    &guard,
+                    preferred_ws_id,
+                    bloat_threshold,
+                    &resolved_display_language,
+                )?
+            };
+
+            let now = Utc::now();
+            {
+                let mut cache = subagent_cache.lock().unwrap_or_else(|e| e.into_inner());
+                for view in &mut snapshot.active_session_views {
+                    view.subagents = cache.discover_or_get(&view.session, now);
+                    view.liveness =
+                        classify_session_liveness(&view.session.last_event_at, &view.subagents, now);
+                }
+            }
+
+            // Compute `live_shared_topic_session_count`: count of non-idle (`Running | Recent`)
+            // sessions sharing the same valid resolved `(workspace_id, topic_id)`.
+            let mut live_shared_counts: HashMap<(String, String), usize> = HashMap::new();
+            for view in &snapshot.active_session_views {
+                let valid_resolved = view.workspace_name.is_some() && view.topic_title.is_some();
+                if valid_resolved && view.liveness != SessionLiveness::Idle {
+                    if let (Some(ref ws_id), Some(ref tid)) =
+                        (&view.session.workspace_id, &view.session.topic_id)
+                    {
+                        *live_shared_counts
+                            .entry((ws_id.clone(), tid.clone()))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+            for view in &mut snapshot.active_session_views {
+                let valid_resolved = view.workspace_name.is_some() && view.topic_title.is_some();
+                view.live_shared_topic_session_count =
+                    if valid_resolved && view.liveness != SessionLiveness::Idle {
+                        match (&view.session.workspace_id, &view.session.topic_id) {
+                            (Some(ws_id), Some(tid)) => *live_shared_counts
+                                .get(&(ws_id.clone(), tid.clone()))
+                                .unwrap_or(&0),
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    };
+            }
+
+            // Active-first ordering: Running < Recent < Idle, then last_event_at DESC, then id ASC.
+            snapshot
+                .active_session_views
+                .sort_by(compare_active_session_views);
+
+            let office_rooms = build_office_rooms(
+                &snapshot.active_session_views,
+                snapshot.active_workspace_id.as_deref(),
+                snapshot.active_topic_id.as_deref(),
+                &snapshot.topic_summaries,
+            );
+
+            Ok::<_, String>((resolved_display_language, snapshot, office_rooms))
         });
         let cli_fut = tokio::task::spawn_blocking(detect_local_cli_distillers);
         let (db_res, cli_res) = tokio::join!(db_fut, cli_fut);
 
-        let (display_language, snap) =
+        let (display_language, snap, office_rooms) =
             db_res.map_err(|e| format!("database worker join error: {e}"))??;
         let cli_distillers = cli_res.unwrap_or_default();
 
@@ -2002,6 +2072,7 @@ impl AppState {
             global_redlines: snap.global_redlines,
             sessions: snap.sessions,
             active_session_views: snap.active_session_views,
+            office_rooms,
             proxy_telemetry,
             sawtooth_config,
             settings: redacted_settings,
@@ -3471,6 +3542,7 @@ struct DashboardDbSnapshot {
     sessions: Vec<SessionView>,
     active_session_views: Vec<ActiveSessionView>,
     translations: HashMap<String, NodeTranslation>,
+    topic_summaries: HashMap<String, TopicOfficeSummary>,
 }
 
 fn lookup_session_by_path_flexible(store: &GraftStore, log_path: &str) -> Option<Session> {
@@ -3513,17 +3585,9 @@ fn snapshot_binding_is_stale_in_db(
 }
 
 fn compare_sessions_by_recency_desc(a: &Session, b: &Session) -> CmpOrdering {
-    match (
-        parse_rfc3339_utc(&b.last_event_at),
-        parse_rfc3339_utc(&a.last_event_at),
-    ) {
-        (Some(tb), Some(ta)) => tb.cmp(&ta),
-        (Some(_), None) => CmpOrdering::Less,
-        (None, Some(_)) => CmpOrdering::Greater,
-        (None, None) => b.last_event_at.cmp(&a.last_event_at),
-    }
-    .then_with(|| b.updated_at.cmp(&a.updated_at))
-    .then_with(|| a.id.cmp(&b.id))
+    crate::office::compare_timestamp_desc(&a.last_event_at, &b.last_event_at)
+        .then_with(|| b.updated_at.cmp(&a.updated_at))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 fn load_dashboard_from_store(
@@ -3663,16 +3727,20 @@ fn load_dashboard_from_store(
         })
         .collect();
 
-    let active_session_views = enriched_active
+    let mut resolved_topic_ids: HashSet<String> = HashSet::new();
+    let active_session_views: Vec<ActiveSessionView> = enriched_active
         .into_iter()
         .zip(resolved_meta)
         .map(
             |(enriched, (workspace_name, topic_title, topic_archived, valid_shared_key))| {
                 let shared_topic_session_count = if valid_shared_key {
                     match (&enriched.session.workspace_id, &enriched.session.topic_id) {
-                        (Some(ws_id), Some(tid)) => *shared_topic_counts
-                            .get(&(ws_id.clone(), tid.clone()))
-                            .unwrap_or(&0),
+                        (Some(ws_id), Some(tid)) => {
+                            resolved_topic_ids.insert(tid.clone());
+                            *shared_topic_counts
+                                .get(&(ws_id.clone(), tid.clone()))
+                                .unwrap_or(&0)
+                        }
                         _ => 0,
                     }
                 } else {
@@ -3689,10 +3757,35 @@ fn load_dashboard_from_store(
                     status: enriched.status,
                     model: enriched.model,
                     uncached_input_tokens: enriched.uncached_input_tokens,
+                    liveness: SessionLiveness::Idle,
+                    live_shared_topic_session_count: 0,
+                    subagents: Vec::new(),
                 }
             },
         )
         .collect();
+
+    // Resolve cached read-only Goal & Proposal summaries for every resolved topic represented
+    // in `active_session_views` (reusing active topic's graph + translations when already loaded).
+    let mut topic_summaries: HashMap<String, TopicOfficeSummary> =
+        HashMap::with_capacity(resolved_topic_ids.len());
+    for tid in resolved_topic_ids {
+        let summary = if active_topic_id.as_deref() == Some(tid.as_str()) {
+            if let Some(ref g) = graph {
+                extract_topic_office_summary(&g.nodes, &translations)
+            } else {
+                let nodes = store.list_nodes(&tid).unwrap_or_default();
+                extract_topic_office_summary(&nodes, &translations)
+            }
+        } else {
+            let nodes = store.list_nodes(&tid).unwrap_or_default();
+            let topic_tr = store
+                .list_translations_for_topic(&tid, resolved_display_language)
+                .unwrap_or_default();
+            extract_topic_office_summary(&nodes, &topic_tr)
+        };
+        topic_summaries.insert(tid, summary);
+    }
 
     Ok(DashboardDbSnapshot {
         workspaces,
@@ -3704,6 +3797,7 @@ fn load_dashboard_from_store(
         sessions,
         active_session_views,
         translations,
+        topic_summaries,
     })
 }
 
@@ -10056,5 +10150,568 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn office_active_first_ordering_rooms_cached_translations_and_zero_sqlite_writes() {
+        use chrono::Duration as ChronoDuration;
+        use std::io::Write;
+        use std::time::SystemTime;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "graft-office-state-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let now = Utc::now();
+        let fmt_ts = |dt: DateTime<Utc>| dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let write_file = |path: &Path, body: &str, mtime: DateTime<Utc>| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let mut f = std::fs::File::create(path).unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.flush().unwrap();
+            f.set_modified(SystemTime::from(mtime)).unwrap();
+        };
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_1 = store
+            .get_or_create_workspace("/tmp/graft-office-ws-1", Some("Graft Core"))
+            .unwrap();
+        let t_shared = store
+            .create_topic(&ws_1.id, "Floating Office", "", true)
+            .unwrap();
+        let t_solo_topic = store
+            .create_topic(&ws_1.id, "Parser Cleanup", "", false)
+            .unwrap();
+        let t_idle_topic = store
+            .create_topic(&ws_1.id, "Legacy Archive", "", false)
+            .unwrap();
+
+        // Populate canonical nodes on `t_shared` (with cached zh-CN translations!) and `t_solo_topic`.
+        let goal_node = store
+            .create_node(CreateNodeInput {
+                status: NodeStatus::Accepted,
+                human_locked: true,
+                verdict_by: Some(VerdictBy::Human),
+                ..CreateNodeInput::new(
+                    &ws_1.id,
+                    &t_shared.id,
+                    NodeKind::Goal,
+                    "Build read-only Floating AI Office",
+                )
+            })
+            .unwrap();
+        let _older_proposal = store
+            .create_node(CreateNodeInput {
+                status: NodeStatus::Accepted,
+                ..CreateNodeInput::new(
+                    &ws_1.id,
+                    &t_shared.id,
+                    NodeKind::Proposal,
+                    "Initial pill bounds draft",
+                )
+            })
+            .unwrap();
+        let latest_proposal = store
+            .create_node(CreateNodeInput {
+                status: NodeStatus::Proposed,
+                ..CreateNodeInput::new(
+                    &ws_1.id,
+                    &t_shared.id,
+                    NodeKind::Proposal,
+                    "Stream subagent telemetry without SQLite writes",
+                )
+            })
+            .unwrap();
+        let _rejected_proposal = store
+            .create_node(CreateNodeInput {
+                status: NodeStatus::Rejected,
+                ..CreateNodeInput::new(
+                    &ws_1.id,
+                    &t_shared.id,
+                    NodeKind::Proposal,
+                    "Persist subagents into SQLite nodes (REJECTED)",
+                )
+            })
+            .unwrap();
+        // Ensure `latest_proposal` has strictly newer `updated_at` than `_older_proposal`.
+        let latest_proposal = store
+            .update_node(
+                &latest_proposal.id,
+                UpdateNodeInput {
+                    detail: Some("verified read-only telemetry".to_string()),
+                    actor: Some(VerdictBy::Human),
+                    ..UpdateNodeInput::default()
+                },
+            )
+            .unwrap();
+
+        // Insert hash-fresh zh-CN translations in SQLite cache (ZERO LLM calls!).
+        store
+            .upsert_node_translation(UpsertNodeTranslationInput {
+                node_id: goal_node.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: goal_node.translation_source_hash(),
+                title: "打造只读悬浮 AI 办公室".to_string(),
+                detail: String::new(),
+                verdict_reason: None,
+            })
+            .unwrap();
+        store
+            .upsert_node_translation(UpsertNodeTranslationInput {
+                node_id: latest_proposal.id.clone(),
+                lang: "zh-CN".to_string(),
+                source_hash: latest_proposal.translation_source_hash(),
+                title: "以零写库方式流式展示子 Agent 遥测".to_string(),
+                detail: "已验证只读遥测".to_string(),
+                verdict_reason: None,
+            })
+            .unwrap();
+
+        // Also create an untranslated Goal on `t_solo_topic` to confirm canonical title fallback.
+        store
+            .create_node(CreateNodeInput {
+                status: NodeStatus::Proposed,
+                ..CreateNodeInput::new(
+                    &ws_1.id,
+                    &t_solo_topic.id,
+                    NodeKind::Goal,
+                    "Keep parser fast",
+                )
+            })
+            .unwrap();
+
+        // Create real Antigravity swarm + worker focus on disk for Session 1 (`last_event_at` = 3 hours ago,
+        // BUT promoted to `Running` because it has an active `Working` swarm worker!).
+        let ag_brain = tmp.join("brain");
+        let ag_parent_log = ag_brain
+            .join("coord-live")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        write_file(&ag_parent_log, "{\"step_index\":0}\n", now - ChronoDuration::hours(3));
+        write_file(
+            &ag_brain
+                .join("coord-live")
+                .join(".system_generated")
+                .join("swarm")
+                .join("members.json"),
+            &serde_json::json!({
+                "members": {
+                    "office-backend-dev": {
+                        "conversation_id": "w-backend",
+                        "role": "worker",
+                        "phase": "WORKING",
+                        "killed": false
+                    },
+                    "pill-office-dev": {
+                        "conversation_id": "w-pill",
+                        "role": "worker",
+                        "phase": "WAITING",
+                        "killed": false
+                    }
+                }
+            })
+            .to_string(),
+            now - ChronoDuration::seconds(15),
+        );
+        write_file(
+            &ag_brain
+                .join("w-backend")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"Verifying office rooms\\\"\"}}]}\n",
+            now - ChronoDuration::seconds(5),
+        );
+
+        // Create real Codex sibling subagent on disk for Session 2 (shared on `t_shared`, `Recent` 20m ago).
+        let codex_dir = tmp.join("codex").join("2026").join("12").join("30");
+        let codex_parent = codex_dir.join("rollout-2026-12-30T10-00-00-p.jsonl");
+        write_file(
+            &codex_parent,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-p1\"}}\n",
+            now - ChronoDuration::minutes(20),
+        );
+        write_file(
+            &codex_dir.join("rollout-2026-12-30T10-05-00-sub.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-c1\",\"forked_from_id\":\"codex-p1\",\"agent_nickname\":\"cdx-helper\",\"agent_role\":\"Audit types\"}}\n",
+            now - ChronoDuration::minutes(18),
+        );
+
+        // Create real Claude Code subagent on disk for Session 4 (`t_solo_topic`, `Running` 1m ago).
+        let claude_proj = tmp.join("claude-proj");
+        let claude_parent = claude_proj.join("cld-parent-1.jsonl");
+        write_file(&claude_parent, "{}\n", now - ChronoDuration::minutes(1));
+        write_file(
+            &claude_proj
+                .join("cld-parent-1")
+                .join("subagents")
+                .join("agent-a999.jsonl"),
+            "{\"agentId\":\"a999\",\"slug\":\"swift-owl\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Verify wheel scroll\"}}\n\
+             {\"agentId\":\"a999\",\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{}}]}}\n",
+            now - ChronoDuration::seconds(30),
+        );
+
+        // Upsert sessions into SQLite:
+        // S1: Antigravity on (ws_1, t_shared), last_event_at = 3h ago -> elevated to Running via Working worker!
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_1.id.clone()),
+                topic_id: Some(t_shared.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("coord-live".to_string()),
+                log_path: ag_parent_log.to_string_lossy().to_string(),
+                cwd: Some(ws_1.root_path.clone()),
+                input_tokens: 10_000,
+                output_tokens: 500,
+                cached_tokens: 0,
+                total_tokens: 10_500,
+                byte_offset: 100,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some(fmt_ts(now - ChronoDuration::hours(3))),
+            })
+            .unwrap();
+
+        // S2: Codex on (ws_1, t_shared), last_event_at = 20m ago -> Recent (with Waiting subagent).
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_1.id.clone()),
+                topic_id: Some(t_shared.id.clone()),
+                tool: ToolKind::Codex,
+                external_session_id: Some("codex-p1".to_string()),
+                log_path: codex_parent.to_string_lossy().to_string(),
+                cwd: Some(ws_1.root_path.clone()),
+                input_tokens: 12_000,
+                output_tokens: 400,
+                cached_tokens: 0,
+                total_tokens: 12_400,
+                byte_offset: 100,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some(fmt_ts(now - ChronoDuration::minutes(20))),
+            })
+            .unwrap();
+
+        // S3: Idle Antigravity on SAME (ws_1, t_shared), last_event_at = 2h ago -> Idle!
+        //     Must report `shared_topic_session_count == 3` AND `live_shared_topic_session_count == 0`!
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_1.id.clone()),
+                topic_id: Some(t_shared.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("ag-idle-shared".to_string()),
+                log_path: tmp.join("idle-shared.jsonl").to_string_lossy().to_string(),
+                cwd: Some(ws_1.root_path.clone()),
+                input_tokens: 8_000,
+                output_tokens: 200,
+                cached_tokens: 0,
+                total_tokens: 8_200,
+                byte_offset: 50,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some(fmt_ts(now - ChronoDuration::hours(2))),
+            })
+            .unwrap();
+
+        // S4: Running Claude Code on (ws_1, t_solo_topic), last_event_at = 1m ago -> Running!
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_1.id.clone()),
+                topic_id: Some(t_solo_topic.id.clone()),
+                tool: ToolKind::Claude,
+                external_session_id: Some("cld-parent-1".to_string()),
+                log_path: claude_parent.to_string_lossy().to_string(),
+                cwd: Some(ws_1.root_path.clone()),
+                input_tokens: 5_000,
+                output_tokens: 300,
+                cached_tokens: 0,
+                total_tokens: 5_300,
+                byte_offset: 50,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some(fmt_ts(now - ChronoDuration::minutes(1))),
+            })
+            .unwrap();
+
+        // S5: Idle session on (ws_1, t_idle_topic), last_event_at = 90m ago (NEWER than S1's 3h,
+        //     but S1 MUST rank ahead because S1 is promoted to Running by its Working subagent!).
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_1.id.clone()),
+                topic_id: Some(t_idle_topic.id.clone()),
+                tool: ToolKind::Codex,
+                external_session_id: Some("cdx-idle".to_string()),
+                log_path: tmp.join("idle-topic.jsonl").to_string_lossy().to_string(),
+                cwd: Some(ws_1.root_path.clone()),
+                input_tokens: 4_000,
+                output_tokens: 100,
+                cached_tokens: 0,
+                total_tokens: 4_100,
+                byte_offset: 20,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some(fmt_ts(now - ChronoDuration::minutes(90))),
+            })
+            .unwrap();
+
+        // S6: Unresolved solo session (workspace_id = None, topic_id = None), Recent 10m ago.
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: None,
+                topic_id: None,
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("ag-solo".to_string()),
+                log_path: tmp.join("solo.jsonl").to_string_lossy().to_string(),
+                cwd: Some("/tmp/scratch-lab".to_string()),
+                input_tokens: 2_000,
+                output_tokens: 50,
+                cached_tokens: 0,
+                total_tokens: 2_050,
+                byte_offset: 10,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some(fmt_ts(now - ChronoDuration::minutes(10))),
+            })
+            .unwrap();
+
+        // Snapshot SQLite state & compiled brief BEFORE dashboard discovery.
+        let nodes_before = store.list_nodes(&t_shared.id).unwrap();
+        let edges_before = store.list_edges(&t_shared.id).unwrap();
+        let sessions_before = store.list_sessions(None, false, 100).unwrap();
+        let topic_before = store.get_topic(&t_shared.id).unwrap();
+        let brief_before = store
+            .compile_brief(&ws_1.id, &t_shared.id, None, 4_000)
+            .unwrap();
+
+        let state = AppState::from_store(store);
+        // Set display language to zh-CN so cached translations are applied with zero LLM calls.
+        let mut settings = state.settings();
+        settings.display_language = Some("zh-CN".to_string());
+        state.update_settings(settings).await.unwrap();
+
+        // Run dashboard hydration twice (exercising both cold scan & TTL cache).
+        let dash = state.build_dashboard_state_async().await.unwrap();
+        let dash_cached = state.build_dashboard_state_async().await.unwrap();
+        assert_eq!(dash.office_rooms.len(), dash_cached.office_rooms.len());
+
+        // 1. Verify active-first ordering in `active_session_views`:
+        //    Running (S4 1m, S1 3h-via-subagent) > Recent (S6 10m, S2 20m) > Idle (S5 90m, S3 2h).
+        let ordered_ext: Vec<Option<&str>> = dash
+            .active_session_views
+            .iter()
+            .map(|v| v.session.external_session_id.as_deref())
+            .collect();
+        assert_eq!(
+            ordered_ext,
+            vec![
+                Some("cld-parent-1"),
+                Some("coord-live"),
+                Some("ag-solo"),
+                Some("codex-p1"),
+                Some("cdx-idle"),
+                Some("ag-idle-shared"),
+            ]
+        );
+
+        let s4 = &dash.active_session_views[0];
+        let s1 = &dash.active_session_views[1];
+        let s6 = &dash.active_session_views[2];
+        let s2 = &dash.active_session_views[3];
+        let s5 = &dash.active_session_views[4];
+        let s3 = &dash.active_session_views[5];
+
+        assert_eq!(s4.liveness, SessionLiveness::Running);
+        assert_eq!(s1.liveness, SessionLiveness::Running);
+        assert_eq!(s6.liveness, SessionLiveness::Recent);
+        assert_eq!(s2.liveness, SessionLiveness::Recent);
+        assert_eq!(s5.liveness, SessionLiveness::Idle);
+        assert_eq!(s3.liveness, SessionLiveness::Idle);
+
+        // Verify `live_shared_topic_session_count` vs backward-compatible `shared_topic_session_count`.
+        assert_eq!(s1.shared_topic_session_count, 3);
+        assert_eq!(s1.live_shared_topic_session_count, 2); // S1 (Running) + S2 (Recent)
+        assert_eq!(s2.shared_topic_session_count, 3);
+        assert_eq!(s2.live_shared_topic_session_count, 2);
+        assert_eq!(s3.shared_topic_session_count, 3);
+        assert_eq!(s3.live_shared_topic_session_count, 0); // S3 is Idle!
+        assert_eq!(s6.shared_topic_session_count, 0);
+        assert_eq!(s6.live_shared_topic_session_count, 0);
+
+        // 2. Verify `office_rooms` grouping, sorting, cached translations, and AI counts!
+        //    Rooms:
+        //    - Room 0: `t_shared` (Running + is_focused == true!) -> beats `t_solo_topic` (Running + unfocused)!
+        //    - Room 1: `t_solo_topic` (Running + unfocused)
+        //    - Room 2: `solo::{S6.id}` (Recent)
+        //    - Room 3: `t_idle_topic` (Idle)
+        assert_eq!(dash.office_rooms.len(), 4);
+
+        let room_shared = &dash.office_rooms[0];
+        assert_eq!(room_shared.room_key, format!("{}::{}", ws_1.id, t_shared.id));
+        assert_eq!(room_shared.liveness, SessionLiveness::Running);
+        assert!(room_shared.is_focused);
+        assert_eq!(
+            room_shared.goal_summary.as_deref(),
+            Some("打造只读悬浮 AI 办公室")
+        );
+        assert_eq!(
+            room_shared.active_work_summary.as_deref(),
+            Some("以零写库方式流式展示子 Agent 遥测")
+        );
+        // 3 sessions in room (S1 Running, S2 Recent, S3 Idle) -> 2 non-idle main AIs!
+        assert_eq!(room_shared.sessions.len(), 3);
+        assert_eq!(room_shared.main_ai_count, 2);
+        // 3 subagents: AGY Working (`office-backend-dev`), AGY Waiting (`pill-office-dev`), Codex Waiting (`cdx-helper`).
+        assert_eq!(room_shared.subagents.len(), 3);
+        assert_eq!(room_shared.subagents[0].status, SubagentStatus::Working);
+        assert_eq!(room_shared.active_subagent_count, 3);
+        assert_eq!(room_shared.total_ai_count, 5); // 2 live main AIs + 3 active subagents!
+
+        let room_claude = &dash.office_rooms[1];
+        assert_eq!(
+            room_claude.room_key,
+            format!("{}::{}", ws_1.id, t_solo_topic.id)
+        );
+        assert_eq!(room_claude.liveness, SessionLiveness::Running);
+        assert!(!room_claude.is_focused);
+        assert_eq!(room_claude.goal_summary.as_deref(), Some("Keep parser fast"));
+        assert_eq!(room_claude.active_work_summary, None);
+        assert_eq!(room_claude.main_ai_count, 1);
+        assert_eq!(room_claude.active_subagent_count, 1);
+        assert_eq!(room_claude.total_ai_count, 2);
+
+        let room_solo = &dash.office_rooms[2];
+        assert!(room_solo.room_key.starts_with("solo::"));
+        assert_eq!(room_solo.workspace_id, None);
+        assert_eq!(room_solo.workspace_name, "scratch-lab");
+        assert_eq!(room_solo.topic_id, None);
+        assert_eq!(room_solo.liveness, SessionLiveness::Recent);
+        assert!(!room_solo.is_focused);
+        assert_eq!(room_solo.main_ai_count, 1);
+        assert_eq!(room_solo.active_subagent_count, 0);
+        assert_eq!(room_solo.total_ai_count, 1);
+
+        let room_idle = &dash.office_rooms[3];
+        assert_eq!(room_idle.liveness, SessionLiveness::Idle);
+        assert_eq!(room_idle.main_ai_count, 1); // Idle room reports sessions.len()
+        assert_eq!(room_idle.active_subagent_count, 0);
+        assert_eq!(room_idle.total_ai_count, 1);
+
+        // 3. STRICT ZERO-WRITE INVARIANT: verify SQLite `nodes`, `edges`, `sessions`,
+        //    `topic.revision`, and `compile_brief` are 100% untouched by subagent discovery!
+        let (nodes_after, edges_after, sessions_after, topic_after, brief_after) = state
+            .with_store(|s| {
+                Ok((
+                    s.list_nodes(&t_shared.id).map_err(|e| e.to_string())?,
+                    s.list_edges(&t_shared.id).map_err(|e| e.to_string())?,
+                    s.list_sessions(None, false, 100)
+                        .map_err(|e| e.to_string())?,
+                    s.get_topic(&t_shared.id).map_err(|e| e.to_string())?,
+                    s.compile_brief(&ws_1.id, &t_shared.id, None, 4_000)
+                        .map_err(|e| e.to_string())?,
+                ))
+            })
+            .unwrap();
+
+        assert_eq!(nodes_after, nodes_before, "subagent discovery must NEVER modify SQLite nodes");
+        assert_eq!(edges_after, edges_before, "subagent discovery must NEVER modify SQLite edges");
+        assert_eq!(
+            sessions_after, sessions_before,
+            "subagent discovery must NEVER modify SQLite sessions"
+        );
+        assert_eq!(
+            topic_after.revision, topic_before.revision,
+            "subagent discovery must NEVER bump topic revision"
+        );
+        assert_eq!(
+            brief_after.rendered_markdown, brief_before.rendered_markdown,
+            "compiled brief must remain 100% isolated from subagent chatter"
+        );
+        assert_eq!(brief_after.included_node_ids, brief_before.included_node_ids);
+        assert!(!brief_after.rendered_markdown.contains("office-backend-dev"));
+        assert!(!brief_after.rendered_markdown.contains("swift-owl"));
+        assert!(!brief_after.rendered_markdown.contains("cdx-helper"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn invalid_timestamp_sessions_never_outrank_valid_sessions_before_50_cap() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-invalid-ts-ws", Some("TsWs"))
+            .unwrap();
+        let topic = store.create_topic(&ws.id, "TsTopic", "", true).unwrap();
+
+        // Corrupt / empty timestamp session.
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id.clone()),
+                topic_id: Some(topic.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("corrupt-ts".to_string()),
+                log_path: "/tmp/ts-order/corrupt.jsonl".to_string(),
+                cwd: Some(ws.root_path.clone()),
+                input_tokens: 1_000,
+                output_tokens: 100,
+                cached_tokens: 0,
+                total_tokens: 1_100,
+                byte_offset: 10,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some("not-a-valid-timestamp".to_string()),
+            })
+            .unwrap();
+
+        // Valid session.
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id.clone()),
+                topic_id: Some(topic.id.clone()),
+                tool: ToolKind::Codex,
+                external_session_id: Some("valid-ts".to_string()),
+                log_path: "/tmp/ts-order/valid.jsonl".to_string(),
+                cwd: Some(ws.root_path.clone()),
+                input_tokens: 1_000,
+                output_tokens: 100,
+                cached_tokens: 0,
+                total_tokens: 1_100,
+                byte_offset: 10,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some("2026-12-30T10:00:00.000000Z".to_string()),
+            })
+            .unwrap();
+
+        let state = AppState::from_store(store);
+        let dash = state.build_dashboard_state_async().await.unwrap();
+        assert_eq!(dash.active_session_views.len(), 2);
+        assert_eq!(
+            dash.active_session_views[0]
+                .session
+                .external_session_id
+                .as_deref(),
+            Some("valid-ts"),
+            "valid timestamp session MUST rank ahead of corrupt timestamp session"
+        );
+        assert_eq!(
+            dash.active_session_views[1]
+                .session
+                .external_session_id
+                .as_deref(),
+            Some("corrupt-ts")
+        );
     }
 }

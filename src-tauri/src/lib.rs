@@ -10,6 +10,7 @@
 pub mod commands;
 pub mod handoff;
 pub mod integrations;
+pub mod office;
 pub mod state;
 pub mod window;
 
