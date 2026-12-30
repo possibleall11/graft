@@ -4,10 +4,12 @@ import {
   ChevronDown,
   ChevronRight,
   FoldVertical,
+  Maximize2,
+  Minimize2,
   PanelRightOpen,
+  PictureInPicture2,
   SendHorizontal,
   Users,
-  X,
 } from "lucide-react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -46,7 +48,8 @@ import {
   livenessLabel,
 } from "./CartoonOfficeSprites";
 
-type PillState = "idle" | "expanded" | "grafting";
+type PillState = "pet" | "office" | "capsule" | "grafting";
+type RestingMode = "pet" | "capsule";
 type GraftingPhase = "pruning" | "press" | "confirmed";
 
 interface GraftingSession {
@@ -59,13 +62,42 @@ interface GraftingSession {
   isError?: boolean;
 }
 
-// Window dimensions give crisp outer margin for 1px hairline border + elevation shadow
-// without clipping (`188×48` matches `tauri.conf.json` initial geometry).
-const IDLE_WIN = { width: 188, height: 48 };
-const EXPANDED_WIN_WIDTH = 352;
-const EXPANDED_MIN_HEIGHT = 300;
-const EXPANDED_MAX_HEIGHT = 388;
+const RESTING_MODE_STORAGE_KEY = "graft.office.restingMode";
+
+// Window dimensions give crisp outer margin (`10px` total) for 1px hairline border +
+// ambient shadow without clipping across all 4 modes:
+// - Desktop Pet: `280 × 188..236` (`280×204` default matches `tauri.conf.json`)
+// - Full Office: `352 × 300..396`
+// - Minimized Capsule: `188 × 48`
+// - Grafting Toast: `256 × 52`
+const PET_WIN_WIDTH = 280;
+const PET_EMPTY_HEIGHT = 188;
+const PET_DEFAULT_HEIGHT = 204;
+const PET_RICH_HEIGHT = 232;
+
+const OFFICE_WIN_WIDTH = 352;
+const OFFICE_MIN_HEIGHT = 300;
+const OFFICE_MAX_HEIGHT = 396;
+
+const CAPSULE_WIN = { width: 188, height: 48 };
 const GRAFTING_WIN = { width: 256, height: 52 };
+
+function readStoredRestingMode(): RestingMode {
+  try {
+    const raw = window.localStorage.getItem(RESTING_MODE_STORAGE_KEY);
+    return raw === "capsule" ? "capsule" : "pet";
+  } catch {
+    return "pet";
+  }
+}
+
+function writeStoredRestingMode(mode: RestingMode): void {
+  try {
+    window.localStorage.setItem(RESTING_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage errors in restricted webview contexts
+  }
+}
 
 function livenessRank(liveness: SessionLiveness): number {
   switch (liveness) {
@@ -96,7 +128,7 @@ function resolveConfirmationLabel(result: HandoffResult): string {
 }
 
 /**
- * Picks up to 3 active sessions for the Compact Floating Office Bar avatar cluster.
+ * Picks up to 3 active sessions for the Minimized Capsule avatar cluster.
  * When >3 sessions are active, prioritizes distinct AI tools (`AGY`/`CDX`/`CLD`) first
  * so the user immediately sees the full multi-AI cast at a glance.
  */
@@ -127,14 +159,27 @@ function selectCompactCast(liveRooms: OfficeRoomView[]): ActiveSessionView[] {
   return picked;
 }
 
-function computeExpandedHeight(
+function computePetHeight(
+  hydrated: boolean,
+  liveRooms: OfficeRoomView[],
+  activePetRoom: OfficeRoomView | null,
+): number {
+  if (!hydrated) return PET_DEFAULT_HEIGHT;
+  if (liveRooms.length === 0) return PET_EMPTY_HEIGHT;
+  const hasTabs = liveRooms.length >= 2;
+  const hasSubagents = (activePetRoom?.subagents.length ?? 0) > 0;
+  if (hasTabs || hasSubagents) return PET_RICH_HEIGHT;
+  return PET_DEFAULT_HEIGHT;
+}
+
+function computeOfficeHeight(
   liveRooms: OfficeRoomView[],
   idleRooms: OfficeRoomView[],
   idleDrawerOpen: boolean,
 ): number {
   if (liveRooms.length === 0) {
-    const base = idleRooms.length > 0 && idleDrawerOpen ? 352 : EXPANDED_MIN_HEIGHT;
-    return Math.max(EXPANDED_MIN_HEIGHT, Math.min(EXPANDED_MAX_HEIGHT, base));
+    const base = idleRooms.length > 0 && idleDrawerOpen ? 356 : OFFICE_MIN_HEIGHT;
+    return Math.max(OFFICE_MIN_HEIGHT, Math.min(OFFICE_MAX_HEIGHT, base));
   }
 
   // Header (~50) + pinned bottom action dock (~44) + outer padding & spacing (~24)
@@ -143,7 +188,12 @@ function computeExpandedHeight(
     const isRoundTable = getRoomDisplaySessions(room).length >= 2;
     estimate += isRoundTable ? 174 : 132;
     if (room.goal_summary || room.active_work_summary) {
-      estimate += room.goal_summary && room.active_work_summary && room.goal_summary !== room.active_work_summary ? 30 : 18;
+      estimate +=
+        room.goal_summary &&
+        room.active_work_summary &&
+        room.goal_summary !== room.active_work_summary
+          ? 30
+          : 18;
     }
     if (room.subagents.length > 0) {
       estimate += 26 + Math.min(room.subagents.length, 3) * 32;
@@ -154,12 +204,14 @@ function computeExpandedHeight(
     estimate += idleDrawerOpen ? 116 : 36;
   }
 
-  return Math.max(EXPANDED_MIN_HEIGHT, Math.min(EXPANDED_MAX_HEIGHT, Math.round(estimate)));
+  return Math.max(OFFICE_MIN_HEIGHT, Math.min(OFFICE_MAX_HEIGHT, Math.round(estimate)));
 }
 
 export function DynamicMicroPill() {
   const [dashboard, setDashboard] = useState<DashboardState | null>(null);
-  const [pillState, setPillState] = useState<PillState>("idle");
+  const [restingMode, setRestingMode] = useState<RestingMode>(() => readStoredRestingMode());
+  const [pillState, setPillState] = useState<PillState>(restingMode);
+  const [selectedPetRoomKey, setSelectedPetRoomKey] = useState<string | null>(null);
   const [idleDrawerOpen, setIdleDrawerOpen] = useState(false);
   const [thirdActionMode, setThirdActionMode] = useState<"codex" | "fold">("codex");
   const [grafting, setGrafting] = useState<GraftingSession | null>(null);
@@ -168,7 +220,8 @@ export function DynamicMicroPill() {
   const timersRef = useRef<number[]>([]);
   const dashboardRef = useRef<DashboardState | null>(null);
   const refreshSeqRef = useRef<number>(0);
-  const pillStateRef = useRef<PillState>("idle");
+  const restingModeRef = useRef<RestingMode>(restingMode);
+  const pillStateRef = useRef<PillState>(pillState);
   const transitionSeqRef = useRef<number>(0);
   const jumpSeqRef = useRef<number>(0);
   const liveTokensRef = useRef<number>(0);
@@ -199,12 +252,24 @@ export function DynamicMicroPill() {
   const manualFoldInFlightRef = useRef(false);
   const expandingRef = useRef(false);
   const inFlightResetTimerRef = useRef<number | null>(null);
-  const pointerStartRef = useRef<{
+
+  const capsulePointerStartRef = useRef<{
     pointerId: number;
     x: number;
     y: number;
     dragged: boolean;
   } | null>(null);
+  const petPointerStartRef = useRef<{
+    pointerId: number;
+    x: number;
+    y: number;
+    dragged: boolean;
+    action: "drag-only" | "jump";
+  } | null>(null);
+  const suppressPetClickUntilRef = useRef<number>(0);
+  const roomTabsRef = useRef<HTMLDivElement | null>(null);
+  const prevActualFocusedRoomKeyRef = useRef<string | null>(null);
+  const hasHydratedFocusRef = useRef<boolean>(false);
 
   /**
    * Serializes all `api.resizePillWindow` calls client-side with latest-wins superseding
@@ -262,6 +327,7 @@ export function DynamicMicroPill() {
   }, []);
 
   dashboardRef.current = dashboard;
+  restingModeRef.current = restingMode;
   pillStateRef.current = pillState;
 
   const clearTimers = useCallback(() => {
@@ -287,24 +353,6 @@ export function DynamicMicroPill() {
       // Keep last known state if transient error occurs
     }
   }, []);
-
-  const collapseToIdle = useCallback(async () => {
-    const seq = ++transitionSeqRef.current;
-    jumpSeqRef.current += 1;
-    expandingRef.current = false;
-    clearTimers();
-    if (inFlightResetTimerRef.current !== null) {
-      window.clearTimeout(inFlightResetTimerRef.current);
-      inFlightResetTimerRef.current = null;
-    }
-    localHandoffInFlightRef.current = false;
-    setIdleDrawerOpen(false);
-    setGrafting(null);
-    pillStateRef.current = "idle";
-    setPillState("idle");
-    await enqueuePillResize(IDLE_WIN.width, IDLE_WIN.height, true);
-    if (transitionSeqRef.current !== seq) return;
-  }, [clearTimers, enqueuePillResize]);
 
   // Derive active & idle Floating Office Rooms strictly sorted (`running > recent`, then `is_focused`)
   const officeRooms = useMemo<OfficeRoomView[]>(() => {
@@ -345,15 +393,56 @@ export function DynamicMicroPill() {
 
   const compactCast = useMemo(() => selectCompactCast(liveRooms), [liveRooms]);
 
+  const actualFocusedLiveRoomKey = useMemo<string | null>(
+    () => liveRooms.find((r) => r.is_focused)?.room_key ?? null,
+    [liveRooms],
+  );
+
+  const focusedLiveRoom = useMemo<OfficeRoomView | null>(
+    () => liveRooms.find((r) => r.is_focused) ?? liveRooms[0] ?? null,
+    [liveRooms],
+  );
+
+  const activePetRoom = useMemo<OfficeRoomView | null>(() => {
+    if (selectedPetRoomKey) {
+      const matched = liveRooms.find((r) => r.room_key === selectedPetRoomKey);
+      if (matched) return matched;
+    }
+    return focusedLiveRoom;
+  }, [focusedLiveRoom, liveRooms, selectedPetRoomKey]);
+
+  // Resume auto-following whenever Main Window focus genuinely switches to a different live
+  // room, while keeping manual preview tab selection intact across routine liveness polls.
+  const isDashboardHydrated = dashboard !== null;
+  useEffect(() => {
+    if (!isDashboardHydrated) return;
+    if (!hasHydratedFocusRef.current) {
+      hasHydratedFocusRef.current = true;
+      prevActualFocusedRoomKeyRef.current = actualFocusedLiveRoomKey;
+      return;
+    }
+    const prevKey = prevActualFocusedRoomKeyRef.current;
+    prevActualFocusedRoomKeyRef.current = actualFocusedLiveRoomKey;
+    if (actualFocusedLiveRoomKey !== null && prevKey !== actualFocusedLiveRoomKey) {
+      setSelectedPetRoomKey(null);
+    }
+  }, [actualFocusedLiveRoomKey, isDashboardHydrated]);
+
+  // Drop manual preview tab key if that room leaves `liveRooms`
+  useEffect(() => {
+    if (selectedPetRoomKey && !liveRooms.some((r) => r.room_key === selectedPetRoomKey)) {
+      setSelectedPetRoomKey(null);
+    }
+  }, [liveRooms, selectedPetRoomKey]);
+
   const bloatThreshold = dashboard?.settings.bloat_threshold ?? 0.45;
 
   // Strictly derive primary live session & bloat alert from live (`is_active && !== idle`)
   // sessions inside `liveRooms` so deactivated post-handoff or >60m idle sessions never
   // keep a phantom amber alert or stale token count alive.
   const primaryLiveSession = useMemo<ActiveSessionView | null>(() => {
-    const focusedRoom = liveRooms.find((r) => r.is_focused);
-    const prioritizedRooms = focusedRoom
-      ? [focusedRoom, ...liveRooms.filter((r) => r !== focusedRoom)]
+    const prioritizedRooms = focusedLiveRoom
+      ? [focusedLiveRoom, ...liveRooms.filter((r) => r !== focusedLiveRoom)]
       : liveRooms;
     for (const room of prioritizedRooms) {
       const liveCandidates = getRoomDisplaySessions(room).filter(
@@ -364,10 +453,9 @@ export function DynamicMicroPill() {
       }
     }
     return null;
-  }, [liveRooms]);
+  }, [focusedLiveRoom, liveRooms]);
 
   const bloatedAlertSession = useMemo(() => {
-    const focusedRoom = liveRooms.find((r) => r.is_focused);
     const pickWorstBloated = (rooms: OfficeRoomView[]): ActiveSessionView | null => {
       let worst: ActiveSessionView | null = null;
       for (const room of rooms) {
@@ -386,7 +474,7 @@ export function DynamicMicroPill() {
       return worst;
     };
 
-    const focusedBloated = focusedRoom ? pickWorstBloated([focusedRoom]) : null;
+    const focusedBloated = focusedLiveRoom ? pickWorstBloated([focusedLiveRoom]) : null;
     const worst = focusedBloated ?? pickWorstBloated(liveRooms);
     if (!worst) return null;
     return {
@@ -394,7 +482,48 @@ export function DynamicMicroPill() {
       usageRatio: worst.usage_ratio,
       tool: worst.session.tool,
     };
-  }, [bloatThreshold, liveRooms]);
+  }, [bloatThreshold, focusedLiveRoom, liveRooms]);
+
+  // Selected Desktop Pet room's live telemetry (strictly live-only sessions)
+  const activePetTelemetry = useMemo(() => {
+    if (!activePetRoom) {
+      return { tokens: 0, pct: 0, bloated: false, tool: "antigravity" as ToolKind };
+    }
+    const liveCandidates = getRoomDisplaySessions(activePetRoom).filter(
+      (sv) => sv.session.is_active && (sv.liveness ?? activePetRoom.liveness) !== "idle",
+    );
+    let worstBloated: ActiveSessionView | null = null;
+    for (const sv of liveCandidates) {
+      if (isSessionBloated(sv, bloatThreshold)) {
+        if (!worstBloated || sv.usage_ratio > worstBloated.usage_ratio) {
+          worstBloated = sv;
+        }
+      }
+    }
+    const lead = worstBloated ?? liveCandidates[0] ?? null;
+    return {
+      tokens: lead?.session.input_tokens ?? 0,
+      pct: lead ? Math.min(100, Math.round(lead.usage_ratio * 100)) : 0,
+      bloated: worstBloated !== null,
+      tool:
+        lead?.session.tool && lead.session.tool !== "human"
+          ? lead.session.tool
+          : ("antigravity" as ToolKind),
+    };
+  }, [activePetRoom, bloatThreshold]);
+
+  const hasLiveCodexOrClaude = useMemo(
+    () =>
+      liveRooms.some((room) =>
+        getRoomDisplaySessions(room).some(
+          (sv) =>
+            sv.session.is_active &&
+            (sv.liveness ?? room.liveness) !== "idle" &&
+            (sv.session.tool === "codex" || sv.session.tool === "claude"),
+        ),
+      ),
+    [liveRooms],
+  );
 
   const isBloated = bloatedAlertSession !== null;
   const bloatedPct = bloatedAlertSession
@@ -406,7 +535,9 @@ export function DynamicMicroPill() {
     primaryLiveSession?.session.input_tokens ??
     0;
   const liveParts = toCompactTokenParts(liveTokens);
+  const petParts = toCompactTokenParts(activePetTelemetry.tokens);
   liveTokensRef.current = liveTokens;
+
   const primaryActiveTool: ToolKind =
     primaryLiveSession?.session.tool && primaryLiveSession.session.tool !== "human"
       ? primaryLiveSession.session.tool
@@ -419,18 +550,143 @@ export function DynamicMicroPill() {
 
   const proxyRunning = Boolean(dashboard?.proxy_telemetry.running);
 
-  const targetExpandedHeight = useMemo(
-    () => computeExpandedHeight(liveRooms, idleRooms, idleDrawerOpen),
+  const targetPetHeight = useMemo(
+    () => computePetHeight(dashboard !== null, liveRooms, activePetRoom),
+    [activePetRoom, dashboard, liveRooms],
+  );
+  const targetPetHeightRef = useRef(targetPetHeight);
+  targetPetHeightRef.current = targetPetHeight;
+
+  const targetOfficeHeight = useMemo(
+    () => computeOfficeHeight(liveRooms, idleRooms, idleDrawerOpen),
     [idleDrawerOpen, idleRooms, liveRooms],
   );
-  const targetExpandedHeightRef = useRef(targetExpandedHeight);
-  targetExpandedHeightRef.current = targetExpandedHeight;
+  const targetOfficeHeightRef = useRef(targetOfficeHeight);
+  targetOfficeHeightRef.current = targetOfficeHeight;
+
+  const returnToPet = useCallback(
+    async (options?: { persist?: boolean; refresh?: boolean }) => {
+      const seq = ++transitionSeqRef.current;
+      jumpSeqRef.current += 1;
+      expandingRef.current = false;
+      clearTimers();
+      if (inFlightResetTimerRef.current !== null) {
+        window.clearTimeout(inFlightResetTimerRef.current);
+        inFlightResetTimerRef.current = null;
+      }
+      localHandoffInFlightRef.current = false;
+      if (options?.persist) {
+        writeStoredRestingMode("pet");
+        restingModeRef.current = "pet";
+        setRestingMode("pet");
+      }
+      if (options?.refresh) {
+        void refreshDashboard();
+      }
+
+      const prevState = pillStateRef.current;
+      if (prevState === "grafting" || prevState === "capsule") {
+        // Grow the OS window first when expanding back from smaller `"grafting"` / `"capsule"`
+        // geometry so `"pet"` never flashes clipped inside `256×52` or `188×48`.
+        expandingRef.current = true;
+        try {
+          await enqueuePillResize(PET_WIN_WIDTH, targetPetHeightRef.current, true);
+        } finally {
+          if (transitionSeqRef.current === seq) {
+            expandingRef.current = false;
+          }
+        }
+        if (disposedRef.current || transitionSeqRef.current !== seq) return;
+        setIdleDrawerOpen(false);
+        setGrafting(null);
+        pillStateRef.current = "pet";
+        setPillState("pet");
+        return;
+      }
+
+      setIdleDrawerOpen(false);
+      setGrafting(null);
+      pillStateRef.current = "pet";
+      setPillState("pet");
+      await enqueuePillResize(PET_WIN_WIDTH, targetPetHeightRef.current, true);
+      if (transitionSeqRef.current !== seq) return;
+    },
+    [clearTimers, enqueuePillResize, refreshDashboard],
+  );
+
+  const minimizeToCapsule = useCallback(
+    async (options?: { persist?: boolean }) => {
+      const seq = ++transitionSeqRef.current;
+      jumpSeqRef.current += 1;
+      expandingRef.current = false;
+      clearTimers();
+      if (inFlightResetTimerRef.current !== null) {
+        window.clearTimeout(inFlightResetTimerRef.current);
+        inFlightResetTimerRef.current = null;
+      }
+      localHandoffInFlightRef.current = false;
+      setIdleDrawerOpen(false);
+      setGrafting(null);
+      if (options?.persist !== false) {
+        writeStoredRestingMode("capsule");
+        restingModeRef.current = "capsule";
+        setRestingMode("capsule");
+      }
+      pillStateRef.current = "capsule";
+      setPillState("capsule");
+      await enqueuePillResize(CAPSULE_WIN.width, CAPSULE_WIN.height, true);
+      if (transitionSeqRef.current !== seq) return;
+    },
+    [clearTimers, enqueuePillResize],
+  );
+
+  const returnToRestingMode = useCallback(async () => {
+    if (restingModeRef.current === "capsule") {
+      await minimizeToCapsule({ persist: false });
+    } else {
+      await returnToPet({ persist: false });
+    }
+  }, [minimizeToCapsule, returnToPet]);
+
+  const restorePetFromCapsule = useCallback(async () => {
+    if (
+      disposedRef.current ||
+      localHandoffInFlightRef.current ||
+      pillStateRef.current !== "capsule" ||
+      expandingRef.current
+    ) {
+      return;
+    }
+    const seq = ++transitionSeqRef.current;
+    expandingRef.current = true;
+    writeStoredRestingMode("pet");
+    restingModeRef.current = "pet";
+    setRestingMode("pet");
+    void refreshDashboard();
+    try {
+      await enqueuePillResize(PET_WIN_WIDTH, targetPetHeightRef.current, true);
+    } finally {
+      if (transitionSeqRef.current === seq) {
+        expandingRef.current = false;
+      }
+    }
+    if (
+      disposedRef.current ||
+      transitionSeqRef.current !== seq ||
+      localHandoffInFlightRef.current ||
+      pillStateRef.current !== "capsule"
+    ) {
+      return;
+    }
+    pillStateRef.current = "pet";
+    setPillState("pet");
+  }, [enqueuePillResize, refreshDashboard]);
 
   const expandToOffice = useCallback(async () => {
     if (
       disposedRef.current ||
       localHandoffInFlightRef.current ||
-      pillStateRef.current !== "idle" ||
+      pillStateRef.current !== "pet" ||
       expandingRef.current
     ) {
       return;
@@ -441,8 +697,8 @@ export function DynamicMicroPill() {
     void refreshDashboard();
     try {
       await enqueuePillResize(
-        EXPANDED_WIN_WIDTH,
-        targetExpandedHeightRef.current,
+        OFFICE_WIN_WIDTH,
+        targetOfficeHeightRef.current,
         true,
       );
     } finally {
@@ -454,31 +710,67 @@ export function DynamicMicroPill() {
       disposedRef.current ||
       transitionSeqRef.current !== seq ||
       localHandoffInFlightRef.current ||
-      pillStateRef.current !== "idle"
+      pillStateRef.current !== "pet"
     ) {
       return;
     }
     if (isTauriRuntime() && !document.hasFocus()) {
-      void collapseToIdle();
+      void returnToPet({ persist: false });
       return;
     }
-    pillStateRef.current = "expanded";
-    setPillState("expanded");
-  }, [collapseToIdle, enqueuePillResize, refreshDashboard]);
+    pillStateRef.current = "office";
+    setPillState("office");
+  }, [enqueuePillResize, refreshDashboard, returnToPet]);
 
-  // Keep expanded office window height smoothly synced as rooms or idle drawer change
+  // Keep desktop-pet window height smoothly synced as rooms/subagents change
+  // (never collide with an in-flight `"pet"` -> `"office"` resize).
   useEffect(() => {
-    if (pillState !== "expanded") return;
-    void enqueuePillResize(EXPANDED_WIN_WIDTH, targetExpandedHeight, true);
-  }, [enqueuePillResize, pillState, targetExpandedHeight]);
+    if (pillState !== "pet" || expandingRef.current) return;
+    void enqueuePillResize(PET_WIN_WIDTH, targetPetHeight, true);
+  }, [enqueuePillResize, pillState, targetPetHeight]);
 
-  // Periodic background refresh so on-demand liveness decay (5m/60m) and subagent
-  // completion stay accurate even when no parent JSONL events arrive.
+  // Keep full office window height smoothly synced as rooms or idle drawer change
+  useEffect(() => {
+    if (pillState !== "office") return;
+    void enqueuePillResize(OFFICE_WIN_WIDTH, targetOfficeHeight, true);
+  }, [enqueuePillResize, pillState, targetOfficeHeight]);
+
+  // Native non-passive vertical->horizontal wheel scrolling on Multi-Room Quick Switcher strip
+  // with `deltaMode` normalization and edge boundary release.
+  useEffect(() => {
+    const el = roomTabsRef.current;
+    if (!el || pillState !== "pet" || liveRooms.length < 2) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      const maxScroll = el.scrollWidth - el.clientWidth;
+      if (maxScroll <= 1) return;
+
+      const delta =
+        e.deltaMode === 1
+          ? e.deltaY * 24
+          : e.deltaMode === 2
+            ? e.deltaY * el.clientWidth
+            : e.deltaY;
+      const prev = el.scrollLeft;
+      const next = Math.max(0, Math.min(maxScroll, prev + delta));
+      if (Math.abs(next - prev) > 0.5) {
+        el.scrollLeft = next;
+        e.preventDefault();
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, [liveRooms.length, pillState]);
+
+  // Periodic liveness/subagent polling: 12s in `"pet"` / `"office"`, 30s in `"capsule"`,
+  // paused in `"grafting"`.
   useEffect(() => {
     if (pillState === "grafting") return;
     const hasAnyRooms = officeRooms.length > 0;
-    if (pillState === "idle" && !hasAnyRooms) return;
-    const intervalMs = pillState === "expanded" ? 12_000 : 30_000;
+    if (pillState === "capsule" && !hasAnyRooms) return;
+    const intervalMs = pillState === "capsule" ? 30_000 : 12_000;
     const id = window.setInterval(() => {
       if (pillStateRef.current !== "grafting") {
         void refreshDashboard();
@@ -489,7 +781,7 @@ export function DynamicMicroPill() {
     };
   }, [officeRooms.length, pillState, refreshDashboard]);
 
-  // Sync default secondary action with active tool & proxy state
+  // Sync default secondary action in `"office"` dock with active tool & proxy state
   useEffect(() => {
     if (proxyRunning && (primaryActiveTool === "codex" || primaryActiveTool === "claude")) {
       setThirdActionMode("fold");
@@ -504,26 +796,47 @@ export function DynamicMicroPill() {
       targetTool: ToolKind,
       runOrResult: (() => Promise<HandoffResult>) | HandoffResult,
     ) => {
+      const prevState = pillStateRef.current;
       const seq = ++transitionSeqRef.current;
       jumpSeqRef.current += 1;
       expandingRef.current = false;
       clearTimers();
-      setIdleDrawerOpen(false);
-      pillStateRef.current = "grafting";
-      setPillState("grafting");
 
       const safeInitial = Number.isFinite(initialTokens) && initialTokens > 0 ? initialTokens : 0;
-      setGrafting({
+      const initialGraftingState: GraftingSession = {
         phase: "pruning",
         targetTool,
         displayTokens: safeInitial,
         forceKUnit: safeInitial >= 1_000,
         savedPercent: 0,
         confirmationText: "",
-      });
+      };
 
-      await enqueuePillResize(GRAFTING_WIN.width, GRAFTING_WIN.height, true);
-      if (transitionSeqRef.current !== seq) return;
+      if (prevState === "capsule") {
+        // Grow OS window from `188×48` -> `256×52` before mounting the wider grafting toast
+        // so the courier sprite and bottom border never clip during Tauri resize IPC.
+        expandingRef.current = true;
+        try {
+          await enqueuePillResize(GRAFTING_WIN.width, GRAFTING_WIN.height, true);
+        } finally {
+          if (transitionSeqRef.current === seq) {
+            expandingRef.current = false;
+          }
+        }
+        if (disposedRef.current || transitionSeqRef.current !== seq) return;
+        setIdleDrawerOpen(false);
+        pillStateRef.current = "grafting";
+        setPillState("grafting");
+        setGrafting(initialGraftingState);
+      } else {
+        setIdleDrawerOpen(false);
+        pillStateRef.current = "grafting";
+        setPillState("grafting");
+        setGrafting(initialGraftingState);
+
+        await enqueuePillResize(GRAFTING_WIN.width, GRAFTING_WIN.height, true);
+        if (disposedRef.current || transitionSeqRef.current !== seq) return;
+      }
 
       let result: HandoffResult;
       try {
@@ -541,7 +854,7 @@ export function DynamicMicroPill() {
         });
         schedule(() => {
           if (transitionSeqRef.current === seq) {
-            void collapseToIdle();
+            void returnToRestingMode();
           }
         }, 1_650);
         return;
@@ -606,65 +919,92 @@ export function DynamicMicroPill() {
 
       void refreshDashboard();
 
-      // Step 4: Return smoothly to compact Floating Office Bar
+      // Step 4: Return smoothly to user's resting mode (`"pet"` by default, or `"capsule"`)
       schedule(() => {
         if (transitionSeqRef.current === seq) {
-          void collapseToIdle();
+          void returnToRestingMode();
         }
       }, 2_450);
     },
-    [clearTimers, collapseToIdle, enqueuePillResize, refreshDashboard, schedule],
+    [clearTimers, enqueuePillResize, refreshDashboard, returnToRestingMode, schedule],
   );
 
   playGraftingRef.current = playGraftingSequence;
 
-  const handleHandoffAntigravity = useCallback(async () => {
-    if (localHandoffInFlightRef.current || pillStateRef.current === "grafting") return;
-    localHandoffInFlightRef.current = true;
-    try {
-      await playGraftingSequence(liveTokensRef.current, "antigravity", () =>
-        api.handoffAntigravity({
-          workspaceId: dashboard?.active_workspace_id ?? undefined,
-          topicId: dashboard?.active_topic_id ?? undefined,
-        }),
+  const handleHandoffAntigravity = useCallback(
+    async (roomOverride?: OfficeRoomView | null, initialTokensOverride?: number) => {
+      if (localHandoffInFlightRef.current || pillStateRef.current === "grafting") return;
+      localHandoffInFlightRef.current = true;
+      // Gate both IDs on one branch so we never mix `roomOverride.workspace_id` with
+      // `dashboard.active_topic_id` from a different workspace.
+      const useRoomOverride = Boolean(
+        roomOverride && roomOverride.workspace_id && !roomOverride.topic_archived,
       );
-    } finally {
-      releaseLocalHandoffGuard();
-    }
-  }, [
-    dashboard?.active_topic_id,
-    dashboard?.active_workspace_id,
-    playGraftingSequence,
-    releaseLocalHandoffGuard,
-  ]);
+      const targetWsId = useRoomOverride
+        ? roomOverride!.workspace_id!
+        : dashboard?.active_workspace_id ?? undefined;
+      const targetTopicId = useRoomOverride
+        ? roomOverride!.topic_id ?? undefined
+        : dashboard?.active_topic_id ?? undefined;
+      const startTokens =
+        typeof initialTokensOverride === "number" && initialTokensOverride > 0
+          ? initialTokensOverride
+          : liveTokensRef.current;
+
+      try {
+        await playGraftingSequence(startTokens, "antigravity", () =>
+          api.handoffAntigravity({
+            workspaceId: targetWsId,
+            topicId: targetTopicId,
+          }),
+        );
+      } finally {
+        releaseLocalHandoffGuard();
+      }
+    },
+    [
+      dashboard?.active_topic_id,
+      dashboard?.active_workspace_id,
+      playGraftingSequence,
+      releaseLocalHandoffGuard,
+    ],
+  );
 
   const handleShowMainWindow = useCallback(async () => {
     if (localHandoffInFlightRef.current || pillStateRef.current === "grafting") return;
+    const originState = pillStateRef.current;
     const seq = ++jumpSeqRef.current;
     const isStillCurrent = () =>
       !disposedRef.current &&
       jumpSeqRef.current === seq &&
       !localHandoffInFlightRef.current &&
-      pillStateRef.current === "expanded";
+      pillStateRef.current === originState;
     try {
       await api.showMainWindow();
     } catch {
       // Ignore transient focus errors
     }
-    if (isStillCurrent() && isTauriRuntime()) {
-      await collapseToIdle();
+    // Keep Desktop Pet alive; only collapse full `"office"` panel back to `"pet"` in Tauri.
+    if (originState === "office" && isStillCurrent() && isTauriRuntime()) {
+      await returnToPet({ persist: false });
     }
-  }, [collapseToIdle]);
+  }, [returnToPet]);
 
   const handleJumpToRoom = useCallback(
     async (room: OfficeRoomView) => {
       if (localHandoffInFlightRef.current || pillStateRef.current === "grafting") return;
+      const originState = pillStateRef.current;
+      if (originState !== "pet" && originState !== "office") return;
+      // Sync Desktop Pet immediately to the jumped room (clearing stale manual preview tabs).
+      setSelectedPetRoomKey(
+        room.liveness !== "idle" && !room.is_focused ? room.room_key : null,
+      );
       const seq = ++jumpSeqRef.current;
       const isStillCurrent = () =>
         !disposedRef.current &&
         jumpSeqRef.current === seq &&
         !localHandoffInFlightRef.current &&
-        pillStateRef.current === "expanded";
+        pillStateRef.current === originState;
       const currentDash = dashboardRef.current;
 
       try {
@@ -685,10 +1025,10 @@ export function DynamicMicroPill() {
           }
         }
         await api.showMainWindow();
-        if (!isStillCurrent()) return;
         void refreshDashboard();
-        if (isTauriRuntime()) {
-          await collapseToIdle();
+        // Desktop Pet stays visible; full `"office"` collapses smoothly back to `"pet"` in Tauri.
+        if (originState === "office" && isStillCurrent() && isTauriRuntime()) {
+          await returnToPet({ persist: false });
         }
       } catch {
         if (!isStillCurrent()) return;
@@ -698,40 +1038,53 @@ export function DynamicMicroPill() {
         } catch {
           // ignore
         }
-        if (isStillCurrent() && isTauriRuntime()) {
-          await collapseToIdle();
+        if (originState === "office" && isStillCurrent() && isTauriRuntime()) {
+          await returnToPet({ persist: false });
         }
       }
     },
-    [collapseToIdle, refreshDashboard],
+    [refreshDashboard, returnToPet],
   );
+
+  const handleManualFold = useCallback(async () => {
+    if (
+      !proxyRunning ||
+      manualFoldInFlightRef.current ||
+      localHandoffInFlightRef.current ||
+      pillStateRef.current === "grafting"
+    ) {
+      return;
+    }
+    const originState = pillStateRef.current;
+    manualFoldInFlightRef.current = true;
+    const seq = ++jumpSeqRef.current;
+    const isStillCurrent = () =>
+      !disposedRef.current &&
+      jumpSeqRef.current === seq &&
+      !localHandoffInFlightRef.current &&
+      pillStateRef.current === originState;
+    try {
+      await api.triggerManualFold();
+      if (!disposedRef.current) {
+        setManualFoldArmed(true);
+      }
+    } catch {
+      // ignore
+    } finally {
+      manualFoldInFlightRef.current = false;
+    }
+    // Keep `"pet"` open & live; collapse full `"office"` back to `"pet"` after arming fold.
+    if (originState === "office" && isStillCurrent()) {
+      await returnToPet({ persist: false });
+    }
+  }, [proxyRunning, returnToPet]);
 
   const handleSecondaryAction = useCallback(
     async (explicitMode?: "codex" | "fold") => {
       if (localHandoffInFlightRef.current || pillStateRef.current === "grafting") return;
       const mode = explicitMode ?? thirdActionMode;
       if (mode === "fold") {
-        if (!proxyRunning || manualFoldInFlightRef.current) return;
-        manualFoldInFlightRef.current = true;
-        const seq = ++jumpSeqRef.current;
-        const isStillCurrent = () =>
-          !disposedRef.current &&
-          jumpSeqRef.current === seq &&
-          !localHandoffInFlightRef.current &&
-          pillStateRef.current === "expanded";
-        try {
-          await api.triggerManualFold();
-          if (!disposedRef.current) {
-            setManualFoldArmed(true);
-          }
-        } catch {
-          // ignore
-        } finally {
-          manualFoldInFlightRef.current = false;
-        }
-        if (isStillCurrent()) {
-          await collapseToIdle();
-        }
+        await handleManualFold();
         return;
       }
 
@@ -748,17 +1101,16 @@ export function DynamicMicroPill() {
       }
     },
     [
-      collapseToIdle,
       dashboard?.active_topic_id,
       dashboard?.active_workspace_id,
+      handleManualFold,
       playGraftingSequence,
-      proxyRunning,
       releaseLocalHandoffGuard,
       thirdActionMode,
     ],
   );
 
-  // Initial hydrate + proxy manual-fold hydration + window size sync + Tauri event subscriptions
+  // Initial hydrate + proxy manual-fold hydration + initial window size sync + Tauri event subscriptions
   useEffect(() => {
     disposedRef.current = false;
     void refreshDashboard();
@@ -766,7 +1118,12 @@ export function DynamicMicroPill() {
       .getProxyStatus()
       .then((ps) => setManualFoldArmed(ps.manual_fold_pending))
       .catch(() => {});
-    void enqueuePillResize(IDLE_WIN.width, IDLE_WIN.height, true);
+
+    if (restingModeRef.current === "capsule") {
+      void enqueuePillResize(CAPSULE_WIN.width, CAPSULE_WIN.height, true);
+    } else {
+      void enqueuePillResize(PET_WIN_WIDTH, targetPetHeightRef.current, true);
+    }
 
     let disposed = false;
     const unlisteners: Array<() => void> = [];
@@ -1030,74 +1387,167 @@ export function DynamicMicroPill() {
     };
   }, [clearTimers, enqueuePillResize, refreshDashboard]);
 
-  // Clear any dangling Idle drag ref if pointer is released outside window or window blurs,
-  // and cancel any in-flight Tauri expansion if focus is lost mid-resize.
+  // Clear dangling pointer drag refs in `"pet"` / `"capsule"` modes.
+  // CRITICAL: `window.blur` in `"pet"` NEVER collapses `"pet"`! It only cancels an
+  // in-flight `"pet"` -> `"office"` expansion if focus is lost mid-resize in Tauri.
   useEffect(() => {
-    if (pillState !== "idle") {
-      pointerStartRef.current = null;
+    if (pillState !== "pet" && pillState !== "capsule") {
+      petPointerStartRef.current = null;
+      capsulePointerStartRef.current = null;
       return;
     }
-    const clearPointer = () => {
-      pointerStartRef.current = null;
+    const clearPointers = () => {
+      petPointerStartRef.current = null;
+      capsulePointerStartRef.current = null;
     };
-    const onIdleBlur = () => {
-      pointerStartRef.current = null;
+    const onRestingBlur = () => {
+      petPointerStartRef.current = null;
+      capsulePointerStartRef.current = null;
       if (
-        (expandingRef.current || pillStateRef.current === "expanded") &&
+        pillStateRef.current === "pet" &&
+        expandingRef.current &&
         isTauriRuntime() &&
-        !localHandoffInFlightRef.current &&
-        pillStateRef.current !== "grafting"
+        !localHandoffInFlightRef.current
       ) {
-        void collapseToIdle();
+        void returnToPet({ persist: false });
       }
     };
-    window.addEventListener("pointerup", clearPointer);
-    window.addEventListener("pointercancel", clearPointer);
-    window.addEventListener("blur", onIdleBlur);
+    window.addEventListener("pointerup", clearPointers);
+    window.addEventListener("pointercancel", clearPointers);
+    window.addEventListener("blur", onRestingBlur);
     return () => {
-      window.removeEventListener("pointerup", clearPointer);
-      window.removeEventListener("pointercancel", clearPointer);
-      window.removeEventListener("blur", onIdleBlur);
+      window.removeEventListener("pointerup", clearPointers);
+      window.removeEventListener("pointercancel", clearPointers);
+      window.removeEventListener("blur", onRestingBlur);
     };
-  }, [collapseToIdle, pillState]);
+  }, [pillState, returnToPet]);
 
-  // Collapse office on outside blur (Tauri runtime) and Escape / G keyboard navigation
+  // Collapse full `"office"` -> `"pet"` (NEVER `"capsule"`) on outside blur (Tauri) or Escape,
+  // and support `G` shortcut to focus Main Window.
   useEffect(() => {
-    if (pillState !== "expanded") return;
+    if (pillState !== "office") return;
     if (isTauriRuntime() && !document.hasFocus() && !localHandoffInFlightRef.current) {
-      void collapseToIdle();
+      void returnToPet({ persist: false });
       return;
     }
 
-    const onBlur = () => {
-      if (localHandoffInFlightRef.current || pillStateRef.current !== "expanded") return;
+    const onOfficeBlur = () => {
+      if (localHandoffInFlightRef.current || pillStateRef.current !== "office") return;
       if (isTauriRuntime()) {
-        void collapseToIdle();
+        void returnToPet({ persist: false });
       }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        void collapseToIdle();
+        void returnToPet({ persist: false });
       } else if ((e.key === "g" || e.key === "G") && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         void handleShowMainWindow();
       }
     };
 
-    window.addEventListener("blur", onBlur);
+    window.addEventListener("blur", onOfficeBlur);
     window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("blur", onOfficeBlur);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [collapseToIdle, handleShowMainWindow, pillState]);
+  }, [handleShowMainWindow, pillState, returnToPet]);
 
-  // Pointer drag vs click disambiguation on Compact Floating Office Bar
-  const handleIdlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+  // =========================================================================
+  // Pointer Drag vs Click Disambiguation — Mode `"pet"` (Roof Bar & Stage)
+  // =========================================================================
+
+  const triggerPetStageJump = useCallback(() => {
+    if (activePetRoom) {
+      void handleJumpToRoom(activePetRoom);
+    } else {
+      void handleShowMainWindow();
+    }
+  }, [activePetRoom, handleJumpToRoom, handleShowMainWindow]);
+
+  const handlePetPointerDown = (
+    e: React.PointerEvent<HTMLElement>,
+    action: "drag-only" | "jump",
+  ) => {
     if (e.button !== 0) return;
-    pointerStartRef.current = {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, a, input, [data-no-drag='true']")) {
+      return;
+    }
+    petPointerStartRef.current = {
+      pointerId: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      dragged: false,
+      action,
+    };
+  };
+
+  const handlePetPointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const start = petPointerStartRef.current;
+    if (!start || start.pointerId !== e.pointerId) return;
+    if ((e.buttons & 1) === 0) {
+      petPointerStartRef.current = null;
+      return;
+    }
+    if (start.dragged) return;
+    if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 3) {
+      start.dragged = true;
+      petPointerStartRef.current = null;
+      suppressPetClickUntilRef.current = Date.now() + 260;
+      void api.startWindowDragging();
+    }
+  };
+
+  const handlePetPointerLeave = (e: React.PointerEvent<HTMLElement>) => {
+    const start = petPointerStartRef.current;
+    if (!start || start.pointerId !== e.pointerId) return;
+    petPointerStartRef.current = null;
+    if (
+      (e.buttons & 1) === 1 &&
+      !start.dragged &&
+      Math.hypot(e.clientX - start.x, e.clientY - start.y) > 3
+    ) {
+      start.dragged = true;
+      suppressPetClickUntilRef.current = Date.now() + 260;
+      void api.startWindowDragging();
+    }
+  };
+
+  const handlePetPointerUp = (e: React.PointerEvent<HTMLElement>) => {
+    const start = petPointerStartRef.current;
+    if (!start || start.pointerId !== e.pointerId) return;
+    petPointerStartRef.current = null;
+    if (e.button === 0 && !start.dragged && start.action === "jump") {
+      triggerPetStageJump();
+    }
+  };
+
+  const handlePetStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    // Support keyboard/VoiceOver AXPress & programmatic `.click()` (`detail === 0`)
+    // without duplicating mouse clicks or firing after a drag.
+    if (e.detail === 0 && Date.now() >= suppressPetClickUntilRef.current) {
+      triggerPetStageJump();
+    }
+  };
+
+  const handlePetStageKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      triggerPetStageJump();
+    }
+  };
+
+  // =========================================================================
+  // Pointer Drag vs Click Disambiguation — Mode `"capsule"` (188×48)
+  // =========================================================================
+
+  const handleCapsulePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return;
+    capsulePointerStartRef.current = {
       pointerId: e.pointerId,
       x: e.clientX,
       y: e.clientY,
@@ -1105,27 +1555,25 @@ export function DynamicMicroPill() {
     };
   };
 
-  const handleIdlePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
-    const start = pointerStartRef.current;
+  const handleCapsulePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const start = capsulePointerStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
     if ((e.buttons & 1) === 0) {
-      pointerStartRef.current = null;
+      capsulePointerStartRef.current = null;
       return;
     }
     if (start.dragged) return;
-    const dx = e.clientX - start.x;
-    const dy = e.clientY - start.y;
-    if (Math.hypot(dx, dy) > 3) {
+    if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 3) {
       start.dragged = true;
-      pointerStartRef.current = null;
+      capsulePointerStartRef.current = null;
       void api.startWindowDragging();
     }
   };
 
-  const handleIdlePointerLeave = (e: React.PointerEvent<HTMLButtonElement>) => {
-    const start = pointerStartRef.current;
+  const handleCapsulePointerLeave = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const start = capsulePointerStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
-    pointerStartRef.current = null;
+    capsulePointerStartRef.current = null;
     if (
       (e.buttons & 1) === 1 &&
       !start.dragged &&
@@ -1136,20 +1584,20 @@ export function DynamicMicroPill() {
     }
   };
 
-  const handleIdlePointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
-    const start = pointerStartRef.current;
+  const handleCapsulePointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const start = capsulePointerStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
-    pointerStartRef.current = null;
+    capsulePointerStartRef.current = null;
     if (e.button === 0 && !start.dragged) {
-      void expandToOffice();
+      void restorePetFromCapsule();
     }
   };
 
-  const handleIdleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+  const handleCapsuleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     // Support native keyboard activation (Enter/Space), VoiceOver AXPress, Switch Control,
     // and programmatic `.click()` (`detail === 0`) without duplicating mouse pointer clicks.
     if (e.detail === 0) {
-      void expandToOffice();
+      void restorePetFromCapsule();
     }
   };
 
@@ -1159,27 +1607,34 @@ export function DynamicMicroPill() {
   const isBrowser = !isTauriRuntime();
   const foldDisabled = thirdActionMode === "fold" && !proxyRunning;
 
-  // Compact Bar Line 1 text
+  // Compact Capsule Line 1 text
   const compactHeadline = isBloated
     ? `需无损换窗 · ${bloatedPct}%`
     : liveRoomCount === 1
       ? liveRooms[0].topic_title || "1 话题进行中"
       : liveRoomCount > 1
         ? `${liveRoomCount} 话题进行中`
-        : "办公室待命中";
+        : "桌宠待命中";
+
+  const cardBorderRadius =
+    pillState === "pet" ? 18 : pillState === "office" ? 16 : 999;
+
+  const isAmberRim =
+    (pillState === "capsule" && isBloated) ||
+    (pillState === "pet" && activePetTelemetry.bloated);
 
   return (
     <MotionConfig reducedMotion="user">
       <div
-        data-tauri-drag-region={pillState === "idle" ? "deep" : undefined}
+        data-tauri-drag-region={pillState === "capsule" ? "deep" : undefined}
         className={
           isBrowser
             ? "flex h-full w-full items-start justify-end bg-[#ECECEE] p-5 dark:bg-[#0D0D0F]"
             : "flex h-full w-full items-start justify-end bg-transparent p-[4px]"
         }
         onClick={(e) => {
-          if (isBrowser && pillState === "expanded" && e.target === e.currentTarget) {
-            void collapseToIdle();
+          if (isBrowser && pillState === "office" && e.target === e.currentTarget) {
+            void returnToPet({ persist: false });
           }
         }}
       >
@@ -1192,35 +1647,663 @@ export function DynamicMicroPill() {
               : { scale: 1 }
           }
           style={{
-            borderRadius: pillState === "expanded" ? 16 : 999,
+            borderRadius: cardBorderRadius,
           }}
-          className={`relative overflow-hidden border bg-white/[0.92] text-[#111113] shadow-[0_4px_18px_rgba(15,23,42,0.11)] backdrop-blur-2xl dark:bg-[#16171C]/[0.94] dark:text-[#F5F5F7] dark:shadow-[0_6px_22px_rgba(0,0,0,0.52)] ${
-            isBloated && pillState === "idle"
+          className={`relative overflow-hidden border text-[#111113] backdrop-blur-2xl dark:text-[#F5F5F7] ${
+            pillState === "pet"
+              ? "office-pet-card"
+              : "bg-white/[0.92] shadow-[0_4px_18px_rgba(15,23,42,0.11)] dark:bg-[#16171C]/[0.94] dark:shadow-[0_6px_22px_rgba(0,0,0,0.52)]"
+          } ${
+            isAmberRim
               ? "border-amber-500/55 dark:border-amber-400/50"
               : "border-black/[0.11] dark:border-white/[0.14]"
           }`}
         >
           <AnimatePresence mode="popLayout" initial={false}>
             {/* ============================================================== */}
-            {/* STATE 1 — COMPACT FLOATING OFFICE BAR (188×48 win, 178×38 pill)*/}
+            {/* MODE 1 — DEFAULT DESKTOP PET OFFICE (`280 × 188..232` win)     */}
             {/* ============================================================== */}
-            {pillState === "idle" && (
+            {pillState === "pet" && (
+              <motion.div
+                key="pet"
+                data-pill-state="pet"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.14 }}
+                style={{ height: targetPetHeight - 10 }}
+                className="flex w-[270px] flex-col"
+              >
+                {/* Top Draggable Roof Bar (~27px) */}
+                <div
+                  data-pet-drag-handle="roof"
+                  onPointerDown={(e) => handlePetPointerDown(e, "drag-only")}
+                  onPointerMove={handlePetPointerMove}
+                  onPointerLeave={handlePetPointerLeave}
+                  onPointerUp={handlePetPointerUp}
+                  onPointerCancel={() => {
+                    petPointerStartRef.current = null;
+                  }}
+                  title="拖拽移动桌宠办公室"
+                  className="flex h-[27px] shrink-0 cursor-grab items-center justify-between gap-1.5 border-b border-black/[0.075] px-2.5 active:cursor-grabbing dark:border-white/[0.09]"
+                >
+                  <div className="flex min-w-0 items-center gap-1.5 select-none">
+                    <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+                      {runningRoomCount > 0 && (
+                        <span className="office-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                      )}
+                      <span
+                        className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
+                          runningRoomCount > 0
+                            ? "bg-emerald-500"
+                            : liveRoomCount > 0
+                              ? "bg-sky-500"
+                              : "bg-neutral-400"
+                        }`}
+                      />
+                    </span>
+
+                    <div className="flex min-w-0 items-center gap-1 truncate font-mono text-[9.5px] font-medium tabular-nums text-neutral-700 dark:text-neutral-200">
+                      {liveRoomCount > 0 ? (
+                        <>
+                          <span className="shrink-0">
+                            {liveRoomCount} 话题 · {liveMainCount} AI
+                          </span>
+                          {liveSubagentCount > 0 && (
+                            <span className="shrink-0 rounded bg-emerald-500/12 px-1 py-[0.5px] text-[8.5px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
+                              +{liveSubagentCount} 子
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="font-sans text-[10px] font-medium text-neutral-600 dark:text-neutral-300">
+                          桌宠待命中
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Unobtrusive 1.25px Roof Action Controls */}
+                  <div
+                    data-tauri-drag-region="false"
+                    data-no-drag="true"
+                    className="flex shrink-0 items-center gap-0.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void expandToOffice()}
+                      aria-label="展开全览"
+                      title="展开全览"
+                      className="flex h-[20px] w-[20px] cursor-pointer items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-400 dark:hover:bg-white/[0.09] dark:hover:text-neutral-100"
+                    >
+                      <Maximize2 className="h-[11.5px] w-[11.5px]" strokeWidth={1.25} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleShowMainWindow()}
+                      aria-label="打开主窗"
+                      title="打开主窗"
+                      className="flex h-[20px] w-[20px] cursor-pointer items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-400 dark:hover:bg-white/[0.09] dark:hover:text-neutral-100"
+                    >
+                      <PanelRightOpen className="h-[12px] w-[12px]" strokeWidth={1.25} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void minimizeToCapsule({ persist: true })}
+                      aria-label="缩小为胶囊"
+                      title="缩小为胶囊"
+                      className="flex h-[20px] w-[20px] cursor-pointer items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-400 dark:hover:bg-white/[0.09] dark:hover:text-neutral-100"
+                    >
+                      <Minimize2 className="h-[11.5px] w-[11.5px]" strokeWidth={1.25} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Multi-Room Quick Switcher Strip (when >= 2 live rooms, wheel-scrollable) */}
+                {liveRooms.length >= 2 && (
+                  <div
+                    ref={roomTabsRef}
+                    data-tauri-drag-region="false"
+                    data-no-drag="true"
+                    role="tablist"
+                    aria-label="活跃话题切换"
+                    className="graft-scroll-rail flex h-[26px] shrink-0 items-center gap-1 overflow-x-auto px-2 py-[3px]"
+                  >
+                    {liveRooms.map((room) => {
+                      const displaySessions = getRoomDisplaySessions(room);
+                      const isSelected = activePetRoom?.room_key === room.room_key;
+                      const roomBloated = displaySessions.some(
+                        (sv) =>
+                          sv.session.is_active &&
+                          (sv.liveness ?? room.liveness) !== "idle" &&
+                          isSessionBloated(sv, bloatThreshold),
+                      );
+                      const countTag =
+                        displaySessions.length >= 2
+                          ? `圆桌 ${displaySessions.length}`
+                          : `${displaySessions.length} AI`;
+
+                      return (
+                        <button
+                          key={room.room_key}
+                          type="button"
+                          role="tab"
+                          aria-selected={isSelected}
+                          onClick={() =>
+                            setSelectedPetRoomKey(
+                              room.room_key === focusedLiveRoom?.room_key
+                                ? null
+                                : room.room_key,
+                            )
+                          }
+                          title={`${room.workspace_name} · ${room.topic_title}`}
+                          className={`flex h-[18px] max-w-[94px] shrink-0 cursor-pointer items-center gap-[3px] rounded-full px-1.5 text-[8.5px] font-medium transition-all focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
+                            isSelected
+                              ? roomBloated
+                                ? "bg-amber-500/14 text-amber-800 ring-1 ring-amber-500/50 dark:bg-amber-400/18 dark:text-amber-200 dark:ring-amber-400/50"
+                                : "bg-indigo-500/12 text-indigo-800 ring-1 ring-indigo-500/45 dark:bg-indigo-400/18 dark:text-indigo-200 dark:ring-indigo-400/50"
+                              : "border border-black/[0.07] bg-black/[0.025] text-neutral-600 hover:bg-black/[0.055] hover:text-neutral-900 dark:border-white/[0.09] dark:bg-white/[0.04] dark:text-neutral-300 dark:hover:bg-white/[0.08] dark:hover:text-neutral-100"
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                              roomBloated
+                                ? "bg-amber-500 dark:bg-amber-400"
+                                : room.liveness === "running"
+                                  ? "bg-emerald-500 dark:bg-emerald-400"
+                                  : "bg-sky-500 dark:bg-sky-400"
+                            }`}
+                          />
+                          <span className="shrink-0 font-mono text-[8.5px] font-semibold tabular-nums opacity-85">
+                            {countTag}
+                          </span>
+                          <span className="opacity-40">·</span>
+                          <span className="truncate">{room.topic_title}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Living Animated Diorama Centerpiece (click to focus topic in Main Window; drag >3px to move) */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  data-pet-stage="true"
+                  onPointerDown={(e) => handlePetPointerDown(e, "jump")}
+                  onPointerMove={handlePetPointerMove}
+                  onPointerLeave={handlePetPointerLeave}
+                  onPointerUp={handlePetPointerUp}
+                  onPointerCancel={() => {
+                    petPointerStartRef.current = null;
+                  }}
+                  onClick={handlePetStageClick}
+                  onKeyDown={handlePetStageKeyDown}
+                  title={
+                    activePetRoom
+                      ? `${activePetRoom.workspace_name} · ${activePetRoom.topic_title}\n点击在主窗定位该话题 · 拖拽移动桌宠`
+                      : "点击打开主窗 · 拖拽移动桌宠"
+                  }
+                  className="flex min-h-0 flex-1 cursor-pointer flex-col px-2 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500/55"
+                >
+                  {activePetRoom ? (
+                    <OfficeRoomStage
+                      room={activePetRoom}
+                      bloatThreshold={bloatThreshold}
+                      variant="pet"
+                    />
+                  ) : (
+                    <EmptyOfficeScene compact />
+                  )}
+                </div>
+
+                {/* Slim Bottom Bar (~34px): Room Title + Context Gauge + Lossless Handoff & Fold */}
+                <div
+                  data-tauri-drag-region="false"
+                  data-no-drag="true"
+                  className="flex h-[34px] shrink-0 items-center justify-between gap-1.5 overflow-hidden border-t border-black/[0.075] bg-white/55 px-2 dark:border-white/[0.09] dark:bg-[#121318]/65"
+                >
+                  {/* Left: Clickable Room Short Title + Live Context Gauge */}
+                  <button
+                    type="button"
+                    onClick={triggerPetStageJump}
+                    title={
+                      activePetRoom
+                        ? `${activePetRoom.workspace_name} · ${activePetRoom.topic_title}（点击定位主窗）`
+                        : "点击打开主窗"
+                    }
+                    className="group flex min-w-0 flex-1 cursor-pointer flex-col justify-center gap-[1px] rounded px-0.5 text-left transition-colors hover:bg-black/[0.04] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:hover:bg-white/[0.05]"
+                  >
+                    <span className="truncate text-[10px] font-semibold leading-[12px] tracking-tight text-neutral-900 group-hover:text-indigo-700 dark:text-neutral-100 dark:group-hover:text-indigo-300">
+                      {activePetRoom ? activePetRoom.topic_title : "等待 AI 会话"}
+                    </span>
+                    <div className="flex items-center gap-1 font-mono text-[8.5px] leading-[12px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                      <span className="shrink-0 font-medium leading-none text-neutral-700 dark:text-neutral-300">
+                        <NumberFlow
+                          value={petParts.value}
+                          suffix={petParts.suffix}
+                          format={{
+                            minimumFractionDigits: petParts.fractionDigits,
+                            maximumFractionDigits: petParts.fractionDigits,
+                          }}
+                        />
+                      </span>
+                      {activePetRoom && (
+                        <>
+                          <span className="opacity-40">·</span>
+                          {activePetTelemetry.bloated ? (
+                            <span className="office-bloat-pulse inline-flex items-center rounded bg-amber-500/15 px-1 leading-[12px] font-semibold text-amber-700 dark:bg-amber-400/18 dark:text-amber-300">
+                              需换窗 {activePetTelemetry.pct}%
+                            </span>
+                          ) : (
+                            <span>{activePetTelemetry.pct}%</span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </button>
+
+                  {/* Right: 1-Click Lossless New Window + Optional Compact Fold Button */}
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleHandoffAntigravity(
+                          activePetRoom,
+                          activePetTelemetry.tokens,
+                        )
+                      }
+                      title="编译确定性简报并无损开新窗"
+                      className={`flex h-[22px] cursor-pointer items-center gap-0.5 rounded-md px-2 text-[10px] font-semibold transition-all active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
+                        activePetTelemetry.bloated
+                          ? "bg-amber-600 text-white shadow-xs hover:bg-amber-700 dark:bg-amber-500 dark:text-neutral-950 dark:hover:bg-amber-400"
+                          : "bg-neutral-900 text-white shadow-xs hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-white"
+                      }`}
+                    >
+                      <ArrowUpRight className="h-[11px] w-[11px] shrink-0" strokeWidth={1.25} />
+                      <span>无损新窗</span>
+                    </button>
+
+                    {proxyRunning && hasLiveCodexOrClaude && (
+                      <button
+                        type="button"
+                        onClick={() => void handleManualFold()}
+                        aria-label={manualFoldArmed ? "已预约手动折叠" : "手动折叠"}
+                        title={
+                          manualFoldArmed
+                            ? "已预约：下一次代理请求立即执行锯齿折叠"
+                            : "下一次 Codex/Claude 代理请求立即执行锯齿折叠"
+                        }
+                        className={`flex h-[22px] cursor-pointer items-center justify-center rounded-md border px-1.5 text-[10px] font-semibold transition-colors active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
+                          manualFoldArmed
+                            ? "border-emerald-500/40 bg-emerald-500/14 text-emerald-700 dark:border-emerald-400/40 dark:bg-emerald-400/16 dark:text-emerald-300"
+                            : "border-black/[0.11] bg-white/85 text-neutral-700 hover:bg-black/[0.06] hover:text-neutral-950 dark:border-white/[0.14] dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:bg-white/[0.12]"
+                        }`}
+                      >
+                        {manualFoldArmed ? "待折" : "折"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </motion.div>
+            )}
+
+            {/* ============================================================== */}
+            {/* MODE 2 — EXPANDED FULL MULTI-ROOM OFFICE (`352 × 300..396`)    */}
+            {/* ============================================================== */}
+            {pillState === "office" && (
+              <motion.div
+                key="office"
+                data-pill-state="office"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.14 }}
+                style={{ height: targetOfficeHeight - 10 }}
+                className="flex w-[342px] flex-col"
+              >
+                {/* Office Header (deep drag region on background, interactive controls excluded) */}
+                <div
+                  data-tauri-drag-region="deep"
+                  className="flex shrink-0 items-center justify-between gap-2 border-b border-black/[0.08] px-3 py-2 dark:border-white/[0.1]"
+                >
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+                        {runningRoomCount > 0 && (
+                          <span className="office-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                        )}
+                        <span
+                          className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
+                            runningRoomCount > 0
+                              ? "bg-emerald-500"
+                              : liveRoomCount > 0
+                                ? "bg-sky-500"
+                                : "bg-neutral-400"
+                          }`}
+                        />
+                      </span>
+                      <span className="text-[12px] font-semibold tracking-tight text-neutral-900 dark:text-neutral-50">
+                        悬浮办公室
+                      </span>
+                      {isBloated && (
+                        <span className="rounded-full border border-amber-500/35 bg-amber-500/12 px-1.5 py-[0.5px] font-mono text-[9px] font-semibold tabular-nums text-amber-700 dark:border-amber-400/35 dark:text-amber-300">
+                          {bloatedPct}%
+                        </span>
+                      )}
+                    </div>
+                    <div className="truncate font-mono text-[9.5px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                      {liveRoomCount} 话题 · {liveMainCount} AI · {liveSubagentCount} 子Agent
+                    </div>
+                  </div>
+
+                  <div
+                    data-tauri-drag-region="false"
+                    className="flex shrink-0 items-center gap-1"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void returnToPet({ persist: true })}
+                      title="回到桌宠 (Esc)"
+                      className="flex cursor-pointer items-center gap-1 rounded-md border border-black/[0.09] bg-black/[0.03] px-1.5 py-1 text-[10px] font-medium text-neutral-700 transition-colors hover:bg-black/[0.07] hover:text-neutral-950 active:scale-[0.97] dark:border-white/[0.12] dark:bg-white/[0.06] dark:text-neutral-100 dark:hover:bg-white/[0.12] dark:hover:text-white"
+                    >
+                      <PictureInPicture2 className="h-3 w-3 opacity-80" strokeWidth={1.35} />
+                      <span>回到桌宠</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleShowMainWindow()}
+                      title="打开主窗 (G)"
+                      className="flex cursor-pointer items-center gap-1 rounded-md border border-black/[0.09] bg-black/[0.03] px-1.5 py-1 text-[10px] font-medium text-neutral-700 transition-colors hover:bg-black/[0.07] hover:text-neutral-950 active:scale-[0.97] dark:border-white/[0.12] dark:bg-white/[0.06] dark:text-neutral-100 dark:hover:bg-white/[0.12] dark:hover:text-white"
+                    >
+                      <PanelRightOpen className="h-3 w-3 opacity-80" strokeWidth={1.35} />
+                      <span>打开主窗</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void minimizeToCapsule({ persist: true })}
+                      aria-label="缩小为胶囊"
+                      title="缩小为胶囊"
+                      className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/[0.09] dark:hover:text-neutral-100"
+                    >
+                      <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.35} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Mouse-Wheel Scrollable Cartoon Office Floor */}
+                <div className="graft-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain px-2.5 py-2">
+                  {liveRooms.length === 0 ? (
+                    <EmptyOfficeScene />
+                  ) : (
+                    liveRooms.map((room) => {
+                      const displaySessions = getRoomDisplaySessions(room);
+                      const isShared = displaySessions.length >= 2;
+                      const goalText = room.goal_summary?.trim() || null;
+                      const workText = room.active_work_summary?.trim() || null;
+                      const showDistinctWork = Boolean(workText && workText !== goalText);
+                      const roomTooltip = [
+                        `${room.workspace_name} · ${room.topic_title}`,
+                        goalText ? `目标: ${goalText}` : null,
+                        workText ? `当前: ${workText}` : null,
+                        "点击在主窗中定位该话题",
+                      ]
+                        .filter(Boolean)
+                        .join("\n");
+
+                      return (
+                        <section
+                          key={room.room_key}
+                          className={`flex flex-col gap-1.5 rounded-xl border p-2 transition-colors ${
+                            room.is_focused
+                              ? "border-indigo-500/35 bg-indigo-500/[0.035] dark:border-indigo-400/35 dark:bg-indigo-400/[0.05]"
+                              : "border-black/[0.08] bg-black/[0.015] dark:border-white/[0.1] dark:bg-white/[0.025]"
+                          }`}
+                        >
+                          {/* Clickable Room Header -> Jump Main Window to (workspace_id, topic_id) */}
+                          <button
+                            type="button"
+                            onClick={() => void handleJumpToRoom(room)}
+                            title={roomTooltip}
+                            className="group flex w-full cursor-pointer flex-col gap-1 rounded-md px-0.5 py-0.5 text-left transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                          >
+                            <div className="flex w-full items-center justify-between gap-1.5">
+                              <span className="max-w-[118px] truncate rounded bg-black/[0.055] px-1.5 py-[0.5px] font-mono text-[9px] font-medium text-neutral-600 dark:bg-white/[0.08] dark:text-neutral-300">
+                                {room.workspace_name}
+                              </span>
+
+                              <div className="flex shrink-0 items-center gap-1">
+                                {isShared ? (
+                                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/12 px-1.5 py-[1px] font-mono text-[9px] font-semibold tabular-nums text-amber-800 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-200">
+                                    <Users className="h-2.5 w-2.5" strokeWidth={1.7} />
+                                    <span>圆桌讨论 · {displaySessions.length} AI</span>
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`inline-flex items-center gap-1 rounded-full px-1.5 py-[1px] font-mono text-[9px] font-medium ${
+                                      room.liveness === "running"
+                                        ? "bg-emerald-500/12 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
+                                        : "bg-sky-500/12 text-sky-700 dark:bg-sky-400/15 dark:text-sky-300"
+                                    }`}
+                                  >
+                                    <span
+                                      className={`h-1.5 w-1.5 rounded-full ${
+                                        room.liveness === "running"
+                                          ? "bg-emerald-500"
+                                          : "bg-sky-500"
+                                      }`}
+                                    />
+                                    <span>{livenessLabel(room.liveness)}</span>
+                                  </span>
+                                )}
+
+                                {room.is_focused && (
+                                  <span className="rounded-full bg-indigo-600 px-1.5 py-[1px] text-[8.5px] font-semibold text-white dark:bg-indigo-500">
+                                    当前聚焦
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="truncate text-[11.5px] font-semibold tracking-tight text-neutral-900 group-hover:text-indigo-700 dark:text-neutral-50 dark:group-hover:text-indigo-300">
+                              {room.topic_title}
+                            </div>
+                          </button>
+
+                          {/* Goal / Current Work Strip */}
+                          {(goalText || workText) && (
+                            <div
+                              title={[
+                                goalText ? `目标: ${goalText}` : null,
+                                workText ? `当前: ${workText}` : null,
+                              ]
+                                .filter(Boolean)
+                                .join("\n")}
+                              className="flex flex-col gap-0.5 rounded-md bg-black/[0.03] px-2 py-1 text-[10px] leading-tight dark:bg-white/[0.04]"
+                            >
+                              {goalText ? (
+                                <div className="truncate text-neutral-700 dark:text-neutral-200">
+                                  <span className="mr-1 font-semibold text-indigo-700 dark:text-indigo-300">
+                                    目标:
+                                  </span>
+                                  <span>{goalText}</span>
+                                </div>
+                              ) : (
+                                <div className="truncate text-neutral-700 dark:text-neutral-200">
+                                  <span className="mr-1 font-semibold text-emerald-700 dark:text-emerald-300">
+                                    当前:
+                                  </span>
+                                  <span>{workText}</span>
+                                </div>
+                              )}
+                              {goalText && showDistinctWork && (
+                                <div className="truncate text-[9.5px] text-neutral-500 dark:text-neutral-400">
+                                  <span className="mr-1 font-medium text-emerald-700 dark:text-emerald-300">
+                                    当前:
+                                  </span>
+                                  <span>{workText}</span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Cartoon Desk / Round-Table Stage + Dispatched Subagent Helper Bay */}
+                          <OfficeRoomStage
+                            room={room}
+                            bloatThreshold={bloatThreshold}
+                            variant="office"
+                          />
+                        </section>
+                      );
+                    })
+                  )}
+
+                  {/* Collapsible Idle Rooms Bottom Strip (collapsed by default) */}
+                  {idleRooms.length > 0 && (
+                    <div className="rounded-xl border border-black/[0.07] bg-black/[0.015] dark:border-white/[0.09] dark:bg-white/[0.02]">
+                      <button
+                        type="button"
+                        onClick={() => setIdleDrawerOpen((open) => !open)}
+                        className="flex w-full cursor-pointer items-center justify-between px-2.5 py-1.5 text-[10.5px] font-medium text-neutral-500 transition-colors hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          {idleDrawerOpen ? (
+                            <ChevronDown className="h-3 w-3 opacity-75" strokeWidth={1.6} />
+                          ) : (
+                            <ChevronRight className="h-3 w-3 opacity-75" strokeWidth={1.6} />
+                          )}
+                          <span>休眠工位 · {idleRooms.length}</span>
+                        </span>
+                        <span className="font-mono text-[9.5px] opacity-70">
+                          {idleDrawerOpen ? "收起" : "超过 60 分钟"}
+                        </span>
+                      </button>
+
+                      {idleDrawerOpen && (
+                        <div className="flex flex-col gap-1 border-t border-black/[0.06] px-2 py-1.5 dark:border-white/[0.08]">
+                          {idleRooms.map((room) => {
+                            const firstTool = room.sessions[0]?.session.tool ?? "antigravity";
+                            return (
+                              <button
+                                key={room.room_key}
+                                type="button"
+                                onClick={() => void handleJumpToRoom(room)}
+                                className="flex w-full cursor-pointer items-center gap-2 rounded-lg border border-black/[0.05] bg-white/70 px-2 py-1.5 text-left opacity-80 transition-all hover:opacity-100 dark:border-white/[0.07] dark:bg-[#1E2028]/70"
+                              >
+                                <ToolCartoonAvatar
+                                  tool={firstTool}
+                                  liveness="idle"
+                                  size={26}
+                                  compact
+                                  className="shrink-0"
+                                />
+                                <div className="flex min-w-0 flex-1 flex-col">
+                                  <span className="truncate text-[10.5px] font-medium text-neutral-700 dark:text-neutral-200">
+                                    {room.workspace_name} · {room.topic_title}
+                                  </span>
+                                  {room.goal_summary && (
+                                    <span className="truncate text-[9.5px] text-neutral-500 dark:text-neutral-400">
+                                      {room.goal_summary}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="shrink-0 rounded bg-black/[0.05] px-1 py-[1px] font-mono text-[8.5px] text-neutral-500 dark:bg-white/[0.08] dark:text-neutral-400">
+                                  {toolBadge(firstTool)}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Pinned Bottom Core Anti-Compaction Action Dock (never scrolls away) */}
+                <div className="flex shrink-0 items-center gap-2 border-t border-black/[0.08] bg-white/60 px-2.5 py-2 dark:border-white/[0.1] dark:bg-[#121318]/75">
+                  {/* Primary: Lossless New Window */}
+                  <button
+                    type="button"
+                    onClick={() => void handleHandoffAntigravity()}
+                    className={`flex h-[30px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-3 text-[11.5px] font-semibold transition-all active:scale-[0.97] ${
+                      isBloated
+                        ? "bg-amber-600 text-white shadow-xs hover:bg-amber-700 dark:bg-amber-500 dark:text-neutral-950 dark:hover:bg-amber-400"
+                        : "bg-neutral-900 text-white shadow-xs hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-white"
+                    }`}
+                    title="编译确定性简报并在 Antigravity 无损开新窗"
+                  >
+                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
+                    <span className="truncate">无损新窗</span>
+                  </button>
+
+                  {/* Secondary: Handoff Codex / Manual Sawtooth Fold (context-aware + quick switch) */}
+                  <div className="flex h-[30px] shrink-0 items-center overflow-hidden rounded-lg border border-black/[0.1] bg-white/85 dark:border-white/[0.13] dark:bg-white/[0.06]">
+                    <button
+                      type="button"
+                      disabled={foldDisabled}
+                      onClick={() => void handleSecondaryAction()}
+                      title={
+                        foldDisabled
+                          ? "本地锯齿代理未运行"
+                          : thirdActionMode === "fold"
+                            ? "下一次代理请求立即执行锯齿折叠"
+                            : "复制简报交接至 Codex"
+                      }
+                      className="flex h-full cursor-pointer items-center gap-1.5 px-2.5 text-[11px] font-medium text-neutral-800 transition-colors hover:bg-black/[0.05] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 dark:text-neutral-100 dark:hover:bg-white/[0.08]"
+                    >
+                      {thirdActionMode === "fold" ? (
+                        <FoldVertical className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.6} />
+                      ) : (
+                        <SendHorizontal className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.6} />
+                      )}
+                      <span>
+                        {thirdActionMode === "fold"
+                          ? manualFoldArmed && proxyRunning
+                            ? "待折叠"
+                            : "手动折叠"
+                          : "交接 Codex"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setThirdActionMode((m) => (m === "codex" ? "fold" : "codex"))
+                      }
+                      title={
+                        thirdActionMode === "codex"
+                          ? "切换为手动锯齿折叠"
+                          : "切换为交接 Codex"
+                      }
+                      className="flex h-full cursor-pointer items-center border-l border-black/[0.08] px-2 font-mono text-[9.5px] text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 dark:border-white/[0.1] dark:text-neutral-400 dark:hover:bg-white/[0.09] dark:hover:text-neutral-100"
+                    >
+                      {thirdActionMode === "codex" ? "折叠" : "CDX"}
+                    </button>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+
+            {/* ============================================================== */}
+            {/* MODE 3 — USER-MINIMIZED COMPACT CAPSULE (188×48 win, 178×38)   */}
+            {/* ============================================================== */}
+            {pillState === "capsule" && (
               <motion.button
-                key="idle"
+                key="capsule"
+                data-pill-state="capsule"
                 type="button"
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.12 }}
-                onPointerDown={handleIdlePointerDown}
-                onPointerMove={handleIdlePointerMove}
-                onPointerLeave={handleIdlePointerLeave}
-                onPointerUp={handleIdlePointerUp}
+                onPointerDown={handleCapsulePointerDown}
+                onPointerMove={handleCapsulePointerMove}
+                onPointerLeave={handleCapsulePointerLeave}
+                onPointerUp={handleCapsulePointerUp}
                 onPointerCancel={() => {
-                  pointerStartRef.current = null;
+                  capsulePointerStartRef.current = null;
                 }}
-                onClick={handleIdleClick}
-                title="点击展开悬浮 AI 办公室 · 拖拽移动"
+                onClick={handleCapsuleClick}
+                title="点击展开桌宠办公室 · 拖拽移动"
                 className="flex h-[38px] w-[178px] cursor-pointer items-center gap-1.5 rounded-full px-1.5 text-left outline-none transition-colors hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500/60 active:scale-[0.98] dark:hover:bg-white/[0.045] dark:focus-visible:ring-indigo-400/65"
               >
                 {/* Left: Live Mini Cartoon Cast Cluster + Subagent Bouncing Pips */}
@@ -1326,332 +2409,12 @@ export function DynamicMicroPill() {
             )}
 
             {/* ============================================================== */}
-            {/* STATE 2 — EXPANDED FLOATING AI OFFICE (352 × [300..388] win)   */}
-            {/* ============================================================== */}
-            {pillState === "expanded" && (
-              <motion.div
-                key="expanded"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.14 }}
-                style={{ height: targetExpandedHeight - 10 }}
-                className="flex w-[342px] flex-col"
-              >
-                {/* Office Header (deep drag region on background, interactive controls excluded) */}
-                <div
-                  data-tauri-drag-region="deep"
-                  className="flex shrink-0 items-center justify-between gap-2 border-b border-black/[0.08] px-3 py-2 dark:border-white/[0.1]"
-                >
-                  <div className="flex min-w-0 flex-col gap-0.5">
-                    <div className="flex items-center gap-1.5">
-                      <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
-                        {runningRoomCount > 0 && (
-                          <span className="office-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
-                        )}
-                        <span
-                          className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
-                            runningRoomCount > 0
-                              ? "bg-emerald-500"
-                              : liveRoomCount > 0
-                                ? "bg-sky-500"
-                                : "bg-neutral-400"
-                          }`}
-                        />
-                      </span>
-                      <span className="text-[12px] font-semibold tracking-tight text-neutral-900 dark:text-neutral-50">
-                        悬浮办公室
-                      </span>
-                      {isBloated && (
-                        <span className="rounded-full border border-amber-500/35 bg-amber-500/12 px-1.5 py-[0.5px] font-mono text-[9px] font-semibold tabular-nums text-amber-700 dark:border-amber-400/35 dark:text-amber-300">
-                          {bloatedPct}%
-                        </span>
-                      )}
-                    </div>
-                    <div className="truncate font-mono text-[9.5px] tabular-nums text-neutral-500 dark:text-neutral-400">
-                      {liveRoomCount} 话题 · {liveMainCount} AI · {liveSubagentCount} 子Agent
-                    </div>
-                  </div>
-
-                  <div
-                    data-tauri-drag-region="false"
-                    className="flex shrink-0 items-center gap-1"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => void handleShowMainWindow()}
-                      className="flex items-center gap-1 rounded-md border border-black/[0.09] bg-black/[0.03] px-2 py-1 text-[10.5px] font-medium text-neutral-700 transition-colors hover:bg-black/[0.07] hover:text-neutral-950 active:scale-[0.97] dark:border-white/[0.12] dark:bg-white/[0.06] dark:text-neutral-100 dark:hover:bg-white/[0.12] dark:hover:text-white"
-                      title="聚焦主推理面板 (G)"
-                    >
-                      <PanelRightOpen className="h-3 w-3 opacity-80" strokeWidth={1.6} />
-                      <span>打开主窗</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void collapseToIdle()}
-                      aria-label="收起悬浮办公室"
-                      title="收起 (Esc)"
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 dark:hover:bg-white/[0.09] dark:hover:text-neutral-100"
-                    >
-                      <X className="h-3.5 w-3.5" strokeWidth={1.6} />
-                    </button>
-                  </div>
-                </div>
-
-                {/* Mouse-Wheel Scrollable Cartoon Office Floor */}
-                <div className="graft-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain px-2.5 py-2">
-                  {liveRooms.length === 0 ? (
-                    <EmptyOfficeScene />
-                  ) : (
-                    liveRooms.map((room) => {
-                      const displaySessions = getRoomDisplaySessions(room);
-                      const isShared = displaySessions.length >= 2;
-                      const goalText = room.goal_summary?.trim() || null;
-                      const workText = room.active_work_summary?.trim() || null;
-                      const showDistinctWork = Boolean(workText && workText !== goalText);
-                      const roomTooltip = [
-                        `${room.workspace_name} · ${room.topic_title}`,
-                        goalText ? `目标: ${goalText}` : null,
-                        workText ? `当前: ${workText}` : null,
-                        "点击在主窗中定位该话题",
-                      ]
-                        .filter(Boolean)
-                        .join("\n");
-
-                      return (
-                        <section
-                          key={room.room_key}
-                          className={`flex flex-col gap-1.5 rounded-xl border p-2 transition-colors ${
-                            room.is_focused
-                              ? "border-indigo-500/35 bg-indigo-500/[0.035] dark:border-indigo-400/35 dark:bg-indigo-400/[0.05]"
-                              : "border-black/[0.08] bg-black/[0.015] dark:border-white/[0.1] dark:bg-white/[0.025]"
-                          }`}
-                        >
-                          {/* Clickable Room Header -> Jump Main Window to (workspace_id, topic_id) */}
-                          <button
-                            type="button"
-                            onClick={() => void handleJumpToRoom(room)}
-                            title={roomTooltip}
-                            className="group flex w-full flex-col gap-1 rounded-md px-0.5 py-0.5 text-left transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
-                          >
-                            <div className="flex w-full items-center justify-between gap-1.5">
-                              <span className="max-w-[118px] truncate rounded bg-black/[0.055] px-1.5 py-[0.5px] font-mono text-[9px] font-medium text-neutral-600 dark:bg-white/[0.08] dark:text-neutral-300">
-                                {room.workspace_name}
-                              </span>
-
-                              <div className="flex shrink-0 items-center gap-1">
-                                {isShared ? (
-                                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/12 px-1.5 py-[1px] font-mono text-[9px] font-semibold tabular-nums text-amber-800 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-200">
-                                    <Users className="h-2.5 w-2.5" strokeWidth={1.7} />
-                                    <span>圆桌讨论 · {displaySessions.length} AI</span>
-                                  </span>
-                                ) : (
-                                  <span
-                                    className={`inline-flex items-center gap-1 rounded-full px-1.5 py-[1px] font-mono text-[9px] font-medium ${
-                                      room.liveness === "running"
-                                        ? "bg-emerald-500/12 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
-                                        : "bg-sky-500/12 text-sky-700 dark:bg-sky-400/15 dark:text-sky-300"
-                                    }`}
-                                  >
-                                    <span
-                                      className={`h-1.5 w-1.5 rounded-full ${
-                                        room.liveness === "running"
-                                          ? "bg-emerald-500"
-                                          : "bg-sky-500"
-                                      }`}
-                                    />
-                                    <span>{livenessLabel(room.liveness)}</span>
-                                  </span>
-                                )}
-
-                                {room.is_focused && (
-                                  <span className="rounded-full bg-indigo-600 px-1.5 py-[1px] text-[8.5px] font-semibold text-white dark:bg-indigo-500">
-                                    当前聚焦
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-
-                            <div className="truncate text-[11.5px] font-semibold tracking-tight text-neutral-900 group-hover:text-indigo-700 dark:text-neutral-50 dark:group-hover:text-indigo-300">
-                              {room.topic_title}
-                            </div>
-                          </button>
-
-                          {/* Goal / Current Work Strip */}
-                          {(goalText || workText) && (
-                            <div
-                              title={[
-                                goalText ? `目标: ${goalText}` : null,
-                                workText ? `当前: ${workText}` : null,
-                              ]
-                                .filter(Boolean)
-                                .join("\n")}
-                              className="flex flex-col gap-0.5 rounded-md bg-black/[0.03] px-2 py-1 text-[10px] leading-tight dark:bg-white/[0.04]"
-                            >
-                              {goalText ? (
-                                <div className="truncate text-neutral-700 dark:text-neutral-200">
-                                  <span className="mr-1 font-semibold text-indigo-700 dark:text-indigo-300">
-                                    目标:
-                                  </span>
-                                  <span>{goalText}</span>
-                                </div>
-                              ) : (
-                                <div className="truncate text-neutral-700 dark:text-neutral-200">
-                                  <span className="mr-1 font-semibold text-emerald-700 dark:text-emerald-300">
-                                    当前:
-                                  </span>
-                                  <span>{workText}</span>
-                                </div>
-                              )}
-                              {goalText && showDistinctWork && (
-                                <div className="truncate text-[9.5px] text-neutral-500 dark:text-neutral-400">
-                                  <span className="mr-1 font-medium text-emerald-700 dark:text-emerald-300">
-                                    当前:
-                                  </span>
-                                  <span>{workText}</span>
-                                </div>
-                              )}
-                            </div>
-                          )}
-
-                          {/* Cartoon Desk / Round-Table Stage + Dispatched Subagent Helper Bay */}
-                          <OfficeRoomStage room={room} bloatThreshold={bloatThreshold} />
-                        </section>
-                      );
-                    })
-                  )}
-
-                  {/* Collapsible Idle Rooms Bottom Strip (collapsed by default) */}
-                  {idleRooms.length > 0 && (
-                    <div className="rounded-xl border border-black/[0.07] bg-black/[0.015] dark:border-white/[0.09] dark:bg-white/[0.02]">
-                      <button
-                        type="button"
-                        onClick={() => setIdleDrawerOpen((open) => !open)}
-                        className="flex w-full items-center justify-between px-2.5 py-1.5 text-[10.5px] font-medium text-neutral-500 transition-colors hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200"
-                      >
-                        <span className="flex items-center gap-1.5">
-                          {idleDrawerOpen ? (
-                            <ChevronDown className="h-3 w-3 opacity-75" strokeWidth={1.6} />
-                          ) : (
-                            <ChevronRight className="h-3 w-3 opacity-75" strokeWidth={1.6} />
-                          )}
-                          <span>休眠工位 · {idleRooms.length}</span>
-                        </span>
-                        <span className="font-mono text-[9.5px] opacity-70">
-                          {idleDrawerOpen ? "收起" : "超过 60 分钟"}
-                        </span>
-                      </button>
-
-                      {idleDrawerOpen && (
-                        <div className="flex flex-col gap-1 border-t border-black/[0.06] px-2 py-1.5 dark:border-white/[0.08]">
-                          {idleRooms.map((room) => {
-                            const firstTool = room.sessions[0]?.session.tool ?? "antigravity";
-                            return (
-                              <button
-                                key={room.room_key}
-                                type="button"
-                                onClick={() => void handleJumpToRoom(room)}
-                                className="flex w-full items-center gap-2 rounded-lg border border-black/[0.05] bg-white/70 px-2 py-1.5 text-left opacity-80 transition-all hover:opacity-100 dark:border-white/[0.07] dark:bg-[#1E2028]/70"
-                              >
-                                <ToolCartoonAvatar
-                                  tool={firstTool}
-                                  liveness="idle"
-                                  size={26}
-                                  compact
-                                  className="shrink-0"
-                                />
-                                <div className="flex min-w-0 flex-1 flex-col">
-                                  <span className="truncate text-[10.5px] font-medium text-neutral-700 dark:text-neutral-200">
-                                    {room.workspace_name} · {room.topic_title}
-                                  </span>
-                                  {room.goal_summary && (
-                                    <span className="truncate text-[9.5px] text-neutral-500 dark:text-neutral-400">
-                                      {room.goal_summary}
-                                    </span>
-                                  )}
-                                </div>
-                                <span className="shrink-0 rounded bg-black/[0.05] px-1 py-[1px] font-mono text-[8.5px] text-neutral-500 dark:bg-white/[0.08] dark:text-neutral-400">
-                                  {toolBadge(firstTool)}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Pinned Bottom Core Anti-Compaction Action Dock (never scrolls away) */}
-                <div className="flex shrink-0 items-center gap-2 border-t border-black/[0.08] bg-white/60 px-2.5 py-2 dark:border-white/[0.1] dark:bg-[#121318]/75">
-                  {/* Primary: Lossless New Window */}
-                  <button
-                    type="button"
-                    onClick={() => void handleHandoffAntigravity()}
-                    className={`flex h-[30px] flex-1 items-center justify-center gap-1.5 rounded-lg px-3 text-[11.5px] font-semibold transition-all active:scale-[0.97] ${
-                      isBloated
-                        ? "bg-amber-600 text-white shadow-xs hover:bg-amber-700 dark:bg-amber-500 dark:text-neutral-950 dark:hover:bg-amber-400"
-                        : "bg-neutral-900 text-white shadow-xs hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-white"
-                    }`}
-                    title="编译确定性简报并在 Antigravity 无损开新窗"
-                  >
-                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
-                    <span className="truncate">无损新窗</span>
-                  </button>
-
-                  {/* Secondary: Handoff Codex / Manual Sawtooth Fold (context-aware + quick switch) */}
-                  <div className="flex h-[30px] shrink-0 items-center overflow-hidden rounded-lg border border-black/[0.1] bg-white/85 dark:border-white/[0.13] dark:bg-white/[0.06]">
-                    <button
-                      type="button"
-                      disabled={foldDisabled}
-                      onClick={() => void handleSecondaryAction()}
-                      title={
-                        foldDisabled
-                          ? "本地锯齿代理未运行"
-                          : thirdActionMode === "fold"
-                            ? "下一次代理请求立即执行锯齿折叠"
-                            : "复制简报交接至 Codex"
-                      }
-                      className="flex h-full items-center gap-1.5 px-2.5 text-[11px] font-medium text-neutral-800 transition-colors hover:bg-black/[0.05] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 dark:text-neutral-100 dark:hover:bg-white/[0.08]"
-                    >
-                      {thirdActionMode === "fold" ? (
-                        <FoldVertical className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.6} />
-                      ) : (
-                        <SendHorizontal className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.6} />
-                      )}
-                      <span>
-                        {thirdActionMode === "fold"
-                          ? manualFoldArmed && proxyRunning
-                            ? "待折叠"
-                            : "手动折叠"
-                          : "交接 Codex"}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setThirdActionMode((m) => (m === "codex" ? "fold" : "codex"))
-                      }
-                      title={
-                        thirdActionMode === "codex"
-                          ? "切换为手动锯齿折叠"
-                          : "切换为交接 Codex"
-                      }
-                      className="flex h-full items-center border-l border-black/[0.08] px-2 font-mono text-[9.5px] text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 dark:border-white/[0.1] dark:text-neutral-400 dark:hover:bg-white/[0.09] dark:hover:text-neutral-100"
-                    >
-                      {thirdActionMode === "codex" ? "折叠" : "CDX"}
-                    </button>
-                  </div>
-                </div>
-              </motion.div>
-            )}
-
-            {/* ============================================================== */}
-            {/* STATE 3 — GRAFTING HANDOFF TOAST (256×52 win, 246×42 inner)    */}
+            {/* MODE 4 — TRANSIENT GRAFTING HANDOFF TOAST (256×52 win, 246×42) */}
             {/* ============================================================== */}
             {pillState === "grafting" && grafting && (
               <motion.div
                 key="grafting"
+                data-pill-state="grafting"
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}

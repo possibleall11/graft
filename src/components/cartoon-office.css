@@ -25,6 +25,16 @@
   }
 }
 
+@keyframes office-cat-tail {
+  0%,
+  100% {
+    transform: rotate(-7deg);
+  }
+  50% {
+    transform: rotate(9deg);
+  }
+}
+
 @keyframes office-paw-tap {
   0%,
   100% {
@@ -353,6 +363,50 @@
   }
 }
 
+/* --- Desktop Pet Ambient Diorama Life ------------------------------------- */
+@keyframes office-lamp-glow {
+  0%,
+  100% {
+    opacity: 0.52;
+    transform: scale(0.97);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.04);
+  }
+}
+
+@keyframes office-led-blink {
+  0%,
+  72%,
+  100% {
+    opacity: 1;
+  }
+  84% {
+    opacity: 0.24;
+  }
+}
+
+@keyframes office-thought-float {
+  0%,
+  100% {
+    transform: translate3d(0, 0.5px, 0);
+  }
+  50% {
+    transform: translate3d(0, -2.4px, 0);
+  }
+}
+
+@keyframes office-bloat-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
 /* =============================================================================
  * Animation Utility Classes
  * ============================================================================= */
@@ -366,6 +420,12 @@
   transform-box: fill-box;
   transform-origin: center;
   animation: office-cat-halo 3.2s ease-in-out infinite;
+}
+
+.office-cat-tail {
+  transform-box: fill-box;
+  transform-origin: left bottom;
+  animation: office-cat-tail 2.1s ease-in-out infinite;
 }
 
 .office-paw-left {
@@ -539,6 +599,24 @@
   animation: office-live-ping 1.9s cubic-bezier(0, 0, 0.2, 1) infinite;
 }
 
+.office-lamp-glow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-lamp-glow 3.6s ease-in-out infinite;
+}
+
+.office-led-blink {
+  animation: office-led-blink 2.4s ease-in-out infinite;
+}
+
+.office-thought-float {
+  animation: office-thought-float 2.3s ease-in-out infinite;
+}
+
+.office-bloat-pulse {
+  animation: office-bloat-pulse 1.8s ease-in-out infinite;
+}
+
 /* =============================================================================
  * Cozy Cartoon Office Surfaces (Light & Dark Adaptive)
  * ============================================================================= */
@@ -563,6 +641,32 @@
     linear-gradient(180deg, rgba(255, 251, 235, 0.55), rgba(241, 245, 249, 0.85));
 }
 
+.office-pet-card {
+  background:
+    radial-gradient(circle at 14% 0%, rgba(99, 102, 241, 0.065), transparent 48%),
+    radial-gradient(circle at 88% 100%, rgba(251, 191, 36, 0.06), transparent 50%),
+    rgba(255, 255, 255, 0.92);
+  box-shadow:
+    0 6px 20px rgba(15, 23, 42, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.82);
+}
+
+.office-pet-stage {
+  background:
+    radial-gradient(circle at 22% 16%, rgba(251, 191, 36, 0.13), transparent 52%),
+    radial-gradient(circle at 84% 24%, rgba(99, 102, 241, 0.1), transparent 50%),
+    radial-gradient(circle at 76% 86%, rgba(16, 185, 129, 0.09), transparent 52%),
+    linear-gradient(180deg, rgba(255, 252, 245, 0.86), rgba(241, 245, 249, 0.9));
+}
+
+.office-pet-roundtable {
+  background:
+    radial-gradient(circle at 50% 24%, rgba(251, 191, 36, 0.16), transparent 58%),
+    radial-gradient(circle at 14% 78%, rgba(99, 102, 241, 0.11), transparent 52%),
+    radial-gradient(circle at 88% 76%, rgba(16, 185, 129, 0.1), transparent 52%),
+    linear-gradient(180deg, rgba(255, 251, 235, 0.72), rgba(241, 245, 249, 0.9));
+}
+
 @media (prefers-color-scheme: dark) {
   .office-stage-floor {
     background-image:
@@ -580,6 +684,32 @@
       radial-gradient(circle at 88% 75%, rgba(16, 185, 129, 0.14), transparent 52%),
       rgba(24, 25, 33, 0.9);
   }
+
+  .office-pet-card {
+    background:
+      radial-gradient(circle at 14% 0%, rgba(99, 102, 241, 0.13), transparent 48%),
+      radial-gradient(circle at 88% 100%, rgba(245, 158, 11, 0.08), transparent 50%),
+      rgba(22, 23, 28, 0.94);
+    box-shadow:
+      0 8px 24px rgba(0, 0, 0, 0.54),
+      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  }
+
+  .office-pet-stage {
+    background:
+      radial-gradient(circle at 22% 16%, rgba(245, 158, 11, 0.15), transparent 52%),
+      radial-gradient(circle at 84% 24%, rgba(99, 102, 241, 0.17), transparent 50%),
+      radial-gradient(circle at 76% 86%, rgba(16, 185, 129, 0.13), transparent 52%),
+      rgba(25, 27, 36, 0.92);
+  }
+
+  .office-pet-roundtable {
+    background:
+      radial-gradient(circle at 50% 24%, rgba(245, 158, 11, 0.18), transparent 58%),
+      radial-gradient(circle at 14% 78%, rgba(99, 102, 241, 0.17), transparent 52%),
+      radial-gradient(circle at 88% 76%, rgba(16, 185, 129, 0.15), transparent 52%),
+      rgba(25, 26, 35, 0.93);
+  }
 }
 
 /* =============================================================================
@@ -588,6 +718,7 @@
 @media (prefers-reduced-motion: reduce) {
   .office-cat-float,
   .office-cat-halo,
+  .office-cat-tail,
   .office-paw-left,
   .office-paw-right,
   .office-holo-glow,
@@ -620,7 +751,11 @@
   .office-monitor-flicker,
   .office-courier-dash,
   .office-scroll-bob,
-  .office-live-ping {
+  .office-live-ping,
+  .office-lamp-glow,
+  .office-led-blink,
+  .office-thought-float,
+  .office-bloat-pulse {
     animation: none !important;
   }
 
