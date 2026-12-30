@@ -5,6 +5,9 @@ import {
   FoldVertical,
   GitBranch,
   Layers,
+  Link2,
+  Pin,
+  Radio,
   SendHorizontal,
   X,
 } from "lucide-react";
@@ -27,7 +30,9 @@ import {
 import { formatError } from "../lib/utils";
 import {
   GRAFT_EVENTS,
+  type ActiveSessionView,
   type DashboardState,
+  type GraphUpdatedEvent,
   type HandoffResult,
   type ProxyEvent,
   type SessionSnapshot,
@@ -50,6 +55,7 @@ interface GraftingSession {
 // without clipping (`96×42` matches `tauri.conf.json` initial geometry).
 const IDLE_WIN = { width: 96, height: 42 };
 const EXPANDED_WIN = { width: 276, height: 192 };
+const EXPANDED_MULTI_WIN = { width: 276, height: 216 };
 const GRAFTING_WIN = { width: 236, height: 46 };
 
 function resolveConfirmationLabel(result: HandoffResult): string {
@@ -141,13 +147,37 @@ export function DynamicMicroPill() {
     if (transitionSeqRef.current !== seq) return;
   }, [clearTimers]);
 
+  const activeSessionViews = dashboard?.active_session_views ?? [];
+  const activeSessionCount = activeSessionViews.length;
+  const currentTopicSharedCount = useMemo(() => {
+    const wsId = dashboard?.active_workspace_id;
+    const tid = dashboard?.active_topic_id;
+    if (!wsId || !tid) return 0;
+    const matching = activeSessionViews.filter(
+      (v) =>
+        v.session.workspace_id === wsId &&
+        v.session.topic_id === tid &&
+        Boolean(v.workspace_name && v.topic_title),
+    );
+    if (matching.length < 2) return 0;
+    return Math.max(
+      matching.length,
+      ...matching.map((v) => v.shared_topic_session_count),
+    );
+  }, [activeSessionViews, dashboard?.active_topic_id, dashboard?.active_workspace_id]);
+
+  const showSessionMetaStrip = activeSessionCount > 1 || currentTopicSharedCount >= 2;
+  const showSessionMetaStripRef = useRef(showSessionMetaStrip);
+  showSessionMetaStripRef.current = showSessionMetaStrip;
+
   const expandToDeck = useCallback(async () => {
     if (localHandoffInFlightRef.current || pillStateRef.current === "grafting") return;
     const seq = ++transitionSeqRef.current;
     setSelectedAction(0);
     setTopicPickerOpen(false);
+    const targetWin = showSessionMetaStripRef.current ? EXPANDED_MULTI_WIN : EXPANDED_WIN;
     try {
-      await api.resizePillWindow(EXPANDED_WIN.width, EXPANDED_WIN.height, true);
+      await api.resizePillWindow(targetWin.width, targetWin.height, true);
     } catch {
       // ignore resize error
     }
@@ -158,9 +188,21 @@ export function DynamicMicroPill() {
     setPillState("expanded");
   }, []);
 
+  // Keep expanded deck window height synced if multi-session metadata strip toggles while open
+  useEffect(() => {
+    if (pillState !== "expanded") return;
+    const targetWin = showSessionMetaStrip ? EXPANDED_MULTI_WIN : EXPANDED_WIN;
+    void api.resizePillWindow(targetWin.width, targetWin.height, true).catch(() => {});
+  }, [pillState, showSessionMetaStrip]);
+
   const primarySession = useMemo(
-    () => selectPrimarySession(dashboard?.sessions ?? [], dashboard?.active_workspace_id ?? null),
-    [dashboard?.sessions, dashboard?.active_workspace_id],
+    () =>
+      selectPrimarySession(
+        dashboard?.sessions ?? [],
+        dashboard?.active_workspace_id ?? null,
+        dashboard?.active_topic_id ?? null,
+      ),
+    [dashboard?.active_topic_id, dashboard?.active_workspace_id, dashboard?.sessions],
   );
 
   const activeTopic = useMemo(() => {
@@ -428,8 +470,17 @@ export function DynamicMicroPill() {
       try {
         await register(GRAFT_EVENTS.SESSION_UPDATED, (snap: SessionSnapshot) => {
           const current = dashboardRef.current;
+          const existingActiveView = (current?.active_session_views ?? []).find(
+            (v) => v.session.id === snap.session_id || v.session.log_path === snap.log_path,
+          );
+          const activeViewNeedsHydration =
+            snap.tool !== "human" &&
+            (!existingActiveView ||
+              existingActiveView.session.workspace_id !== snap.workspace_id ||
+              existingActiveView.session.topic_id !== snap.topic_id);
           const needsHydration =
             !current ||
+            activeViewNeedsHydration ||
             (snap.workspace_id != null &&
               (!current.active_workspace_id ||
                 !current.workspaces.some((w) => w.id === snap.workspace_id))) ||
@@ -474,7 +525,55 @@ export function DynamicMicroPill() {
             } else {
               sessions.unshift(updatedView);
             }
-            return { ...prev, sessions };
+
+            let nextActiveViews = prev.active_session_views;
+            if (Array.isArray(prev.active_session_views)) {
+              const avIdx = prev.active_session_views.findIndex(
+                (v) => v.session.id === snap.session_id || v.session.log_path === snap.log_path,
+              );
+              if (avIdx >= 0) {
+                const prevAv = prev.active_session_views[avIdx];
+                const bindingChanged =
+                  prevAv.session.workspace_id !== snap.workspace_id ||
+                  prevAv.session.topic_id !== snap.topic_id;
+                // Keep prior binding tuple intact until `refreshDashboard()` swaps labels &
+                // `shared_topic_session_count` atomically so phantom 1-member shared clusters
+                // never flash mid-transition.
+                const updatedAv: ActiveSessionView = {
+                  ...prevAv,
+                  session: {
+                    ...prevAv.session,
+                    id: snap.session_id,
+                    workspace_id: bindingChanged
+                      ? prevAv.session.workspace_id
+                      : snap.workspace_id,
+                    topic_id: bindingChanged ? prevAv.session.topic_id : snap.topic_id,
+                    tool: snap.tool,
+                    external_session_id: snap.external_session_id,
+                    log_path: snap.log_path,
+                    cwd: bindingChanged ? prevAv.session.cwd : snap.cwd,
+                    input_tokens: snap.last_input_tokens,
+                    output_tokens: snap.last_output_tokens,
+                    cached_tokens: snap.cached_tokens,
+                    total_tokens: snap.total_tokens,
+                    byte_offset: snap.cursor_offset,
+                    line_cursor: snap.line_cursor,
+                    is_active: true,
+                    last_event_at: snap.last_event_at,
+                    updated_at: snap.last_event_at,
+                  },
+                  context_limit: snap.context_limit,
+                  usage_ratio: snap.usage_ratio,
+                  status: snap.status,
+                  model: snap.model,
+                  uncached_input_tokens: snap.uncached_input_tokens,
+                };
+                nextActiveViews = [...prev.active_session_views];
+                nextActiveViews[avIdx] = updatedAv;
+              }
+            }
+
+            return { ...prev, sessions, active_session_views: nextActiveViews };
           });
 
           if (needsHydration) {
@@ -482,7 +581,14 @@ export function DynamicMicroPill() {
           }
         });
 
-        await register(GRAFT_EVENTS.GRAPH_UPDATED, () => {
+        await register(GRAFT_EVENTS.GRAPH_UPDATED, (ev: GraphUpdatedEvent) => {
+          if (
+            ev?.reason === "auto_follow_session" ||
+            ev?.reason === "session_rebound" ||
+            ev?.reason === "workspace_switched"
+          ) {
+            setTopicPickerOpen(false);
+          }
           void refreshDashboard();
         });
 
@@ -760,7 +866,7 @@ export function DynamicMicroPill() {
             )}
 
             {/* ============================================================== */}
-            {/* STATE 2 — EXPANDED ACTION DECK (276×192 window, 264×178 deck)  */}
+            {/* STATE 2 — EXPANDED ACTION DECK (276×192/216 window)            */}
             {/* ============================================================== */}
             {pillState === "expanded" && (
               <motion.div
@@ -769,7 +875,9 @@ export function DynamicMicroPill() {
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.14 }}
-                className="flex h-[178px] w-[264px] flex-col justify-between"
+                className={`flex w-[264px] flex-col justify-between ${
+                  showSessionMetaStrip ? "h-[202px]" : "h-[178px]"
+                }`}
               >
                 {/* Top Header Bar (deep draggable region for non-interactive children) */}
                 <div
@@ -778,6 +886,7 @@ export function DynamicMicroPill() {
                 >
                   <button
                     type="button"
+                    data-tauri-drag-region="false"
                     onClick={() => setTopicPickerOpen((o) => !o)}
                     className="flex min-w-0 max-w-[130px] items-center gap-1 rounded px-1 py-0.5 text-left transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
                     title={activeTopic?.title ?? "切换议题"}
@@ -794,7 +903,7 @@ export function DynamicMicroPill() {
                     />
                   </button>
 
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div data-tauri-drag-region="false" className="flex shrink-0 items-center gap-1.5">
                     <span className="rounded border border-black/[0.08] px-1 py-[1px] font-mono text-[9.5px] font-medium text-neutral-600 dark:border-white/[0.10] dark:text-neutral-300">
                       {primarySession ? toolBadge(primarySession.tool) : "IDLE"}
                     </span>
@@ -816,6 +925,7 @@ export function DynamicMicroPill() {
                     </span>
                     <button
                       type="button"
+                      data-tauri-drag-region="false"
                       onClick={() => void collapseToIdle()}
                       aria-label="收起悬浮微件"
                       className="ml-0.5 flex h-4 w-4 items-center justify-center rounded text-neutral-400 transition-colors hover:bg-black/[0.05] hover:text-neutral-800 dark:hover:bg-white/[0.08] dark:hover:text-neutral-200"
@@ -824,6 +934,32 @@ export function DynamicMicroPill() {
                     </button>
                   </div>
                 </div>
+
+                {/* Subtle Multi-Session / Shared-Topic Metadata Strip (Expanded Deck Only) */}
+                {showSessionMetaStrip && (
+                  <div className="flex h-[24px] shrink-0 items-center justify-between gap-1.5 border-b border-black/[0.06] px-2.5 font-mono text-[9.5px] tabular-nums text-neutral-500 dark:border-white/[0.08] dark:text-neutral-400">
+                    <span className="flex min-w-0 items-center gap-1">
+                      {dashboard?.settings.auto_follow_active_session === false ? (
+                        <Pin className="h-2.5 w-2.5 shrink-0 opacity-75" strokeWidth={1.25} />
+                      ) : (
+                        <Radio className="h-2.5 w-2.5 shrink-0 opacity-75" strokeWidth={1.25} />
+                      )}
+                      <span className="truncate">{activeSessionCount} 个活跃会话</span>
+                    </span>
+                    {currentTopicSharedCount >= 2 ? (
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded border border-black/[0.09] px-1.5 py-[0.5px] text-[9px] font-medium text-neutral-700 dark:border-white/[0.11] dark:text-neutral-200">
+                        <Link2 className="h-2.5 w-2.5" strokeWidth={1.25} />
+                        <span>共享 · {currentTopicSharedCount}</span>
+                      </span>
+                    ) : (
+                      dashboard?.settings.auto_follow_active_session === false && (
+                        <span className="shrink-0 text-[9px] text-neutral-400 dark:text-neutral-500">
+                          已固定
+                        </span>
+                      )
+                    )}
+                  </div>
+                )}
 
                 {/* Middle: Either inline Topic Switcher OR 3 Keyboard-Accessible Actions */}
                 <div className="flex flex-1 flex-col justify-center px-1.5 py-1">

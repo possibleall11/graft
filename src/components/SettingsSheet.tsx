@@ -42,6 +42,8 @@ interface SettingsSheetProps {
   accessibilityGranted: boolean;
   cliDistillers: CliDistillerStatus[];
   resolvedDisplayLanguage: string;
+  settingsWriteBusy?: boolean;
+  saveSettings?: (payload: AppSettings) => Promise<AppSettings>;
   onClose: () => void;
   onSettingsUpdated: (next: AppSettings) => void;
   onSawtoothUpdated: (next: SawtoothConfig) => void;
@@ -228,6 +230,8 @@ export function SettingsSheet({
   accessibilityGranted,
   cliDistillers,
   resolvedDisplayLanguage,
+  settingsWriteBusy = false,
+  saveSettings,
   onClose,
   onSettingsUpdated,
   onSawtoothUpdated,
@@ -257,6 +261,7 @@ export function SettingsSheet({
   // Editable drafts synced strictly when sheet opens (`false -> true`) so live background
   // telemetry updates or save callbacks never erase feedback or clobber unsaved edits.
   const wasOpenRef = useRef(false);
+  const prevExternalAutoFollowRef = useRef(settings.auto_follow_active_session);
   const [draftSettings, setDraftSettings] = useState<AppSettings>(settings);
   const [draftSawtooth, setDraftSawtooth] = useState<SawtoothConfig>(sawtoothConfig);
   const [portInput, setPortInput] = useState<string>(String(settings.proxy_port));
@@ -337,6 +342,7 @@ export function SettingsSheet({
     lastTabNonceRef.current = tabRequestNonce;
     setTab(initialTab);
     setDraftSettings(structuredClone(settings));
+    prevExternalAutoFollowRef.current = settings.auto_follow_active_session;
     setDraftSawtooth(structuredClone(sawtoothConfig));
     setPortInput(String(settings.proxy_port));
     setCliStatuses(cliDistillers);
@@ -352,6 +358,19 @@ export function SettingsSheet({
     setWriteNote(null);
     void refreshIntegrations();
   }, [cliDistillers, initialTab, open, refreshIntegrations, sawtoothConfig, settings, tabRequestNonce]);
+
+  // Keep `auto_follow_active_session` synchronized if toggled externally from the main toolbar
+  // while SettingsSheet is open so saving another tab never reverts the external toggle.
+  useEffect(() => {
+    if (prevExternalAutoFollowRef.current === settings.auto_follow_active_session) return;
+    prevExternalAutoFollowRef.current = settings.auto_follow_active_session;
+    if (open) {
+      setDraftSettings((prev) => ({
+        ...prev,
+        auto_follow_active_session: settings.auto_follow_active_session,
+      }));
+    }
+  }, [open, settings.auto_follow_active_session]);
 
   // Allow switching tabs cleanly when the sheet is already open (e.g. clicking the live
   // distiller pill while viewing another tab) without clobbering any unsaved drafts.
@@ -593,7 +612,7 @@ export function SettingsSheet({
   };
 
   const handleSaveProxyTab = async () => {
-    if (saving) return;
+    if (saving || settingsWriteBusy) return;
     const validatedPort = parseValidatedPort();
     if (validatedPort === null) {
       setFeedback({ kind: "err", text: "本地监听端口必须是 1–65535 之间的整数" });
@@ -608,8 +627,9 @@ export function SettingsSheet({
     setSaving(true);
     setFeedback(null);
     try {
-      // 1. Save AppSettings first (resolves custom upstream URLs & proxy port cleanly).
-      const savedSettings = await api.updateSettings(built.payload);
+      // 1. Save AppSettings first via serialized settings writer (resolves custom upstream URLs & proxy port cleanly).
+      const persist = saveSettings ?? api.updateSettings;
+      const savedSettings = await persist(built.payload);
       onSettingsUpdated(savedSettings);
       setDraftSettings(savedSettings);
       setPortInput(String(savedSettings.proxy_port));
@@ -645,7 +665,7 @@ export function SettingsSheet({
   };
 
   const handleSaveSettingsOnly = async (successText: string) => {
-    if (saving) return;
+    if (saving || settingsWriteBusy) return;
     const validatedPort = parseValidatedPort() ?? draftSettings.proxy_port;
     const built = buildSettingsPayload(validatedPort);
     if (built.error !== null) {
@@ -655,7 +675,8 @@ export function SettingsSheet({
     setSaving(true);
     setFeedback(null);
     try {
-      const saved = await api.updateSettings(built.payload);
+      const persist = saveSettings ?? api.updateSettings;
+      const saved = await persist(built.payload);
       onSettingsUpdated(saved);
       setDraftSettings(saved);
       setPortInput(String(saved.proxy_port));
@@ -1090,7 +1111,7 @@ export function SettingsSheet({
 
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={saving || settingsWriteBusy}
                     onClick={() => void handleSaveProxyTab()}
                     className="mt-1 h-8 rounded-md bg-neutral-900 text-[12px] font-medium text-white transition-all hover:bg-neutral-800 active:scale-[0.98] disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-neutral-200"
                   >
@@ -1179,6 +1200,26 @@ export function SettingsSheet({
                     </div>
                   </div>
 
+                  {/* Auto follow active session toggle */}
+                  <div className="flex items-center justify-between border-t border-black/[0.08] pt-2.5 dark:border-white/[0.10]">
+                    <div className="pr-3">
+                      <div className="text-[12px] font-medium">自动跟随活跃会话</div>
+                      <div className="mt-0.5 text-[10.5px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                        开启后，当 Antigravity、Codex 或 Claude Code 产生新对话轮次时，自动切换至对应工作区与议题；关闭即进入「已固定」模式，保持当前视图不被切换。
+                      </div>
+                    </div>
+                    <HairlineToggle
+                      checked={draftSettings.auto_follow_active_session}
+                      onChange={(auto_follow_active_session) =>
+                        setDraftSettings((prev) => ({
+                          ...prev,
+                          auto_follow_active_session,
+                        }))
+                      }
+                      label="自动跟随活跃会话"
+                    />
+                  </div>
+
                   {/* Auto send enter toggle */}
                   <div className="flex items-center justify-between border-y border-black/[0.08] py-2.5 dark:border-white/[0.10]">
                     <div className="pr-3">
@@ -1227,7 +1268,7 @@ export function SettingsSheet({
 
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={saving || settingsWriteBusy}
                     onClick={() => void handleSaveSettingsOnly("无损交接配置已保存")}
                     className="mt-1 h-8 rounded-md bg-neutral-900 text-[12px] font-medium text-white transition-all hover:bg-neutral-800 active:scale-[0.98] disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-neutral-200"
                   >
@@ -1644,7 +1685,7 @@ export function SettingsSheet({
 
                     <button
                       type="button"
-                      disabled={saving}
+                      disabled={saving || settingsWriteBusy}
                       onClick={() =>
                         void handleSaveSettingsOnly("异步提炼与显示语言配置已保存并实时生效")
                       }

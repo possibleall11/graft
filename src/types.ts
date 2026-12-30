@@ -380,6 +380,7 @@ export interface SessionSnapshot {
   usage_ratio: number;
   status: SessionHealthStatus;
   last_event_at: string;
+  is_live_event?: boolean;
 }
 
 export interface TurnRecord {
@@ -450,6 +451,7 @@ export interface AppSettings {
   proxy_auto_start: boolean;
   proxy_port: number;
   auto_send_enter: boolean;
+  auto_follow_active_session: boolean;
   antigravity_app_name: string | null;
   default_brief_token_budget: number;
   bloat_threshold: number;
@@ -467,6 +469,19 @@ export interface SessionView extends Session {
   uncached_input_tokens: number;
 }
 
+export interface ActiveSessionView {
+  session: Session;
+  workspace_name: string | null;
+  topic_title: string | null;
+  topic_archived: boolean;
+  shared_topic_session_count: number;
+  context_limit: number;
+  usage_ratio: number;
+  status: SessionHealthStatus;
+  model: string | null;
+  uncached_input_tokens: number;
+}
+
 export interface DashboardState {
   workspaces: Workspace[];
   active_workspace_id: string | null;
@@ -475,6 +490,7 @@ export interface DashboardState {
   graph: TopicGraph | null;
   global_redlines: Node[];
   sessions: SessionView[];
+  active_session_views?: ActiveSessionView[];
   proxy_telemetry: ProxyTelemetry;
   sawtooth_config: SawtoothConfig;
   settings: AppSettings;
@@ -485,10 +501,17 @@ export interface DashboardState {
 }
 
 export interface GraphUpdatedEvent {
-  workspace_id: string | null;
-  topic_id: string | null;
-  revision: number | null;
-  reason: string;
+  workspace_id?: string | null;
+  topic_id?: string | null;
+  revision?: number | null;
+  reason?: string;
+  previous_workspace_id?: string | null;
+  previous_topic_id?: string | null;
+  workspace_name?: string | null;
+  topic_title?: string | null;
+  source_tool?: ToolKind | null;
+  session_id?: string | null;
+  log_path?: string | null;
 }
 
 export type HandoffTarget = "antigravity" | "codex" | "claude";

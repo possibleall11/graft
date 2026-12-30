@@ -197,18 +197,25 @@ export function nodeStatusLabel(status: NodeStatus): string {
 }
 
 /**
- * Selects the highest-priority live session for the active workspace (or globally if none
- * match workspace yet), prioritizing active sessions and highest usage ratio.
+ * Selects the highest-priority live session for the active workspace/topic (or globally if
+ * none match workspace yet), prioritizing active sessions on the active topic first.
  */
 export function selectPrimarySession(
   sessions: SessionView[],
   activeWorkspaceId: string | null,
+  activeTopicId?: string | null,
 ): SessionView | null {
   if (sessions.length === 0) return null;
-  const scoped = activeWorkspaceId
+  const topicScoped =
+    activeWorkspaceId && activeTopicId
+      ? sessions.filter(
+          (s) => s.workspace_id === activeWorkspaceId && s.topic_id === activeTopicId,
+        )
+      : [];
+  const wsScoped = activeWorkspaceId
     ? sessions.filter((s) => s.workspace_id === activeWorkspaceId)
     : sessions;
-  const pool = scoped.length > 0 ? scoped : sessions;
+  const pool = topicScoped.length > 0 ? topicScoped : wsScoped.length > 0 ? wsScoped : sessions;
 
   const active = pool.filter((s) => s.is_active);
   const candidates = active.length > 0 ? active : pool;
@@ -232,7 +239,7 @@ export function shortenPath(fullPath: string): string {
  * avoiding stale `SessionView.status === "bloated"` after settings edits.
  */
 export function isSessionBloated(
-  session: SessionView | null | undefined,
+  session: { context_limit: number; usage_ratio: number } | null | undefined,
   bloatThreshold: number,
 ): boolean {
   if (!session || session.context_limit <= 0) return false;
@@ -280,25 +287,34 @@ export function isDistillerConfigured(
 
 /**
  * Selects the best tracked coding-agent session eligible for 1-click backfill for the
- * active workspace while strictly preserving workspace isolation:
- * 1. Prefer sessions belonging to `activeWorkspaceId`
- * 2. Fall back to unassigned sessions (`workspace_id === null`, e.g. Antigravity without cwd)
- * 3. Only pick from any workspace when `activeWorkspaceId` is null.
+ * active workspace/topic while strictly preserving workspace isolation:
+ * 1. Prefer sessions belonging to `(activeWorkspaceId, activeTopicId)`
+ * 2. Else prefer sessions belonging to `activeWorkspaceId`
+ * 3. Fall back to unassigned sessions (`workspace_id === null`, e.g. Antigravity without cwd)
+ * 4. Only pick from any workspace when `activeWorkspaceId` is null.
  */
 export function selectBackfillSession(
   sessions: SessionView[],
   activeWorkspaceId: string | null,
+  activeTopicId?: string | null,
 ): SessionView | null {
   const agentSessions = sessions.filter((s) => s.tool !== "human");
   if (agentSessions.length === 0) return null;
 
   let pool: SessionView[];
   if (activeWorkspaceId) {
-    const scoped = agentSessions.filter((s) => s.workspace_id === activeWorkspaceId);
+    const topicScoped = activeTopicId
+      ? agentSessions.filter(
+          (s) => s.workspace_id === activeWorkspaceId && s.topic_id === activeTopicId,
+        )
+      : [];
+    const wsScoped = agentSessions.filter((s) => s.workspace_id === activeWorkspaceId);
     pool =
-      scoped.length > 0
-        ? scoped
-        : agentSessions.filter((s) => s.workspace_id === null);
+      topicScoped.length > 0
+        ? topicScoped
+        : wsScoped.length > 0
+          ? wsScoped
+          : agentSessions.filter((s) => s.workspace_id === null);
   } else {
     pool = agentSessions;
   }

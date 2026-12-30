@@ -7,6 +7,7 @@ import {
   GRAFT_EVENTS,
   REDACTED_SECRET_SENTINEL,
   type AcceptOutcome,
+  type ActiveSessionView,
   type AgentSource,
   type AppSettings,
   type CausalChain,
@@ -36,6 +37,7 @@ import {
   type RejectionOutcome,
   type RuntimeInfo,
   type SawtoothConfig,
+  type Session,
   type SessionSnapshot,
   type Topic,
   type TopicGraph,
@@ -95,6 +97,9 @@ type MockListener<K extends MockEventName> = (payload: MockEventMap[K]) => void;
 
 interface MockStore {
   state: DashboardState;
+  allTopics: Topic[];
+  graphsByTopic: Record<string, { nodes: Node[]; edges: Edge[] }>;
+  redlinesByWorkspace: Record<string, Node[]>;
   manualFoldPending: boolean;
   integrations: IntegrationsStatus;
   realApiKey: string | null;
@@ -167,6 +172,112 @@ function syncMockTranslations(mock: MockStore): void {
     }
   }
   mock.state.translations = fresh;
+}
+
+function syncMockActiveSessionViews(mock: MockStore): void {
+  const wsById = new Map(mock.state.workspaces.map((w) => [w.id, w]));
+  const topicById = new Map(mock.allTopics.map((t) => [t.id, t]));
+  const activeSessions = mock.state.sessions
+    .filter((s) => s.is_active && s.tool !== "human")
+    .sort((a, b) => b.last_event_at.localeCompare(a.last_event_at))
+    .slice(0, 50);
+
+  const sharedCounts = new Map<string, number>();
+  for (const sess of activeSessions) {
+    if (sess.workspace_id && sess.topic_id) {
+      const ws = wsById.get(sess.workspace_id);
+      const rawTopic = topicById.get(sess.topic_id);
+      if (ws && rawTopic && rawTopic.workspace_id === sess.workspace_id) {
+        const key = `${sess.workspace_id}::${sess.topic_id}`;
+        sharedCounts.set(key, (sharedCounts.get(key) ?? 0) + 1);
+      }
+    }
+  }
+
+  const threshold = mock.state.settings.bloat_threshold || 0.45;
+  const views: ActiveSessionView[] = activeSessions.map((sv) => {
+    const {
+      context_limit,
+      usage_ratio,
+      model,
+      uncached_input_tokens,
+      ...session
+    } = sv;
+    const ws = session.workspace_id ? wsById.get(session.workspace_id) : undefined;
+    const rawTopic = session.topic_id ? topicById.get(session.topic_id) : undefined;
+    const resolvedTopic =
+      ws && rawTopic && rawTopic.workspace_id === session.workspace_id
+        ? rawTopic
+        : undefined;
+    const sharedCount =
+      ws && resolvedTopic && session.workspace_id && session.topic_id
+        ? (sharedCounts.get(`${session.workspace_id}::${session.topic_id}`) ?? 1)
+        : 0;
+    return {
+      session: structuredClone(session),
+      workspace_name: ws?.name ?? null,
+      topic_title: resolvedTopic?.title ?? null,
+      topic_archived: resolvedTopic?.status === "archived",
+      shared_topic_session_count: sharedCount,
+      context_limit,
+      usage_ratio,
+      status: context_limit > 0 && usage_ratio >= threshold ? "bloated" : "active",
+      model,
+      uncached_input_tokens,
+    };
+  });
+
+  mock.state.active_session_views = views;
+}
+
+function syncMockActiveWorkspaceProjection(mock: MockStore): void {
+  const wsId = mock.state.active_workspace_id;
+  const ws = wsId ? mock.state.workspaces.find((w) => w.id === wsId) ?? null : null;
+  if (!ws) {
+    mock.state.topics = [];
+    mock.state.active_topic_id = null;
+    mock.state.global_redlines = [];
+    mock.state.graph = null;
+    syncMockTranslations(mock);
+    syncMockActiveSessionViews(mock);
+    return;
+  }
+
+  const activeTopics = mock.allTopics.filter(
+    (t) => t.workspace_id === ws.id && t.status !== "archived",
+  );
+  mock.state.topics = activeTopics;
+
+  let resolvedTopic =
+    activeTopics.find((t) => t.id === ws.active_topic_id) ??
+    activeTopics.find((t) => t.id === mock.state.active_topic_id) ??
+    activeTopics[0] ??
+    null;
+  ws.active_topic_id = resolvedTopic?.id ?? null;
+  mock.state.active_topic_id = resolvedTopic?.id ?? null;
+
+  const redlines = mock.redlinesByWorkspace[ws.id] ?? [];
+  mock.state.global_redlines = redlines;
+
+  if (resolvedTopic) {
+    let bucket = mock.graphsByTopic[resolvedTopic.id];
+    if (!bucket) {
+      bucket = { nodes: [], edges: [] };
+      mock.graphsByTopic[resolvedTopic.id] = bucket;
+    }
+    mock.state.graph = {
+      workspace: ws,
+      topic: resolvedTopic,
+      nodes: bucket.nodes,
+      global_redlines: redlines,
+      edges: bucket.edges,
+    };
+  } else {
+    mock.state.graph = null;
+  }
+
+  syncMockTranslations(mock);
+  syncMockActiveSessionViews(mock);
 }
 
 function createInitialMockStore(): MockStore {
@@ -550,6 +661,7 @@ function createInitialMockStore(): MockStore {
     proxy_auto_start: true,
     proxy_port: 7788,
     auto_send_enter: false,
+    auto_follow_active_session: true,
     antigravity_app_name: "Antigravity",
     default_brief_token_budget: 1_800,
     bloat_threshold: 0.45,
@@ -649,7 +761,58 @@ function createInitialMockStore(): MockStore {
         model: "gpt-5.2-codex",
         uncached_input_tokens: 11_400,
       },
+      {
+        id: "sess-agy-2",
+        workspace_id: ws1Id,
+        topic_id: topic2Id,
+        tool: "antigravity",
+        external_session_id: "89c4f112-aa3e",
+        log_path: "~/.gemini/antigravity/brain/89c4f112/transcript.jsonl",
+        cwd: workspaces[0].root_path,
+        input_tokens: 58_200,
+        output_tokens: 2_840,
+        cached_tokens: 41_000,
+        total_tokens: 61_040,
+        byte_offset: 318_400,
+        line_cursor: 96,
+        epoch: 0,
+        is_active: true,
+        last_event_at: "2026-12-29T12:44:15.000Z",
+        created_at: "2026-12-29T10:15:00.000Z",
+        updated_at: "2026-12-29T12:44:15.000Z",
+        context_limit: 200_000,
+        usage_ratio: 58_200 / 200_000,
+        status: "active",
+        model: "gemini-2.5-pro",
+        uncached_input_tokens: 17_200,
+      },
+      {
+        id: "sess-cld-1",
+        workspace_id: ws2Id,
+        topic_id: topic3Id,
+        tool: "claude",
+        external_session_id: "claude-ir-091",
+        log_path: "~/.claude/projects/llvm-jit-sandbox/session-091.jsonl",
+        cwd: workspaces[1].root_path,
+        input_tokens: 74_500,
+        output_tokens: 4_120,
+        cached_tokens: 52_000,
+        total_tokens: 78_620,
+        byte_offset: 405_200,
+        line_cursor: 118,
+        epoch: 0,
+        is_active: true,
+        last_event_at: "2026-12-29T12:41:05.000Z",
+        created_at: "2026-12-29T09:30:00.000Z",
+        updated_at: "2026-12-29T12:41:05.000Z",
+        context_limit: 200_000,
+        usage_ratio: 74_500 / 200_000,
+        status: "active",
+        model: "claude-sonnet-4-5",
+        uncached_input_tokens: 22_500,
+      },
     ],
+    active_session_views: [],
     proxy_telemetry: {
       running: true,
       bind_addr: "127.0.0.1:7788",
@@ -761,8 +924,81 @@ function createInitialMockStore(): MockStore {
     integrations.codex_profile,
   ];
 
-  return {
+  const topic2Nodes: Node[] = [
+    {
+      id: "n-mcp-goal-1",
+      workspace_id: ws1Id,
+      topic_id: topic2Id,
+      kind: "goal",
+      title: "JSONL 增量提炼与人类权威锁并发隔离",
+      detail: "确保多窗口后台提炼稳定写入对应议题，严禁覆盖人工裁决。",
+      status: "accepted",
+      verdict_reason: "核心隔离边界已确认",
+      verdict_by: "human",
+      is_global_redline: false,
+      human_locked: true,
+      source_tool: "antigravity",
+      source_session_id: "sess-agy-2",
+      file_anchors: ["crates/graft-watcher/src/distiller.rs"],
+      confidence: 0.96,
+      created_at: "2026-12-29T10:18:00.000000Z",
+      updated_at: "2026-12-29T11:20:00.000000Z",
+    },
+    {
+      id: "n-mcp-prop-1",
+      workspace_id: ws1Id,
+      topic_id: topic2Id,
+      kind: "proposal",
+      title: "使用 session_id 绑定 sidecar 元数据持久化手动分流结果",
+      detail: "重启应用后保持手动改绑的 topic_id 与 manual_workspace_pinned 状态。",
+      status: "proposed",
+      verdict_reason: null,
+      verdict_by: "auto",
+      is_global_redline: false,
+      human_locked: false,
+      source_tool: "antigravity",
+      source_session_id: "sess-agy-2",
+      file_anchors: ["src-tauri/src/state.rs"],
+      confidence: 0.9,
+      created_at: "2026-12-29T11:05:00.000000Z",
+      updated_at: "2026-12-29T11:20:00.000000Z",
+    },
+  ];
+
+  const topic3Nodes: Node[] = [
+    {
+      id: "n-ir-goal-1",
+      workspace_id: ws2Id,
+      topic_id: topic3Id,
+      kind: "goal",
+      title: "评估 ARM64 JIT 线性扫描与图着色寄存器分配延迟",
+      detail: "在冷启动编译延迟 <8ms 约束下比较热点函数生成代码质量。",
+      status: "accepted",
+      verdict_reason: "基线目标",
+      verdict_by: "human",
+      is_global_redline: false,
+      human_locked: true,
+      source_tool: "claude",
+      source_session_id: "sess-cld-1",
+      file_anchors: ["src/regalloc/linear_scan.rs"],
+      confidence: 0.95,
+      created_at: "2026-12-28T10:30:00.000000Z",
+      updated_at: "2026-12-29T09:10:00.000000Z",
+    },
+  ];
+
+  const store: MockStore = {
     state,
+    allTopics: topics,
+    graphsByTopic: {
+      [topic1Id]: { nodes, edges },
+      [topic2Id]: { nodes: topic2Nodes, edges: [] },
+      [topic3Id]: { nodes: topic3Nodes, edges: [] },
+    },
+    redlinesByWorkspace: {
+      [ws1Id]: globalRedlines,
+      [ws2Id]: [],
+    },
     manualFoldPending: false,
     integrations,
     realApiKey: null,
@@ -771,6 +1007,8 @@ function createInitialMockStore(): MockStore {
     },
     listeners: new Map(),
   };
+  syncMockActiveWorkspaceProjection(store);
+  return store;
 }
 
 let _mock: MockStore | null = null;
@@ -900,7 +1138,7 @@ export const api = {
       return invokeCommand<DashboardState>("get_dashboard_state");
     }
     const mock = getMock();
-    syncMockTranslations(mock);
+    syncMockActiveWorkspaceProjection(mock);
     return structuredClone(mock.state);
   },
 
@@ -941,11 +1179,11 @@ export const api = {
       updated_at: ts,
     };
     mock.state.workspaces.unshift(ws);
+    mock.allTopics.unshift(topic);
+    mock.graphsByTopic[topicId] = { nodes: [], edges: [] };
+    mock.redlinesByWorkspace[id] = [];
     mock.state.active_workspace_id = id;
-    mock.state.topics = [topic];
-    mock.state.active_topic_id = topicId;
-    mock.state.global_redlines = [];
-    mock.state.graph = { workspace: ws, topic, nodes: [], global_redlines: [], edges: [] };
+    syncMockActiveWorkspaceProjection(mock);
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: id,
       topic_id: topicId,
@@ -963,6 +1201,7 @@ export const api = {
     const ws = mock.state.workspaces.find((w) => w.id === workspaceId);
     if (!ws) throw new Error(`workspace ${workspaceId} not found`);
     mock.state.active_workspace_id = ws.id;
+    syncMockActiveWorkspaceProjection(mock);
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: ws.id,
       topic_id: ws.active_topic_id,
@@ -977,7 +1216,7 @@ export const api = {
       return invokeCommand<Topic[]>("list_topics", { workspaceId, includeArchived });
     }
     return structuredClone(
-      getMock().state.topics.filter(
+      getMock().allTopics.filter(
         (t) => t.workspace_id === workspaceId && (includeArchived || t.status !== "archived"),
       ),
     );
@@ -988,9 +1227,11 @@ export const api = {
       return invokeCommand<Topic>("create_topic", { workspaceId, title, summary });
     }
     const mock = getMock();
+    const ws = mock.state.workspaces.find((w) => w.id === workspaceId);
+    if (!ws) throw new Error(`workspace ${workspaceId} not found`);
     const ts = nowIso();
     const topic: Topic = {
-      id: `topic-${Date.now()}`,
+      id: `topic-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       workspace_id: workspaceId,
       title: title.trim(),
       summary: summary?.trim() ?? "",
@@ -999,19 +1240,10 @@ export const api = {
       created_at: ts,
       updated_at: ts,
     };
-    mock.state.topics.unshift(topic);
-    mock.state.active_topic_id = topic.id;
-    const ws = mock.state.workspaces.find((w) => w.id === workspaceId);
-    if (ws) ws.active_topic_id = topic.id;
-    if (ws) {
-      mock.state.graph = {
-        workspace: ws,
-        topic,
-        nodes: [],
-        global_redlines: mock.state.global_redlines,
-        edges: [],
-      };
-    }
+    mock.allTopics.unshift(topic);
+    mock.graphsByTopic[topic.id] = { nodes: [], edges: [] };
+    ws.active_topic_id = topic.id;
+    syncMockActiveWorkspaceProjection(mock);
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: workspaceId,
       topic_id: topic.id,
@@ -1027,12 +1259,13 @@ export const api = {
     }
     const mock = getMock();
     const ws = mock.state.workspaces.find((w) => w.id === workspaceId);
-    const topic = mock.state.topics.find((t) => t.id === topicId);
+    const topic = mock.allTopics.find(
+      (t) => t.id === topicId && t.workspace_id === workspaceId && t.status !== "archived",
+    );
     if (!ws || !topic) throw new Error("workspace or topic not found");
     ws.active_topic_id = topic.id;
-    mock.state.active_topic_id = topic.id;
-    if (mock.state.graph) {
-      mock.state.graph = { ...mock.state.graph, topic };
+    if (mock.state.active_workspace_id === workspaceId) {
+      syncMockActiveWorkspaceProjection(mock);
     }
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: workspaceId,
@@ -1043,37 +1276,84 @@ export const api = {
     return structuredClone(ws);
   },
 
+  async rebindSessionTopic(
+    logPath: string,
+    workspaceId: string,
+    topicId: string,
+  ): Promise<Session> {
+    if (isTauriRuntime()) {
+      return invokeCommand<Session>("rebind_session_topic", {
+        logPath,
+        workspaceId,
+        topicId,
+      });
+    }
+    const mock = getMock();
+    const cleanLogPath = logPath.trim();
+    const cleanWorkspaceId = workspaceId.trim();
+    const cleanTopicId = topicId.trim();
+    if (!cleanLogPath) throw new Error("log_path cannot be empty");
+    const ws = mock.state.workspaces.find((w) => w.id === cleanWorkspaceId);
+    if (!ws) throw new Error(`workspace ${cleanWorkspaceId} not found`);
+    const topic = mock.allTopics.find((t) => t.id === cleanTopicId);
+    if (!topic) throw new Error(`topic ${cleanTopicId} not found`);
+    if (topic.workspace_id !== cleanWorkspaceId) {
+      throw new Error(`topic ${cleanTopicId} does not belong to workspace ${cleanWorkspaceId}`);
+    }
+    if (topic.status === "archived") {
+      throw new Error(`cannot rebind session to archived topic ${cleanTopicId}`);
+    }
+    const sess = mock.state.sessions.find((s) => s.log_path === cleanLogPath);
+    if (!sess) throw new Error(`session not found for log_path ${cleanLogPath}`);
+
+    sess.workspace_id = cleanWorkspaceId;
+    sess.topic_id = cleanTopicId;
+    sess.cwd = ws.root_path;
+    sess.updated_at = nowIso();
+    syncMockActiveSessionViews(mock);
+
+    const {
+      context_limit: _cl,
+      usage_ratio: _ur,
+      status: _st,
+      model: _md,
+      uncached_input_tokens: _ui,
+      ...plainSession
+    } = sess;
+
+    emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
+      workspace_id: cleanWorkspaceId,
+      topic_id: cleanTopicId,
+      revision: topic.revision,
+      reason: "session_rebound",
+      previous_workspace_id: null,
+      previous_topic_id: null,
+      workspace_name: ws.name,
+      topic_title: topic.title,
+      source_tool: sess.tool,
+      session_id: sess.id,
+      log_path: sess.log_path,
+    });
+    return structuredClone(plainSession);
+  },
+
   async archiveTopic(topicId: string): Promise<Topic> {
     if (isTauriRuntime()) {
       return invokeCommand<Topic>("archive_topic", { topicId });
     }
     const mock = getMock();
-    const topic = mock.state.topics.find((t) => t.id === topicId);
+    const topic = mock.allTopics.find((t) => t.id === topicId);
     if (!topic) throw new Error("topic not found");
     topic.status = "archived";
     topic.revision += 1;
-    mock.state.topics = mock.state.topics.filter((t) => t.id !== topicId);
-    const next = mock.state.topics[0] ?? null;
-    mock.state.active_topic_id = next?.id ?? null;
     const ws = mock.state.workspaces.find((w) => w.id === topic.workspace_id);
-    if (ws) {
+    if (ws && ws.active_topic_id === topicId) {
+      const next = mock.allTopics.find(
+        (t) => t.workspace_id === topic.workspace_id && t.status !== "archived",
+      );
       ws.active_topic_id = next?.id ?? null;
     }
-    if (next) {
-      if (mock.state.graph) {
-        mock.state.graph = { ...mock.state.graph, topic: next };
-      } else if (ws) {
-        mock.state.graph = {
-          workspace: ws,
-          topic: next,
-          nodes: [],
-          global_redlines: mock.state.global_redlines,
-          edges: [],
-        };
-      }
-    } else {
-      mock.state.graph = null;
-    }
+    syncMockActiveWorkspaceProjection(mock);
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: topic.workspace_id,
       topic_id: topic.id,
@@ -1571,6 +1851,7 @@ export const api = {
         sess.is_active = false;
       }
     }
+    syncMockActiveSessionViews(mock);
 
     emitMock(GRAFT_EVENTS.HANDOFF_RESULT, result);
     return result;
@@ -1772,6 +2053,7 @@ export const api = {
     mock.state.settings = redacted;
     mock.state.display_language = normalizedLang ?? "zh-CN";
     syncMockTranslations(mock);
+    syncMockActiveSessionViews(mock);
     emitMock(GRAFT_EVENTS.SETTINGS_UPDATED, structuredClone(redacted));
     return structuredClone(redacted);
   },
@@ -2100,16 +2382,10 @@ export const api = {
         created_at: ts,
         updated_at: ts,
       };
-      mock.state.topics.unshift(autoTopic);
+      mock.allTopics.unshift(autoTopic);
+      mock.graphsByTopic[autoTopic.id] = { nodes: [], edges: [] };
       ws.active_topic_id = autoTopic.id;
-      mock.state.active_topic_id = autoTopic.id;
-      mock.state.graph = {
-        workspace: ws,
-        topic: autoTopic,
-        nodes: [],
-        global_redlines: mock.state.global_redlines,
-        edges: [],
-      };
+      syncMockActiveWorkspaceProjection(mock);
       topicId = autoTopic.id;
     }
 

@@ -9,7 +9,9 @@ import {
   GitBranchPlus,
   Languages,
   Loader2,
+  Pin,
   Plus,
+  Radio,
   RotateCcw,
   SlidersHorizontal,
   Trash2,
@@ -18,6 +20,10 @@ import {
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, isTauriRuntime } from "./api";
+import {
+  ActiveSessionsStrip,
+  type SplitSessionResult,
+} from "./components/ActiveSessionsStrip";
 import { BriefDrawer } from "./components/BriefDrawer";
 import { GraftMark } from "./components/GraftMark";
 import { ReasoningTreeView } from "./components/ReasoningTreeView";
@@ -50,12 +56,14 @@ import {
 import { formatError } from "./lib/utils";
 import {
   GRAFT_EVENTS,
+  type ActiveSessionView,
   type AppSettings,
   type CreateNodePayload,
   type DashboardState,
   type DistillCompletedEvent,
   type DistillErrorEvent,
   type EdgeKind,
+  type GraphUpdatedEvent,
   type HandoffResult,
   type MainPanelMode,
   type Node,
@@ -64,6 +72,7 @@ import {
   type SawtoothConfig,
   type SessionSnapshot,
   type SessionView,
+  type ToolKind,
 } from "./types";
 
 interface StatusNoticeAction {
@@ -78,6 +87,17 @@ interface StatusNotice {
   tone: "neutral" | "warn";
   text: string;
   action?: StatusNoticeAction;
+}
+
+interface AutoFollowNotice {
+  id: number;
+  targetWorkspaceId: string | null;
+  targetTopicId: string | null;
+  workspaceName: string | null;
+  topicTitle: string | null;
+  sourceTool: ToolKind | null;
+  previousWorkspaceId: string | null;
+  previousTopicId: string | null;
 }
 
 interface BackfillTarget {
@@ -118,7 +138,23 @@ export function App() {
   const [backfillTarget, setBackfillTarget] = useState<BackfillTarget | null>(null);
   const backfilling = backfillTarget !== null;
   const [notice, setNotice] = useState<StatusNotice | null>(null);
+  const [autoFollowNotice, setAutoFollowNotice] = useState<AutoFollowNotice | null>(null);
+  const [revertingAutoFollow, setRevertingAutoFollow] = useState(false);
+  const [togglingAutoFollow, setTogglingAutoFollow] = useState(false);
+  const [settingsWriteBusy, setSettingsWriteBusy] = useState(false);
+  const [rebindPopoverOpen, setRebindPopoverOpen] = useState(false);
+  const [rebindDismissSignal, setRebindDismissSignal] = useState(0);
   const noticeTimerRef = useRef<number | null>(null);
+  const autoFollowTimerRef = useRef<number | null>(null);
+  const autoFollowNoticeSeqRef = useRef<number>(0);
+  const revertingAutoFollowRef = useRef(false);
+  const autoFollowToggleBusyRef = useRef(false);
+  const settingsWriteTailRef = useRef<Promise<unknown>>(Promise.resolve());
+  const settingsWriteCountRef = useRef(0);
+  const routingWriteTailRef = useRef<Promise<unknown>>(Promise.resolve());
+  const routingActionSeqRef = useRef<number>(0);
+  const routingInFlightRef = useRef<number>(0);
+  const refreshInFlightRef = useRef<number>(0);
   const refreshSeqRef = useRef<number>(0);
   const dashboardRef = useRef<DashboardState | null>(null);
   const primarySessionRef = useRef<SessionView | null>(null);
@@ -133,6 +169,25 @@ export function App() {
 
   dashboardRef.current = dashboard;
   settingsOpenRef.current = settingsOpen;
+
+  const dismissAutoFollowNotice = useCallback((onlyIfId?: number) => {
+    if (onlyIfId !== undefined) {
+      setAutoFollowNotice((cur) => {
+        if (!cur || cur.id !== onlyIfId) return cur;
+        if (autoFollowTimerRef.current !== null) {
+          window.clearTimeout(autoFollowTimerRef.current);
+          autoFollowTimerRef.current = null;
+        }
+        return null;
+      });
+      return;
+    }
+    if (autoFollowTimerRef.current !== null) {
+      window.clearTimeout(autoFollowTimerRef.current);
+      autoFollowTimerRef.current = null;
+    }
+    setAutoFollowNotice(null);
+  }, []);
 
   const showNotice = useCallback(
     (
@@ -155,8 +210,40 @@ export function App() {
     [],
   );
 
+  const dismissRebindPopover = useCallback(() => {
+    setRebindDismissSignal((n) => n + 1);
+  }, []);
+
+  // Serialize all `updateSettings` writes (toolbar toggle + SettingsSheet saves) through a
+  // single FIFO queue so concurrent reads/writes never clobber fields or wipe a new API key.
+  const runSerializedSettingsUpdate = useCallback(
+    <T,>(task: () => Promise<T>): Promise<T> => {
+      settingsWriteCountRef.current += 1;
+      setSettingsWriteBusy(true);
+      const run = settingsWriteTailRef.current
+        .catch(() => {})
+        .then(task)
+        .finally(() => {
+          settingsWriteCountRef.current = Math.max(0, settingsWriteCountRef.current - 1);
+          if (isMountedRef.current && settingsWriteCountRef.current === 0) {
+            setSettingsWriteBusy(false);
+          }
+        });
+      settingsWriteTailRef.current = run.catch(() => {});
+      return run;
+    },
+    [],
+  );
+
+  const saveSettingsSerialized = useCallback(
+    (payload: AppSettings): Promise<AppSettings> =>
+      runSerializedSettingsUpdate(() => api.updateSettings(payload)),
+    [runSerializedSettingsUpdate],
+  );
+
   const refreshDashboard = useCallback(async (): Promise<DashboardState | null> => {
     const seq = ++refreshSeqRef.current;
+    refreshInFlightRef.current += 1;
     try {
       const next = await api.getDashboardState();
       if (refreshSeqRef.current !== seq) return null;
@@ -168,6 +255,7 @@ export function App() {
       showNotice(`读取状态失败: ${formatError(err, "未知错误")}`, "warn");
       return null;
     } finally {
+      refreshInFlightRef.current = Math.max(0, refreshInFlightRef.current - 1);
       if (refreshSeqRef.current === seq) {
         setLoading(false);
       }
@@ -202,8 +290,17 @@ export function App() {
       try {
         await register(GRAFT_EVENTS.SESSION_UPDATED, (snap: SessionSnapshot) => {
           const current = dashboardRef.current;
+          const existingActiveView = (current?.active_session_views ?? []).find(
+            (v) => v.session.id === snap.session_id || v.session.log_path === snap.log_path,
+          );
+          const activeViewNeedsHydration =
+            snap.tool !== "human" &&
+            (!existingActiveView ||
+              existingActiveView.session.workspace_id !== snap.workspace_id ||
+              existingActiveView.session.topic_id !== snap.topic_id);
           const needsHydration =
             !current ||
+            activeViewNeedsHydration ||
             (snap.workspace_id != null &&
               (!current.active_workspace_id ||
                 !current.workspaces.some((w) => w.id === snap.workspace_id))) ||
@@ -245,7 +342,59 @@ export function App() {
             const nextSessions = [...prev.sessions];
             if (idx >= 0) nextSessions[idx] = updated;
             else nextSessions.unshift(updated);
-            return { ...prev, sessions: nextSessions };
+
+            let nextActiveViews = prev.active_session_views;
+            if (Array.isArray(prev.active_session_views)) {
+              const avIdx = prev.active_session_views.findIndex(
+                (v) => v.session.id === snap.session_id || v.session.log_path === snap.log_path,
+              );
+              if (avIdx >= 0) {
+                const prevView = prev.active_session_views[avIdx];
+                const bindingChanged =
+                  prevView.session.workspace_id !== snap.workspace_id ||
+                  prevView.session.topic_id !== snap.topic_id;
+                // Keep prior binding tuple intact until `refreshDashboard()` swaps labels &
+                // `shared_topic_session_count` atomically so phantom 1-member shared clusters
+                // never flash mid-transition.
+                const updatedView: ActiveSessionView = {
+                  ...prevView,
+                  session: {
+                    ...prevView.session,
+                    id: snap.session_id,
+                    workspace_id: bindingChanged
+                      ? prevView.session.workspace_id
+                      : snap.workspace_id,
+                    topic_id: bindingChanged ? prevView.session.topic_id : snap.topic_id,
+                    tool: snap.tool,
+                    external_session_id: snap.external_session_id,
+                    log_path: snap.log_path,
+                    cwd: bindingChanged ? prevView.session.cwd : snap.cwd,
+                    input_tokens: snap.last_input_tokens,
+                    output_tokens: snap.last_output_tokens,
+                    cached_tokens: snap.cached_tokens,
+                    total_tokens: snap.total_tokens,
+                    byte_offset: snap.cursor_offset,
+                    line_cursor: snap.line_cursor,
+                    is_active: true,
+                    last_event_at: snap.last_event_at,
+                    updated_at: snap.last_event_at,
+                  },
+                  context_limit: snap.context_limit,
+                  usage_ratio: snap.usage_ratio,
+                  status: snap.status,
+                  model: snap.model,
+                  uncached_input_tokens: snap.uncached_input_tokens,
+                };
+                nextActiveViews = [...prev.active_session_views];
+                nextActiveViews[avIdx] = updatedView;
+              }
+            }
+
+            return {
+              ...prev,
+              sessions: nextSessions,
+              active_session_views: nextActiveViews,
+            };
           });
 
           if (needsHydration) {
@@ -253,8 +402,72 @@ export function App() {
           }
         });
 
-        await register(GRAFT_EVENTS.GRAPH_UPDATED, () => {
-          void refreshDashboard();
+        await register(GRAFT_EVENTS.GRAPH_UPDATED, (ev: GraphUpdatedEvent) => {
+          const refreshPromise = refreshDashboard();
+          if (ev?.reason === "auto_follow_session") {
+            const noticeId = ++autoFollowNoticeSeqRef.current;
+            const current = dashboardRef.current;
+            const targetWorkspaceId = ev.workspace_id ?? null;
+            const targetTopicId = ev.topic_id ?? null;
+            const initialWorkspaceName =
+              ev.workspace_name?.trim() ||
+              (targetWorkspaceId
+                ? current?.workspaces.find((w) => w.id === targetWorkspaceId)?.name ?? null
+                : null);
+            const initialTopicTitle =
+              ev.topic_title?.trim() ||
+              (targetTopicId && targetWorkspaceId === current?.active_workspace_id
+                ? current?.topics.find((t) => t.id === targetTopicId)?.title ?? null
+                : null);
+
+            if (autoFollowTimerRef.current !== null) {
+              window.clearTimeout(autoFollowTimerRef.current);
+              autoFollowTimerRef.current = null;
+            }
+            setBriefFocusNodeId(null);
+            setRejectTarget(null);
+            setClearConfirmOpen(false);
+            setAutoFollowNotice({
+              id: noticeId,
+              targetWorkspaceId,
+              targetTopicId,
+              workspaceName: initialWorkspaceName,
+              topicTitle: initialTopicTitle,
+              sourceTool: ev.source_tool ?? null,
+              previousWorkspaceId: ev.previous_workspace_id ?? null,
+              previousTopicId: ev.previous_topic_id ?? null,
+            });
+
+            autoFollowTimerRef.current = window.setTimeout(() => {
+              autoFollowTimerRef.current = null;
+              setAutoFollowNotice((cur) => (cur?.id === noticeId ? null : cur));
+            }, 8_000);
+
+            if (!initialWorkspaceName || !initialTopicTitle) {
+              void refreshPromise.then((next) => {
+                if (!isMountedRef.current || !next) return;
+                const resolvedWs =
+                  (targetWorkspaceId
+                    ? next.workspaces.find((w) => w.id === targetWorkspaceId)?.name ?? null
+                    : null) ?? null;
+                const resolvedTopic =
+                  (targetTopicId
+                    ? next.topics.find((t) => t.id === targetTopicId)?.title ??
+                      (next.graph?.topic.id === targetTopicId ? next.graph.topic.title : null)
+                    : null) ?? null;
+                if (!resolvedWs && !resolvedTopic) return;
+                setAutoFollowNotice((cur) =>
+                  cur && cur.id === noticeId
+                    ? {
+                        ...cur,
+                        workspaceName: cur.workspaceName ?? resolvedWs,
+                        topicTitle: cur.topicTitle ?? resolvedTopic,
+                      }
+                    : cur,
+                );
+              });
+            }
+          }
         });
 
         await register(GRAFT_EVENTS.DISTILL_COMPLETED, (ev: DistillCompletedEvent) => {
@@ -361,10 +574,17 @@ export function App() {
       translatingRef.current = false;
       clearingRef.current = false;
       backfillingRef.current = false;
+      revertingAutoFollowRef.current = false;
+      autoFollowToggleBusyRef.current = false;
       inFlightBackfillRef.current = null;
       recentBackfillRef.current = null;
       refreshSeqRef.current += 1;
+      routingActionSeqRef.current += 1;
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+      if (autoFollowTimerRef.current !== null) {
+        window.clearTimeout(autoFollowTimerRef.current);
+        autoFollowTimerRef.current = null;
+      }
       for (const unlisten of unlisteners) unlisten();
     };
   }, [refreshDashboard, showNotice]);
@@ -391,15 +611,23 @@ export function App() {
     };
   }, [openMenu]);
 
+  // Dismiss portaled rebind popover whenever any overlay/menu opens
+  useEffect(() => {
+    if (openMenu || settingsOpen || briefOpen || rejectTarget) {
+      dismissRebindPopover();
+    }
+  }, [briefOpen, dismissRebindPopover, openMenu, rejectTarget, settingsOpen]);
+
   // Switch between Tree (440px) and DAG (760px) window modes
   const handleSwitchMode = useCallback(async (nextMode: MainPanelMode) => {
+    dismissRebindPopover();
     setViewMode(nextMode);
     try {
       await api.setMainPanelMode(nextMode);
     } catch {
       // ignore resize error in non-Tauri preview
     }
-  }, []);
+  }, [dismissRebindPopover]);
 
   // Keyboard shortcuts (`⌘1` Tree, `⌘2` DAG, `⌘B` Brief, `⌘,` Settings)
   useEffect(() => {
@@ -486,25 +714,20 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [briefOpen, clearConfirmOpen, openMenu, rejectTarget, settingsOpen]);
 
-  const visibleSessions = useMemo(() => {
-    const all = dashboard?.sessions ?? [];
-    const scoped = dashboard?.active_workspace_id
-      ? all.filter((s) => s.workspace_id === dashboard.active_workspace_id)
-      : all;
-    const pool = scoped.length > 0 ? scoped : all;
-    const active = pool.filter((s) => s.is_active);
-    return (active.length > 0 ? active : pool).slice(0, 3);
-  }, [dashboard?.active_workspace_id, dashboard?.sessions]);
+  const activeSessionViews = dashboard?.active_session_views ?? [];
 
   const primarySession = useMemo(
     () =>
       selectBackfillSession(
         dashboard?.sessions ?? [],
         dashboard?.active_workspace_id ?? null,
+        dashboard?.active_topic_id ?? null,
       ),
-    [dashboard?.active_workspace_id, dashboard?.sessions],
+    [dashboard?.active_topic_id, dashboard?.active_workspace_id, dashboard?.sessions],
   );
   primarySessionRef.current = primarySession;
+
+  const autoFollowEnabled = dashboard?.settings.auto_follow_active_session ?? true;
 
   const distillerConfig = dashboard?.settings.distiller ?? null;
   const distillerConfigured = useMemo(
@@ -561,16 +784,120 @@ export function App() {
     return count;
   }, [rejectTarget, topicEdges, topicNodes]);
 
+  // Shared FIFO-serialized, stale-guarded routing switcher (workspace + optional topic).
+  // Returns `true` only when this call completed as the latest routing action; superseded
+  // or unmounted calls return `false` without leaking stale errors or warnings.
+  const switchWorkspaceAndTopic = useCallback(
+    (
+      targetWorkspaceId: string,
+      targetTopicId: string | null,
+      options?: {
+        force?: boolean;
+        warnOnMissingTopic?: boolean;
+        keepAutoFollowNoticeUntilSettled?: boolean;
+      },
+    ): Promise<boolean> => {
+      const seq = ++routingActionSeqRef.current;
+      routingInFlightRef.current += 1;
+      if (!options?.keepAutoFollowNoticeUntilSettled) {
+        dismissAutoFollowNotice();
+      }
+      setOpenMenu(null);
+      setClearConfirmOpen(false);
+      dismissRebindPopover();
+
+      const task = routingWriteTailRef.current
+        .catch(() => {})
+        .then(async (): Promise<boolean> => {
+          if (!isMountedRef.current || routingActionSeqRef.current !== seq) {
+            return false;
+          }
+
+          let didSwitchWorkspace = false;
+          const currentWorkspaceId = dashboardRef.current?.active_workspace_id ?? null;
+          const currentTopicId = dashboardRef.current?.active_topic_id ?? null;
+          const mustForce =
+            Boolean(options?.force) ||
+            routingInFlightRef.current > 1 ||
+            refreshInFlightRef.current > 0;
+          const workspaceChanged = mustForce || targetWorkspaceId !== currentWorkspaceId;
+
+          if (workspaceChanged) {
+            try {
+              await api.setActiveWorkspace(targetWorkspaceId);
+            } catch (err) {
+              if (!isMountedRef.current || routingActionSeqRef.current !== seq) {
+                return false;
+              }
+              throw err;
+            }
+            didSwitchWorkspace = true;
+            if (!isMountedRef.current || routingActionSeqRef.current !== seq) {
+              return false;
+            }
+          }
+
+          if (
+            targetTopicId &&
+            (mustForce || didSwitchWorkspace || targetTopicId !== currentTopicId)
+          ) {
+            try {
+              await api.setActiveTopic(targetWorkspaceId, targetTopicId);
+            } catch (err) {
+              if (!isMountedRef.current || routingActionSeqRef.current !== seq) {
+                return false;
+              }
+              if (didSwitchWorkspace) {
+                setBriefFocusNodeId(null);
+                setRejectTarget(null);
+                await refreshDashboard();
+                if (!isMountedRef.current || routingActionSeqRef.current !== seq) {
+                  return false;
+                }
+              }
+              if (options?.warnOnMissingTopic) {
+                showNotice(
+                  `已切回工作区，但原议题不可用: ${formatError(err, "可能已归档或删除")}`,
+                  "warn",
+                );
+                return true;
+              }
+              throw err;
+            }
+            if (!isMountedRef.current || routingActionSeqRef.current !== seq) {
+              return false;
+            }
+          }
+
+          setBriefFocusNodeId(null);
+          setRejectTarget(null);
+          await refreshDashboard();
+          return isMountedRef.current && routingActionSeqRef.current === seq;
+        })
+        .finally(() => {
+          routingInFlightRef.current = Math.max(0, routingInFlightRef.current - 1);
+        });
+
+      routingWriteTailRef.current = task.catch(() => {});
+      return task;
+    },
+    [dismissAutoFollowNotice, dismissRebindPopover, refreshDashboard, showNotice],
+  );
+
   // Workspace & Topic CRUD handlers
   const handleSelectWorkspace = async (workspaceId: string) => {
     setOpenMenu(null);
     setClearConfirmOpen(false);
-    if (workspaceId === dashboard?.active_workspace_id) return;
+    dismissAutoFollowNotice();
+    if (
+      workspaceId === dashboard?.active_workspace_id &&
+      refreshInFlightRef.current === 0 &&
+      routingInFlightRef.current === 0
+    ) {
+      return;
+    }
     try {
-      await api.setActiveWorkspace(workspaceId);
-      setBriefFocusNodeId(null);
-      setRejectTarget(null);
-      await refreshDashboard();
+      await switchWorkspaceAndTopic(workspaceId, null, { force: true });
     } catch (err) {
       showNotice(formatError(err, "切换工作区失败"), "warn");
     }
@@ -581,6 +908,7 @@ export function App() {
     const path = newWorkspacePath.trim();
     if (!path || menuBusy) return;
     setClearConfirmOpen(false);
+    dismissAutoFollowNotice();
     setMenuBusy(true);
     try {
       await api.createWorkspace(path);
@@ -600,12 +928,17 @@ export function App() {
   const handleSelectTopic = async (topicId: string) => {
     setOpenMenu(null);
     setClearConfirmOpen(false);
-    if (!dashboard?.active_workspace_id || topicId === dashboard.active_topic_id) return;
+    dismissAutoFollowNotice();
+    if (!dashboard?.active_workspace_id) return;
+    if (
+      topicId === dashboard.active_topic_id &&
+      refreshInFlightRef.current === 0 &&
+      routingInFlightRef.current === 0
+    ) {
+      return;
+    }
     try {
-      await api.setActiveTopic(dashboard.active_workspace_id, topicId);
-      setBriefFocusNodeId(null);
-      setRejectTarget(null);
-      await refreshDashboard();
+      await switchWorkspaceAndTopic(dashboard.active_workspace_id, topicId, { force: true });
     } catch (err) {
       showNotice(formatError(err, "切换议题失败"), "warn");
     }
@@ -616,6 +949,7 @@ export function App() {
     const title = newTopicTitle.trim();
     if (!title || !dashboard?.active_workspace_id || menuBusy) return;
     setClearConfirmOpen(false);
+    dismissAutoFollowNotice();
     setMenuBusy(true);
     try {
       await api.createTopic(dashboard.active_workspace_id, title);
@@ -631,6 +965,162 @@ export function App() {
       setMenuBusy(false);
     }
   };
+
+  const handleRevertAutoFollow = useCallback(async () => {
+    const cur = autoFollowNotice;
+    if (!cur?.previousWorkspaceId || revertingAutoFollowRef.current) return;
+    if (autoFollowTimerRef.current !== null) {
+      window.clearTimeout(autoFollowTimerRef.current);
+      autoFollowTimerRef.current = null;
+    }
+    revertingAutoFollowRef.current = true;
+    setRevertingAutoFollow(true);
+    try {
+      await switchWorkspaceAndTopic(cur.previousWorkspaceId, cur.previousTopicId, {
+        force: true,
+        warnOnMissingTopic: true,
+        keepAutoFollowNoticeUntilSettled: true,
+      });
+      if (isMountedRef.current) {
+        dismissAutoFollowNotice(cur.id);
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        dismissAutoFollowNotice(cur.id);
+        showNotice(formatError(err, "切回原工作区失败"), "warn");
+      }
+    } finally {
+      revertingAutoFollowRef.current = false;
+      if (isMountedRef.current) {
+        setRevertingAutoFollow(false);
+      }
+    }
+  }, [
+    autoFollowNotice,
+    dismissAutoFollowNotice,
+    showNotice,
+    switchWorkspaceAndTopic,
+  ]);
+
+  const handleToggleAutoFollow = useCallback(async () => {
+    if (autoFollowToggleBusyRef.current || settingsWriteCountRef.current > 0) return;
+    const currentSettings = dashboardRef.current?.settings;
+    if (!currentSettings) return;
+
+    const targetEnabled = !currentSettings.auto_follow_active_session;
+    autoFollowToggleBusyRef.current = true;
+    setTogglingAutoFollow(true);
+    try {
+      await runSerializedSettingsUpdate(async () => {
+        // Read latest persisted settings inside the serialized critical section so an
+        // immediately preceding SettingsSheet save (e.g. new API key) is never clobbered.
+        let baseSettings = dashboardRef.current?.settings ?? currentSettings;
+        try {
+          baseSettings = await api.getSettings();
+        } catch {
+          // Fall back to latest dashboard settings snapshot if transient read fails
+        }
+        const saved = await api.updateSettings({
+          ...baseSettings,
+          auto_follow_active_session: targetEnabled,
+        });
+        if (isMountedRef.current) {
+          dashboardRef.current = dashboardRef.current
+            ? { ...dashboardRef.current, settings: saved }
+            : dashboardRef.current;
+          setDashboard((prev) => (prev ? { ...prev, settings: saved } : prev));
+        }
+        return saved;
+      });
+    } catch (err) {
+      if (isMountedRef.current) {
+        showNotice(formatError(err, "更新自动跟随模式失败"), "warn");
+      }
+    } finally {
+      autoFollowToggleBusyRef.current = false;
+      if (isMountedRef.current) {
+        setTogglingAutoFollow(false);
+      }
+    }
+  }, [runSerializedSettingsUpdate, showNotice]);
+
+  const handleJumpToSession = useCallback(
+    async (view: ActiveSessionView) => {
+      const targetWsId = view.session.workspace_id;
+      if (!targetWsId) return;
+      const targetTopicId = view.topic_archived ? null : view.session.topic_id;
+      try {
+        const applied = await switchWorkspaceAndTopic(targetWsId, targetTopicId, { force: true });
+        if (applied && view.topic_archived && isMountedRef.current) {
+          showNotice("该会话原绑定议题已归档，请点击右侧分流图标重新指定活跃议题", "warn");
+        }
+      } catch (err) {
+        if (isMountedRef.current) {
+          showNotice(formatError(err, "跳转至会话议题失败"), "warn");
+        }
+      }
+    },
+    [showNotice, switchWorkspaceAndTopic],
+  );
+
+  const handleRebindSession = useCallback(
+    async (
+      view: ActiveSessionView,
+      workspaceId: string,
+      topicId: string,
+      topicTitleHint?: string,
+    ) => {
+      await api.rebindSessionTopic(view.session.log_path, workspaceId, topicId);
+      const next = await refreshDashboard();
+      if (!isMountedRef.current) return;
+      const wsName =
+        next?.workspaces.find((w) => w.id === workspaceId)?.name ??
+        dashboardRef.current?.workspaces.find((w) => w.id === workspaceId)?.name ??
+        "工作区";
+      const topicTitle =
+        next?.active_session_views?.find((v) => v.session.id === view.session.id)?.topic_title ??
+        next?.topics.find((t) => t.id === topicId)?.title ??
+        topicTitleHint?.trim() ??
+        "目标议题";
+      showNotice(`已将 ${toolBadge(view.session.tool)} 会话绑定至「${wsName} · ${topicTitle}」`);
+    },
+    [refreshDashboard, showNotice],
+  );
+
+  const handleSplitSessionToNewTopic = useCallback(
+    async (
+      view: ActiveSessionView,
+      workspaceId: string,
+      topicTitle: string,
+    ): Promise<SplitSessionResult> => {
+      const isActiveWorkspace = workspaceId === dashboardRef.current?.active_workspace_id;
+      if (isActiveWorkspace) {
+        dismissAutoFollowNotice();
+      }
+      const created = await api.createTopic(workspaceId, topicTitle);
+      if (isMountedRef.current && workspaceId === dashboardRef.current?.active_workspace_id) {
+        setBriefFocusNodeId(null);
+        setRejectTarget(null);
+        setClearConfirmOpen(false);
+      }
+      try {
+        await api.rebindSessionTopic(view.session.log_path, workspaceId, created.id);
+      } catch (err) {
+        await refreshDashboard();
+        return {
+          status: "rebind_failed",
+          createdTopic: created,
+          errorMessage: formatError(err, "改绑会话至新话题失败"),
+        };
+      }
+      await refreshDashboard();
+      if (isMountedRef.current) {
+        showNotice(`已将 ${toolBadge(view.session.tool)} 会话拆分至新话题「${created.title}」`);
+      }
+      return { status: "ok", createdTopic: created };
+    },
+    [dismissAutoFollowNotice, refreshDashboard, showNotice],
+  );
 
   const handleArchiveTopic = async (topicId: string) => {
     if (menuBusy) return;
@@ -1485,65 +1975,173 @@ export function App() {
       </header>
 
       {/* ==================================================================== */}
-      {/* COMPACT LIVE CONTEXT & SAWTOOTH STRIP                                */}
+      {/* AUTO-FOLLOW NOTICE WITH 1-CLICK 切回                                  */}
+      {/* ==================================================================== */}
+      <AnimatePresence initial={false}>
+        {autoFollowNotice && (() => {
+          const targetLabel =
+            autoFollowNotice.workspaceName && autoFollowNotice.topicTitle
+              ? `${autoFollowNotice.workspaceName} · ${autoFollowNotice.topicTitle}`
+              : autoFollowNotice.workspaceName ?? autoFollowNotice.topicTitle;
+          const noticeText = targetLabel
+            ? `已自动切换至「${targetLabel}」`
+            : "已自动切换至最新活跃会话";
+          return (
+            <motion.div
+              key={autoFollowNotice.id}
+              data-tauri-drag-region="false"
+              initial={BLUR_SWAP_INITIAL}
+              animate={BLUR_SWAP_ANIMATE}
+              exit={BLUR_SWAP_EXIT}
+              transition={BLUR_SWAP_TRANSITION}
+              className="flex shrink-0 items-center justify-between gap-2 border-b border-black/[0.08] border-l-2 border-l-neutral-900/75 px-3 py-1.5 text-[11px] text-neutral-700 dark:border-white/[0.10] dark:border-l-neutral-100/75 dark:text-neutral-200"
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                {autoFollowNotice.sourceTool && (
+                  <span className="shrink-0 rounded border border-black/[0.10] px-1 py-[0.5px] font-mono text-[9px] font-medium leading-none text-neutral-600 dark:border-white/[0.12] dark:text-neutral-300">
+                    {toolBadge(autoFollowNotice.sourceTool)}
+                  </span>
+                )}
+                <span title={noticeText} className="truncate leading-snug">
+                  {noticeText}
+                </span>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                {autoFollowNotice.previousWorkspaceId && (
+                  <button
+                    type="button"
+                    data-tauri-drag-region="false"
+                    disabled={revertingAutoFollow}
+                    onClick={() => void handleRevertAutoFollow()}
+                    className="inline-flex h-5 items-center gap-1 rounded border border-black/[0.14] px-1.5 text-[10px] font-medium text-neutral-900 transition-colors hover:bg-black/[0.06] active:scale-[0.97] disabled:opacity-45 dark:border-white/[0.16] dark:text-neutral-100 dark:hover:bg-white/[0.08]"
+                  >
+                    {revertingAutoFollow ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" strokeWidth={1.25} />
+                    ) : (
+                      <RotateCcw className="h-2.5 w-2.5" strokeWidth={1.25} />
+                    )}
+                    <span>切回</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-tauri-drag-region="false"
+                  onClick={() => dismissAutoFollowNotice()}
+                  aria-label="关闭自动切换提示"
+                  className="flex h-4 w-4 items-center justify-center rounded text-neutral-400 transition-colors hover:bg-black/[0.05] hover:text-neutral-900 dark:text-neutral-500 dark:hover:bg-white/[0.08] dark:hover:text-neutral-100"
+                >
+                  <X className="h-3 w-3" strokeWidth={1.25} />
+                </button>
+              </div>
+            </motion.div>
+          );
+        })()}
+      </AnimatePresence>
+
+      {/* ==================================================================== */}
+      {/* MULTI-ACTIVE-SESSION STRIP (Shared vs Split Topics + Rebind Popover) */}
+      {/* ==================================================================== */}
+      <ActiveSessionsStrip
+        activeSessionViews={activeSessionViews}
+        workspaces={dashboard?.workspaces ?? []}
+        activeWorkspaceId={dashboard?.active_workspace_id ?? null}
+        activeTopicId={dashboard?.active_topic_id ?? null}
+        activeWorkspaceTopics={dashboard?.topics ?? []}
+        bloatThreshold={bloatThreshold}
+        compact={viewMode === "tree"}
+        dismissSignal={rebindDismissSignal}
+        reanchorKey={autoFollowNotice ? "shown" : "hidden"}
+        onJumpToSession={handleJumpToSession}
+        onRebindSession={handleRebindSession}
+        onSplitSessionToNewTopic={handleSplitSessionToNewTopic}
+        onPopoverOpenChange={setRebindPopoverOpen}
+      />
+
+      {/* ==================================================================== */}
+      {/* COMPACT LIVE CONTEXT, AUTO-FOLLOW TOGGLE & SAWTOOTH STRIP            */}
       {/* ==================================================================== */}
       <section className="flex shrink-0 flex-col gap-1.5 border-b border-black/[0.08] px-3 py-2 dark:border-white/[0.10]">
-        {/* Active Sessions Row + Distiller Status Tag + 1-Click Session Backfill */}
-        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
-            {visibleSessions.length === 0 ? (
-              <span className="font-mono text-[10.5px] text-neutral-400 dark:text-neutral-500">
-                等待监听本地会话日志 (Antigravity / Codex / Claude Code)…
+        {/* Primary Session Token Gauge + Auto-Follow Toggle + Distiller + 1-Click Backfill */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            {!primarySession ? (
+              <span className="truncate font-mono text-[10px] text-neutral-400 dark:text-neutral-500">
+                等待监听本地会话…
               </span>
-            ) : (
-              visibleSessions.map((sess) => {
-                const parts = toCompactTokenParts(sess.input_tokens);
-                const ratio = Math.min(1, Math.max(0, sess.usage_ratio));
-                const bloated = isSessionBloated(sess, bloatThreshold);
-                return (
-                  <div
-                    key={sess.id}
-                    className="flex items-center gap-1.5"
-                    title={`${toolBadge(sess.tool)} · ${sess.input_tokens.toLocaleString()} / ${sess.context_limit.toLocaleString()} tok${sess.model ? ` · ${sess.model}` : ""}`}
+            ) : (() => {
+              const parts = toCompactTokenParts(primarySession.input_tokens);
+              const ratio = Math.min(1, Math.max(0, primarySession.usage_ratio));
+              const bloated = isSessionBloated(primarySession, bloatThreshold);
+              return (
+                <div
+                  className="flex min-w-0 items-center gap-1.5"
+                  title={`${toolBadge(primarySession.tool)} · ${primarySession.input_tokens.toLocaleString()} / ${primarySession.context_limit.toLocaleString()} tok${primarySession.model ? ` · ${primarySession.model}` : ""}`}
+                >
+                  <span className="rounded border border-black/[0.09] px-1 py-[0.5px] font-mono text-[9.5px] font-medium text-neutral-600 dark:border-white/[0.11] dark:text-neutral-300">
+                    {toolBadge(primarySession.tool)}
+                  </span>
+                  <span
+                    className={`font-mono text-[11px] font-medium tabular-nums ${
+                      bloated
+                        ? "text-amber-700 dark:text-amber-400"
+                        : "text-[#111113] dark:text-[#F5F5F7]"
+                    }`}
                   >
-                    <span className="rounded border border-black/[0.09] px-1 py-[0.5px] font-mono text-[9.5px] font-medium text-neutral-600 dark:border-white/[0.11] dark:text-neutral-300">
-                      {toolBadge(sess.tool)}
-                    </span>
-                    <span
-                      className={`font-mono text-[11px] font-medium tabular-nums ${
+                    <NumberFlow
+                      value={parts.value}
+                      suffix={parts.suffix}
+                      format={{
+                        minimumFractionDigits: parts.fractionDigits,
+                        maximumFractionDigits: parts.fractionDigits,
+                      }}
+                    />
+                  </span>
+                  <div className="h-[2px] w-9 shrink-0 overflow-hidden rounded-full bg-black/[0.09] dark:bg-white/[0.11]">
+                    <div
+                      style={{ width: `${Math.max(4, Math.round(ratio * 100))}%` }}
+                      className={`h-full transition-[width] duration-300 ${
                         bloated
-                          ? "text-amber-700 dark:text-amber-400"
-                          : "text-[#111113] dark:text-[#F5F5F7]"
+                          ? "bg-amber-600 dark:bg-amber-400"
+                          : "bg-neutral-900 dark:bg-neutral-100"
                       }`}
-                    >
-                      <NumberFlow
-                        value={parts.value}
-                        suffix={parts.suffix}
-                        format={{
-                          minimumFractionDigits: parts.fractionDigits,
-                          maximumFractionDigits: parts.fractionDigits,
-                        }}
-                      />
-                    </span>
-                    <div className="h-[2px] w-10 overflow-hidden rounded-full bg-black/[0.09] dark:bg-white/[0.11]">
-                      <div
-                        style={{ width: `${Math.max(4, Math.round(ratio * 100))}%` }}
-                        className={`h-full transition-[width] duration-300 ${
-                          bloated
-                            ? "bg-amber-600 dark:bg-amber-400"
-                            : "bg-neutral-900 dark:bg-neutral-100"
-                        }`}
-                      />
-                    </div>
+                    />
                   </div>
-                );
-              })
-            )}
+                </div>
+              );
+            })()}
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div data-tauri-drag-region="false" className="flex shrink-0 items-center gap-1">
+            {/* Auto-Follow Mode Toggle (自动跟随 / 已固定) */}
             <button
               type="button"
+              data-tauri-drag-region="false"
+              disabled={!dashboard || togglingAutoFollow || settingsWriteBusy}
+              aria-pressed={!autoFollowEnabled}
+              onClick={() => void handleToggleAutoFollow()}
+              title={
+                autoFollowEnabled
+                  ? "自动跟随已开启：收到新对话轮次时自动切换工作区与议题（点击切换为固定）"
+                  : "已固定当前视图：后台会话不会自动切换工作区与议题（点击恢复自动跟随）"
+              }
+              className={`flex h-5 shrink-0 items-center gap-1 rounded border px-1.5 text-[10px] font-medium transition-all active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${
+                autoFollowEnabled
+                  ? "border-black/[0.09] text-neutral-600 hover:bg-black/[0.04] hover:text-neutral-950 dark:border-white/[0.11] dark:text-neutral-300 dark:hover:bg-white/[0.06] dark:hover:text-white"
+                  : "border-black/[0.20] bg-black/[0.07] text-[#111113] hover:bg-black/[0.10] dark:border-white/[0.22] dark:bg-white/[0.11] dark:text-[#F5F5F7] dark:hover:bg-white/[0.15]"
+              }`}
+            >
+              {autoFollowEnabled ? (
+                <Radio className="h-2.5 w-2.5 shrink-0" strokeWidth={1.25} />
+              ) : (
+                <Pin className="h-2.5 w-2.5 shrink-0" strokeWidth={1.25} />
+              )}
+              <span>{autoFollowEnabled ? "自动跟随" : "已固定"}</span>
+            </button>
+
+            <button
+              type="button"
+              data-tauri-drag-region="false"
               onClick={() => openSettings("distiller")}
               title={
                 distillerConfigured
@@ -1568,6 +2166,7 @@ export function App() {
 
             <button
               type="button"
+              data-tauri-drag-region="false"
               disabled={backfilling || clearingAutoNodes || !primarySession}
               onClick={() => void handleBackfillSession(primarySession?.log_path)}
               title={
@@ -1908,7 +2507,12 @@ export function App() {
               translations={translations}
               showOriginal={showOriginal}
               escapeDisabled={Boolean(
-                rejectTarget || briefOpen || settingsOpen || openMenu || clearConfirmOpen,
+                rejectTarget ||
+                  briefOpen ||
+                  settingsOpen ||
+                  openMenu ||
+                  clearConfirmOpen ||
+                  rebindPopoverOpen,
               )}
               onAccept={handleAcceptNode}
               onRequestReject={(node) => setRejectTarget(node)}
@@ -1957,6 +2561,8 @@ export function App() {
             accessibilityGranted={dashboard.accessibility_granted}
             cliDistillers={dashboard.cli_distillers ?? []}
             resolvedDisplayLanguage={resolvedDisplayLanguage}
+            settingsWriteBusy={settingsWriteBusy}
+            saveSettings={saveSettingsSerialized}
             onClose={() => setSettingsOpen(false)}
             onSettingsUpdated={(nextSettings) => {
               const prevLang = dashboardRef.current?.settings.display_language ?? null;
