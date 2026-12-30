@@ -1136,4 +1136,135 @@ mod tests {
         }
         assert_eq!(pet_win.rect, startup);
     }
+
+    #[test]
+    fn wider_borderless_team_pet_dimensions_right_anchor_and_clamp_cleanly() {
+        // Default startup anchor (280x204) sitting 20px from right edge of 1440px screen (right = 1420).
+        let (init_x, init_y) = compute_initial_pill_position(
+            PILL_DEFAULT_WIDTH,
+            PILL_DEFAULT_HEIGHT,
+            STANDARD_WORK_AREA,
+        );
+        let startup = WindowRect {
+            x: init_x,
+            y: init_y,
+            width: PILL_DEFAULT_WIDTH,
+            height: PILL_DEFAULT_HEIGHT,
+        };
+        let mut mac_win = MockMacOsWindow { rect: startup };
+
+        // 1. Top-right anchored transitions across wider borderless team pet sizes
+        //    (explicitly covering 308x232, 348x238, 376x248 as well as All-Hands 368x256).
+        let team_pet_sizes = [
+            (308.0, 232.0),
+            (348.0, 238.0),
+            (376.0, 248.0),
+            (368.0, 256.0),
+            (304.0, 236.0),
+            (352.0, 244.0),
+            (PILL_DEFAULT_WIDTH, PILL_DEFAULT_HEIGHT),
+        ];
+        for (w, h) in team_pet_sizes {
+            let next =
+                compute_pill_resize_rect(mac_win.rect, w, h, true, STANDARD_WORK_AREA).unwrap();
+            apply_logical_rect_with_ops(&mut mac_win, next).unwrap();
+            assert_eq!(mac_win.rect.width, w);
+            assert_eq!(mac_win.rect.height, h);
+            assert_eq!(mac_win.rect.x, 1420.0 - w);
+            assert_eq!(mac_win.rect.x + mac_win.rect.width, 1420.0);
+            assert_eq!(mac_win.rect.y, 41.0);
+            assert!(mac_win.rect.x >= STANDARD_WORK_AREA.x);
+            assert!(mac_win.rect.x + mac_win.rect.width <= STANDARD_WORK_AREA.right());
+            assert!(mac_win.rect.y + mac_win.rect.height <= STANDARD_WORK_AREA.bottom());
+        }
+        assert_eq!(mac_win.rect, startup);
+
+        // 2. Bottom-edge clamping inside STANDARD_WORK_AREA (bottom = 900) for all wider sizes.
+        let near_bottom = WindowRect {
+            x: 1140.0,
+            y: 696.0,
+            width: PILL_DEFAULT_WIDTH,
+            height: PILL_DEFAULT_HEIGHT,
+        };
+        for (w, h) in [(308.0, 232.0), (348.0, 238.0), (376.0, 248.0), (368.0, 256.0)] {
+            let clamped =
+                compute_pill_resize_rect(near_bottom, w, h, true, STANDARD_WORK_AREA).unwrap();
+            assert_eq!(clamped.width, w);
+            assert_eq!(clamped.height, h);
+            assert_eq!(clamped.x, 1420.0 - w);
+            assert_eq!(clamped.x + clamped.width, 1420.0);
+            assert_eq!(clamped.y, STANDARD_WORK_AREA.bottom() - h);
+            assert_eq!(clamped.y + clamped.height, STANDARD_WORK_AREA.bottom());
+        }
+
+        // 3. Negative secondary monitor left + bottom clamping for widest team pet (376x248).
+        let left_monitor = WorkArea {
+            x: -1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let near_left_bottom = WindowRect {
+            x: -1900.0,
+            y: 880.0,
+            width: PILL_DEFAULT_WIDTH,
+            height: PILL_DEFAULT_HEIGHT,
+        };
+        let left_clamped =
+            compute_pill_resize_rect(near_left_bottom, 376.0, 248.0, true, left_monitor).unwrap();
+        assert_eq!(left_clamped.x, -1920.0);
+        assert_eq!(left_clamped.y, 1080.0 - 248.0);
+        assert_eq!(left_clamped.width, 376.0);
+        assert_eq!(left_clamped.height, 248.0);
+
+        // 4. Tiny monitor (320x240): 308x232 fits cleanly, 348x238 clamps width, 376x248 clamps both.
+        let tiny_320 = WorkArea {
+            x: 10.0,
+            y: 20.0,
+            width: 320.0,
+            height: 240.0,
+        };
+        let r_308 = compute_pill_resize_rect(startup, 308.0, 232.0, true, tiny_320).unwrap();
+        assert_eq!(r_308.width, 308.0);
+        assert_eq!(r_308.height, 232.0);
+        assert!(r_308.x >= tiny_320.x && r_308.x + r_308.width <= tiny_320.right());
+        assert!(r_308.y >= tiny_320.y && r_308.y + r_308.height <= tiny_320.bottom());
+
+        let r_348 = compute_pill_resize_rect(r_308, 348.0, 238.0, true, tiny_320).unwrap();
+        assert_eq!(r_348.width, 320.0);
+        assert_eq!(r_348.height, 238.0);
+        assert_eq!(r_348.x, 10.0);
+        assert!(r_348.y >= tiny_320.y && r_348.y + r_348.height <= tiny_320.bottom());
+
+        let r_376 = compute_pill_resize_rect(r_348, 376.0, 248.0, true, tiny_320).unwrap();
+        assert_eq!(
+            r_376,
+            WindowRect {
+                x: 10.0,
+                y: 20.0,
+                width: 320.0,
+                height: 240.0,
+            }
+        );
+
+        // 5. Ultra-tiny monitor (240x180): all wider team pet sizes clamp strictly inside bounds.
+        let ultra_tiny = WorkArea {
+            x: 0.0,
+            y: 25.0,
+            width: 240.0,
+            height: 180.0,
+        };
+        for (w, h) in [(308.0, 232.0), (348.0, 238.0), (376.0, 248.0)] {
+            let clamped = compute_pill_resize_rect(startup, w, h, true, ultra_tiny).unwrap();
+            assert_eq!(
+                clamped,
+                WindowRect {
+                    x: 0.0,
+                    y: 25.0,
+                    width: 240.0,
+                    height: 180.0,
+                }
+            );
+        }
+    }
 }

@@ -26,11 +26,23 @@ use crate::state::ActiveSessionView;
 /// Sessions active within the last 5 minutes (300s) classify as `Running`.
 pub const RUNNING_WINDOW_SECS: i64 = 300;
 
-/// Sessions active within the last 60 minutes (3600s) classify as `Recent`.
-pub const RECENT_WINDOW_SECS: i64 = 3600;
+/// Sessions active within the last 6 hours (21600s) classify as `Recent`.
+pub const RECENT_WINDOW_SECS: i64 = 21_600;
+
+/// Waiting/inactive visibility cutoff (60 minutes) for Claude Code and Codex subagents.
+pub const SUBAGENT_WAITING_WINDOW_SECS: i64 = 3600;
+
+/// Recently completed subagent visibility cutoff (30 minutes) for Antigravity swarm
+/// workers (`killed` / `COMPLETED`) and parent `invoke_subagent` calls.
+pub const RECENT_COMPLETED_SUBAGENT_WINDOW_SECS: i64 = 1800;
 
 /// Maximum subagents surfaced per parent session.
 pub const MAX_SUBAGENTS_PER_PARENT: usize = 16;
+
+/// Maximum `SubagentStatus::Completed` subagents surfaced per parent session
+/// (strictly prioritized after all `Working` and `Waiting` subagents within
+/// `MAX_SUBAGENTS_PER_PARENT`).
+pub const MAX_COMPLETED_SUBAGENTS_PER_PARENT: usize = 6;
 
 /// Maximum byte size allowed when reading Antigravity `members.json` / `plan.json`.
 pub const MAX_SWARM_JSON_BYTES: u64 = 256 * 1024;
@@ -76,8 +88,8 @@ const MAX_CACHE_ENTRIES: usize = 128;
 #[serde(rename_all = "snake_case")]
 pub enum SessionLiveness {
     Running, // <= 5 min (300s) since last_event_at OR has >= 1 Working subagent
-    Recent,  // <= 60 min (3600s) since last_event_at OR has >= 1 Waiting subagent
-    Idle,    // > 60 min and no working/waiting subagent
+    Recent,  // <= 6 hours (21600s) since last_event_at OR has >= 1 Waiting subagent
+    Idle,    // > 6 hours and no working/waiting subagent (Completed never promotes!)
 }
 
 /// Live activity status for a discovered subagent/swarm worker.
@@ -271,8 +283,9 @@ pub fn format_utc_rfc3339(dt: DateTime<Utc>) -> String {
 /// Classify a session's liveness tier using `last_event_at` and its attached subagents:
 /// - `Running`: `now - last_event_at <= 300s` (future skew clamps cleanly as `Running`)
 ///   OR has at least one `SubagentStatus::Working` subagent.
-/// - `Recent`: `now - last_event_at <= 3600s` OR has at least one `SubagentStatus::Waiting` subagent.
-/// - `Idle`: otherwise.
+/// - `Recent`: `now - last_event_at <= 21600s` (6 hours) OR has at least one
+///   `SubagentStatus::Waiting` subagent.
+/// - `Idle`: otherwise (`SubagentStatus::Completed` NEVER promotes an `Idle` session).
 pub fn classify_session_liveness(
     last_event_at: &str,
     subagents: &[SubagentActivityView],
@@ -324,7 +337,6 @@ fn compare_subagents(a: &SubagentActivityView, b: &SubagentActivityView) -> Orde
     a.status
         .cmp(&b.status)
         .then_with(|| compare_timestamp_desc(&a.updated_at, &b.updated_at))
-        .then_with(|| a.name.cmp(&b.name))
         .then_with(|| a.id.cmp(&b.id))
 }
 
@@ -633,6 +645,20 @@ pub fn discover_subagents_for_session_at(
 
     let mut subagents: Vec<SubagentActivityView> = dedup.into_values().collect();
     subagents.sort_by(compare_subagents);
+
+    // Cap `Completed` subagents to at most `MAX_COMPLETED_SUBAGENTS_PER_PARENT` (6) per parent,
+    // strictly prioritized AFTER all `Working` and `Waiting` subagents within
+    // `MAX_SUBAGENTS_PER_PARENT` (16) so active workers are never crowded out.
+    let mut completed_seen = 0usize;
+    subagents.retain(|sub| {
+        if sub.status == SubagentStatus::Completed {
+            if completed_seen >= MAX_COMPLETED_SUBAGENTS_PER_PARENT {
+                return false;
+            }
+            completed_seen += 1;
+        }
+        true
+    });
     subagents.truncate(MAX_SUBAGENTS_PER_PARENT);
     subagents
 }
@@ -693,10 +719,21 @@ fn discover_antigravity_subagents(
             {
                 if let Ok(root) = serde_json::from_slice::<Value>(&members_bytes) {
                     if let Some(members_map) = root.get("members").and_then(Value::as_object) {
-                        // Collect and prioritize qualifying non-killed members BEFORE peeking
-                        // worker transcripts so pathological `members.json` files stay strictly bounded.
-                        let mut candidates: Vec<(&String, &serde_json::Map<String, Value>, SubagentStatus)> =
-                            Vec::new();
+                        // Partition qualifying members into active (`Working`/`Waiting`) vs
+                        // completed (`killed`/`KILLED`/`COMPLETED`/`DONE`) BEFORE peeking worker
+                        // transcripts so large historical `members.json` files stay strictly
+                        // bounded and old killed workers never crowd out recently finished ones.
+                        let mut active_candidates: Vec<(
+                            &String,
+                            &serde_json::Map<String, Value>,
+                            SubagentStatus,
+                        )> = Vec::new();
+                        let mut completed_candidates: Vec<(
+                            &String,
+                            &serde_json::Map<String, Value>,
+                            bool, // require_worker_transcript (true for killed workers)
+                        )> = Vec::new();
+
                         for (member_name, member_val) in members_map {
                             let Some(member_obj) = member_val.as_object() else {
                                 continue;
@@ -719,14 +756,6 @@ fn discover_antigravity_subagents(
                                 continue;
                             }
 
-                            // Skip KILLED members.
-                            if member_obj
-                                .get("killed")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                            {
-                                continue;
-                            }
                             let phase = member_obj
                                 .get("phase")
                                 .and_then(Value::as_str)
@@ -735,9 +764,19 @@ fn discover_antigravity_subagents(
                                 .get("desired_state")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
-                            if phase.eq_ignore_ascii_case("KILLED")
-                                || desired_state.eq_ignore_ascii_case("KILLED")
-                            {
+                            let is_killed = member_obj
+                                .get("killed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                                || phase.eq_ignore_ascii_case("KILLED")
+                                || desired_state.eq_ignore_ascii_case("KILLED");
+
+                            if is_killed {
+                                // Never surface killed `monitor` bots (coordinator already skipped).
+                                if member_name.eq_ignore_ascii_case("monitor") {
+                                    continue;
+                                }
+                                completed_candidates.push((member_name, member_obj, true));
                                 continue;
                             }
 
@@ -750,52 +789,26 @@ fn discover_antigravity_subagents(
                                 continue;
                             };
 
-                            // Include `"monitor"` ONLY if actively `Working`; skip waiting monitor bot.
+                            // Include `"monitor"` ONLY if actively `Working`; skip waiting/completed monitor bot.
                             if member_name.eq_ignore_ascii_case("monitor")
                                 && status != SubagentStatus::Working
                             {
                                 continue;
                             }
 
-                            candidates.push((member_name, member_obj, status));
+                            if status == SubagentStatus::Completed {
+                                completed_candidates.push((member_name, member_obj, false));
+                            } else {
+                                active_candidates.push((member_name, member_obj, status));
+                            }
                         }
 
-                        candidates.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(b.0)));
-                        candidates.truncate(MAX_SUBAGENTS_PER_PARENT * 2);
-
-                        for (member_name, member_obj, status) in candidates {
-                            let raw_conv_id = member_obj
-                                .get("conversation_id")
-                                .and_then(Value::as_str)
-                                .map(str::trim);
-
-                            // Peek worker transcript tail (strictly single-segment conversation_id!).
-                            let safe_conv_id = raw_conv_id.filter(|cid| {
-                                is_safe_single_segment(cid) && *cid != layout.parent_conv_id
-                            });
-                            let (current_focus, worker_mtime) = match safe_conv_id {
-                                Some(cid) => peek_antigravity_worker_focus(&layout.brain_dir, cid),
-                                None => (None, None),
-                            };
-
-                            // Guard against long-abandoned/crashed swarms (>60m stale on disk).
-                            let effective_mtime = match (worker_mtime, members_mtime) {
-                                (Some(w), Some(m)) => Some(w.max(m)),
-                                (Some(w), None) => Some(w),
-                                (None, Some(m)) => Some(m),
-                                (None, None) => None,
-                            };
-                            if let Some(st) = effective_mtime {
-                                let dt = DateTime::<Utc>::from(st);
-                                if (now - dt).num_seconds() > RECENT_WINDOW_SECS {
-                                    continue;
-                                }
-                            }
-
-                            let updated_at = effective_mtime
-                                .map(|st| format_utc_rfc3339(DateTime::<Utc>::from(st)))
-                                .unwrap_or_else(|| format_utc_rfc3339(now));
-
+                        let mut push_swarm_member = |member_name: &String,
+                                                     member_obj: &serde_json::Map<String, Value>,
+                                                     safe_conv_id: Option<&str>,
+                                                     status: SubagentStatus,
+                                                     current_focus: Option<String>,
+                                                     updated_at: String| {
                             let raw_role = plan_tasks
                                 .get(member_name)
                                 .map(String::as_str)
@@ -830,6 +843,141 @@ fn discover_antigravity_subagents(
                                     .map(|f| truncate_chars(&f, MAX_SUBAGENT_FOCUS_CHARS)),
                                 updated_at,
                             });
+                        };
+
+                        // Active (`Working` / `Waiting`) workers: prioritize `Working < Waiting`.
+                        active_candidates.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(b.0)));
+                        active_candidates.truncate(MAX_SUBAGENTS_PER_PARENT * 2);
+
+                        for (member_name, member_obj, status) in active_candidates {
+                            let raw_conv_id = member_obj
+                                .get("conversation_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim);
+
+                            // Peek worker transcript tail (strictly single-segment conversation_id!).
+                            let safe_conv_id = raw_conv_id.filter(|cid| {
+                                is_safe_single_segment(cid) && *cid != layout.parent_conv_id
+                            });
+                            let (current_focus, worker_mtime) = match safe_conv_id {
+                                Some(cid) => peek_antigravity_worker_focus(&layout.brain_dir, cid),
+                                None => (None, None),
+                            };
+
+                            // Guard against long-abandoned/crashed swarms (>6h stale on disk).
+                            let effective_mtime = match (worker_mtime, members_mtime) {
+                                (Some(w), Some(m)) => Some(w.max(m)),
+                                (Some(w), None) => Some(w),
+                                (None, Some(m)) => Some(m),
+                                (None, None) => None,
+                            };
+                            if let Some(st) = effective_mtime {
+                                let dt = DateTime::<Utc>::from(st);
+                                if (now - dt).num_seconds() > RECENT_WINDOW_SECS {
+                                    continue;
+                                }
+                            }
+
+                            let updated_at = effective_mtime
+                                .map(|st| format_utc_rfc3339(DateTime::<Utc>::from(st)))
+                                .unwrap_or_else(|| format_utc_rfc3339(now));
+
+                            push_swarm_member(
+                                member_name,
+                                member_obj,
+                                safe_conv_id,
+                                status,
+                                current_focus,
+                                updated_at,
+                            );
+                        }
+
+                        // Recently completed / killed workers (`mtime <= 30 min`):
+                        // Symlink-safe `lstat` pre-filter first so historical killed workers never
+                        // trigger unnecessary reads or alphabetically starve recent completions.
+                        struct CompletedSwarmCandidate<'a> {
+                            member_name: &'a String,
+                            member_obj: &'a serde_json::Map<String, Value>,
+                            safe_conv_id: Option<&'a str>,
+                            require_worker_transcript: bool,
+                            precheck_mtime: SystemTime,
+                        }
+
+                        let mut recent_completed: Vec<CompletedSwarmCandidate<'_>> = Vec::new();
+                        for (member_name, member_obj, require_worker_transcript) in
+                            completed_candidates.into_iter().take(MAX_DIR_ENTRIES_SCAN)
+                        {
+                            let raw_conv_id = member_obj
+                                .get("conversation_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim);
+                            let safe_conv_id = raw_conv_id.filter(|cid| {
+                                is_safe_single_segment(cid) && *cid != layout.parent_conv_id
+                            });
+                            let stat_mtime = safe_conv_id.and_then(|cid| {
+                                stat_antigravity_worker_transcript_mtime(&layout.brain_dir, cid)
+                            });
+                            let precheck_mtime = if require_worker_transcript {
+                                stat_mtime
+                            } else {
+                                stat_mtime.or(members_mtime)
+                            };
+                            let Some(st) = precheck_mtime else {
+                                continue;
+                            };
+                            let dt = DateTime::<Utc>::from(st);
+                            if (now - dt).num_seconds() > RECENT_COMPLETED_SUBAGENT_WINDOW_SECS {
+                                continue;
+                            }
+                            recent_completed.push(CompletedSwarmCandidate {
+                                member_name,
+                                member_obj,
+                                safe_conv_id,
+                                require_worker_transcript,
+                                precheck_mtime: st,
+                            });
+                        }
+
+                        recent_completed.sort_by(|a, b| {
+                            b.precheck_mtime
+                                .cmp(&a.precheck_mtime)
+                                .then_with(|| a.member_name.cmp(b.member_name))
+                        });
+
+                        let mut completed_added = 0usize;
+                        for cand in recent_completed
+                            .into_iter()
+                            .take(MAX_COMPLETED_SUBAGENTS_PER_PARENT * 2)
+                        {
+                            if completed_added >= MAX_COMPLETED_SUBAGENTS_PER_PARENT {
+                                break;
+                            }
+                            let (current_focus, worker_mtime) = match cand.safe_conv_id {
+                                Some(cid) => peek_antigravity_worker_focus(&layout.brain_dir, cid),
+                                None => (None, None),
+                            };
+                            let effective_mtime = if cand.require_worker_transcript {
+                                worker_mtime
+                            } else {
+                                worker_mtime.or(members_mtime)
+                            };
+                            let Some(st) = effective_mtime else {
+                                continue;
+                            };
+                            let dt = DateTime::<Utc>::from(st);
+                            if (now - dt).num_seconds() > RECENT_COMPLETED_SUBAGENT_WINDOW_SECS {
+                                continue;
+                            }
+
+                            push_swarm_member(
+                                cand.member_name,
+                                cand.member_obj,
+                                cand.safe_conv_id,
+                                SubagentStatus::Completed,
+                                current_focus,
+                                format_utc_rfc3339(dt),
+                            );
+                            completed_added += 1;
                         }
                     }
                 }
@@ -837,7 +985,8 @@ fn discover_antigravity_subagents(
         }
     }
 
-    // 1b. Parent `transcript.jsonl` tail peek for recent `invoke_subagent` calls (<= 60 min).
+    // 1b. Parent `transcript.jsonl` tail peek for recent `invoke_subagent` calls (<= 30 min):
+    //     <= 5 min -> `Working`, 5m..=30m -> `Completed`.
     if let Some((tail_bytes, file_mtime)) =
         read_file_tail_bounded(log_path, MAX_PARENT_TAIL_BYTES)
     {
@@ -864,14 +1013,14 @@ fn discover_antigravity_subagents(
                 continue;
             };
             let age_secs = (now - event_dt).num_seconds();
-            if age_secs > RECENT_WINDOW_SECS {
+            if age_secs > RECENT_COMPLETED_SUBAGENT_WINDOW_SECS {
                 continue;
             }
 
             let status = if age_secs <= RUNNING_WINDOW_SECS {
                 SubagentStatus::Working
             } else {
-                SubagentStatus::Waiting
+                SubagentStatus::Completed
             };
 
             for tc in tool_calls {
@@ -996,26 +1145,48 @@ fn load_antigravity_plan_tasks(plan_path: &Path) -> HashMap<String, String> {
     tasks
 }
 
+fn resolve_antigravity_worker_transcript_path(
+    brain_dir: &Path,
+    worker_conv_id: &str,
+) -> Option<PathBuf> {
+    if !is_safe_single_segment(worker_conv_id) {
+        return None;
+    }
+    let worker_dir = brain_dir.join(worker_conv_id);
+    if !is_real_dir(&worker_dir) {
+        return None;
+    }
+    let sysgen_dir = worker_dir.join(".system_generated");
+    if !is_real_dir(&sysgen_dir) {
+        return None;
+    }
+    let logs_dir = sysgen_dir.join("logs");
+    if !is_real_dir(&logs_dir) {
+        return None;
+    }
+    Some(logs_dir.join("transcript.jsonl"))
+}
+
+fn stat_antigravity_worker_transcript_mtime(
+    brain_dir: &Path,
+    worker_conv_id: &str,
+) -> Option<SystemTime> {
+    let transcript_path = resolve_antigravity_worker_transcript_path(brain_dir, worker_conv_id)?;
+    fs::symlink_metadata(&transcript_path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .and_then(|m| m.modified().ok())
+}
+
 fn peek_antigravity_worker_focus(
     brain_dir: &Path,
     worker_conv_id: &str,
 ) -> (Option<String>, Option<SystemTime>) {
-    if !is_safe_single_segment(worker_conv_id) {
+    let Some(transcript_path) =
+        resolve_antigravity_worker_transcript_path(brain_dir, worker_conv_id)
+    else {
         return (None, None);
-    }
-    let worker_dir = brain_dir.join(worker_conv_id);
-    if !is_real_dir(&worker_dir) {
-        return (None, None);
-    }
-    let sysgen_dir = worker_dir.join(".system_generated");
-    if !is_real_dir(&sysgen_dir) {
-        return (None, None);
-    }
-    let logs_dir = sysgen_dir.join("logs");
-    if !is_real_dir(&logs_dir) {
-        return (None, None);
-    }
-    let transcript_path = logs_dir.join("transcript.jsonl");
+    };
     let Some((tail_bytes, mtime)) =
         read_file_tail_bounded(&transcript_path, MAX_SUBAGENT_TAIL_BYTES)
     else {
@@ -1107,7 +1278,7 @@ fn discover_claude_subagents(session: &Session, now: DateTime<Utc>) -> Vec<Subag
             continue;
         };
         let dt = DateTime::<Utc>::from(mtime);
-        if (now - dt).num_seconds() > RECENT_WINDOW_SECS {
+        if (now - dt).num_seconds() > SUBAGENT_WAITING_WINDOW_SECS {
             continue;
         }
         let stem = name_str.trim_end_matches(".jsonl").to_string();
@@ -1395,7 +1566,7 @@ fn discover_codex_subagents(session: &Session, now: DateTime<Utc>) -> Vec<Subage
                     continue;
                 };
                 let dt = DateTime::<Utc>::from(mtime);
-                if (now - dt).num_seconds() > RECENT_WINDOW_SECS {
+                if (now - dt).num_seconds() > SUBAGENT_WAITING_WINDOW_SECS {
                     continue;
                 }
                 let stem = name_str.trim_end_matches(".jsonl").to_string();
@@ -1563,7 +1734,7 @@ fn discover_codex_subagents(session: &Session, now: DateTime<Utc>) -> Vec<Subage
                     continue;
                 };
                 let age_secs = (now - event_dt).num_seconds();
-                if age_secs > RECENT_WINDOW_SECS {
+                if age_secs > SUBAGENT_WAITING_WINDOW_SECS {
                     continue;
                 }
 
@@ -2369,7 +2540,8 @@ mod tests {
         let parent_conv = "coord-inv";
         let now = Utc::now();
         let ts_recent = format_utc_rfc3339(now - ChronoDuration::seconds(90));
-        let ts_wait = format_utc_rfc3339(now - ChronoDuration::minutes(25));
+        let ts_completed = format_utc_rfc3339(now - ChronoDuration::minutes(25));
+        let ts_past_30m = format_utc_rfc3339(now - ChronoDuration::minutes(35));
         let ts_old = format_utc_rfc3339(now - ChronoDuration::minutes(90));
 
         let parent_transcript = brain
@@ -2378,7 +2550,7 @@ mod tests {
             .join("logs")
             .join("transcript.jsonl");
         let log_content = format!(
-            "{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n",
             serde_json::json!({
                 "created_at": ts_recent,
                 "tool_calls": [{
@@ -2402,13 +2574,24 @@ mod tests {
                 }]
             }),
             serde_json::json!({
-                "created_at": ts_wait,
+                "created_at": ts_completed,
                 "tool_calls": [{
                     "name": "invoke_subagent",
                     "args": {
                         "Role": "\"Design Reviewer\"",
                         "TypeName": "\"reviewer\"",
                         "Prompt": "\"Review CSS layout\""
+                    }
+                }]
+            }),
+            serde_json::json!({
+                "created_at": ts_past_30m,
+                "tool_calls": [{
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Role": "\"Expired Bot\"",
+                        "TypeName": "\"stale\"",
+                        "Prompt": "\"Past 30m completed window\""
                     }
                 }]
             }),
@@ -2468,8 +2651,9 @@ mod tests {
         );
 
         let reviewer = subs.iter().find(|s| s.name == "Design Reviewer").unwrap();
-        assert_eq!(reviewer.status, SubagentStatus::Waiting);
+        assert_eq!(reviewer.status, SubagentStatus::Completed);
 
+        assert!(!subs.iter().any(|s| s.name == "Expired Bot"));
         assert!(!subs.iter().any(|s| s.name == "Ancient Bot"));
 
         let _ = fs::remove_dir_all(&root);
@@ -2700,20 +2884,28 @@ mod tests {
             SessionLiveness::Running
         );
 
-        // Exact 5 min boundary = Running; 301s = Recent.
+        // Exact 5 min boundary = Running; 3m = Running; 301s = Recent.
+        let at_3m = format_utc_rfc3339(now - ChronoDuration::minutes(3));
         let at_5m = format_utc_rfc3339(now - ChronoDuration::seconds(300));
         let past_5m = format_utc_rfc3339(now - ChronoDuration::seconds(301));
+        assert_eq!(classify_session_liveness(&at_3m, &[], now), SessionLiveness::Running);
         assert_eq!(classify_session_liveness(&at_5m, &[], now), SessionLiveness::Running);
         assert_eq!(classify_session_liveness(&past_5m, &[], now), SessionLiveness::Recent);
 
-        // Exact 60 min boundary = Recent; 3601s = Idle.
-        let at_60m = format_utc_rfc3339(now - ChronoDuration::seconds(3600));
-        let past_60m = format_utc_rfc3339(now - ChronoDuration::seconds(3601));
-        assert_eq!(classify_session_liveness(&at_60m, &[], now), SessionLiveness::Recent);
-        assert_eq!(classify_session_liveness(&past_60m, &[], now), SessionLiveness::Idle);
+        // 6-hour active work window: 90m, 3h, and exact 6h (21600s) = Recent; 21601s & 7h = Idle.
+        let at_90m = format_utc_rfc3339(now - ChronoDuration::minutes(90));
+        let at_3h = format_utc_rfc3339(now - ChronoDuration::hours(3));
+        let at_6h = format_utc_rfc3339(now - ChronoDuration::seconds(21_600));
+        let past_6h = format_utc_rfc3339(now - ChronoDuration::seconds(21_601));
+        let at_7h = format_utc_rfc3339(now - ChronoDuration::hours(7));
+        assert_eq!(classify_session_liveness(&at_90m, &[], now), SessionLiveness::Recent);
+        assert_eq!(classify_session_liveness(&at_3h, &[], now), SessionLiveness::Recent);
+        assert_eq!(classify_session_liveness(&at_6h, &[], now), SessionLiveness::Recent);
+        assert_eq!(classify_session_liveness(&past_6h, &[], now), SessionLiveness::Idle);
+        assert_eq!(classify_session_liveness(&at_7h, &[], now), SessionLiveness::Idle);
 
-        // Old timestamp elevated by Working -> Running, Waiting -> Recent, Completed -> Idle.
-        let old_ts = format_utc_rfc3339(now - ChronoDuration::hours(4));
+        // Old (>6h) timestamp elevated by Working -> Running, Waiting -> Recent; Completed NEVER promotes!
+        let old_ts = format_utc_rfc3339(now - ChronoDuration::hours(7));
         assert_eq!(
             classify_session_liveness(&old_ts, &[make_sub(SubagentStatus::Working)], now),
             SessionLiveness::Running
@@ -3398,6 +3590,627 @@ mod tests {
         assert_eq!(rooms.len(), 1);
         assert_eq!(rooms[0].subagents.len(), expected_total);
         assert_eq!(rooms[0].active_subagent_count, expected_total);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antigravity_recently_killed_workers_surface_as_completed_with_30m_cutoff_and_guards() {
+        let root = temp_test_dir("ag-recent-killed");
+        let brain = root.join("brain");
+        let parent_conv = "coord-completed";
+        let now = Utc::now();
+
+        let parent_transcript = brain
+            .join(parent_conv)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        write_with_mtime(&parent_transcript, "{\"step_index\":0}\n", now);
+
+        // Decoy file outside brain_dir that MUST NEVER be read by a killed traversal worker.
+        let decoy = root
+            .join("secret-killed")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        write_with_mtime(
+            &decoy,
+            "{\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"SECRET_KILLED_LEAK\\\"\"}}]}\n",
+            now,
+        );
+
+        let swarm_dir = brain
+            .join(parent_conv)
+            .join(".system_generated")
+            .join("swarm");
+
+        // Build a swarm with 40 historical old killed workers (`a-old-00`..`a-old-39` > 30m)
+        // PLUS recent killed workers whose names sort alphabetically AFTER all 40 old ones!
+        let mut members = serde_json::Map::new();
+        members.insert(
+            "coordinator".to_string(),
+            serde_json::json!({
+                "conversation_id": parent_conv,
+                "role": "coordinator",
+                "phase": "KILLED",
+                "killed": true
+            }),
+        );
+        members.insert(
+            "monitor".to_string(),
+            serde_json::json!({
+                "conversation_id": "conv-monitor",
+                "role": "worker",
+                "phase": "KILLED",
+                "killed": true
+            }),
+        );
+        for idx in 0..40 {
+            let cid = format!("conv-old-{idx:02}");
+            members.insert(
+                format!("a-old-{idx:02}"),
+                serde_json::json!({
+                    "conversation_id": cid,
+                    "role": "worker",
+                    "phase": "KILLED",
+                    "killed": true
+                }),
+            );
+            write_with_mtime(
+                &brain
+                    .join(&cid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl"),
+                "{\"step_index\":1}\n",
+                now - ChronoDuration::minutes(31 + idx as i64),
+            );
+        }
+        // Killed worker with NO transcript on disk -> MUST be excluded even if `members.json` is fresh!
+        members.insert(
+            "killed-no-log".to_string(),
+            serde_json::json!({
+                "conversation_id": "conv-missing",
+                "role": "worker",
+                "phase": "KILLED",
+                "killed": true
+            }),
+        );
+        // Killed worker with path traversal conversation_id -> MUST be excluded!
+        members.insert(
+            "killed-traversal".to_string(),
+            serde_json::json!({
+                "conversation_id": "../secret-killed",
+                "role": "worker",
+                "phase": "KILLED",
+                "killed": true
+            }),
+        );
+        // Recently killed worker (4m ago) with `plan.json` task & `update_focus`.
+        members.insert(
+            "z-recent-backend".to_string(),
+            serde_json::json!({
+                "conversation_id": "conv-recent-backend",
+                "role": "worker",
+                "phase": "KILLED",
+                "killed": true
+            }),
+        );
+        // Recently killed worker right on exact 30m (1800s) boundary, with NO `update_focus`.
+        members.insert(
+            "z-boundary-30m".to_string(),
+            serde_json::json!({
+                "conversation_id": "conv-boundary-30m",
+                "role": "worker",
+                "phase": "KILLED",
+                "killed": true
+            }),
+        );
+        // Killed worker just past 30m (1801s) -> MUST be excluded!
+        members.insert(
+            "z-past-30m".to_string(),
+            serde_json::json!({
+                "conversation_id": "conv-past-30m",
+                "role": "worker",
+                "phase": "KILLED",
+                "killed": true
+            }),
+        );
+        // Non-killed waiting worker at 3h (within new 6h active work window!) -> MUST stay Waiting!
+        members.insert(
+            "waiting-3h-worker".to_string(),
+            serde_json::json!({
+                "conversation_id": "conv-wait-3h",
+                "role": "worker",
+                "phase": "WAITING",
+                "killed": false
+            }),
+        );
+
+        // Fresh transcript for monitor (1m ago) — killed monitor MUST STILL be excluded!
+        write_with_mtime(
+            &brain
+                .join("conv-monitor")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"step_index\":1}\n",
+            now - ChronoDuration::minutes(1),
+        );
+        write_with_mtime(
+            &brain
+                .join("conv-recent-backend")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"Finished cargo clippy audit\\\"\"}}]}\n",
+            now - ChronoDuration::minutes(4),
+        );
+        write_with_mtime(
+            &brain
+                .join("conv-boundary-30m")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"step_index\":9}\n",
+            now - ChronoDuration::seconds(1800),
+        );
+        write_with_mtime(
+            &brain
+                .join("conv-past-30m")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"step_index\":9}\n",
+            now - ChronoDuration::seconds(1801),
+        );
+        write_with_mtime(
+            &brain
+                .join("conv-wait-3h")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"Standby on same-evening task\\\"\"}}]}\n",
+            now - ChronoDuration::hours(3),
+        );
+
+        // Symlinked transcript for a killed worker on Unix MUST be rejected!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            members.insert(
+                "z-symlink-killed".to_string(),
+                serde_json::json!({
+                    "conversation_id": "conv-sym-killed",
+                    "role": "worker",
+                    "phase": "KILLED",
+                    "killed": true
+                }),
+            );
+            let sym_logs = brain
+                .join("conv-sym-killed")
+                .join(".system_generated")
+                .join("logs");
+            fs::create_dir_all(&sym_logs).unwrap();
+            symlink(&decoy, sym_logs.join("transcript.jsonl")).unwrap();
+        }
+
+        write_with_mtime(
+            &swarm_dir.join("members.json"),
+            &serde_json::json!({ "members": members }).to_string(),
+            now,
+        );
+        write_with_mtime(
+            &swarm_dir.join("plan.json"),
+            &serde_json::json!({
+                "tasks": {
+                    "z-recent-backend": "Implement 6-hour team office telemetry",
+                    "z-boundary-30m": "Verify exact 30m completion cutoff"
+                }
+            })
+            .to_string(),
+            now,
+        );
+
+        let session = make_session(
+            "sess-killed",
+            ToolKind::Antigravity,
+            &parent_transcript,
+            Some(parent_conv),
+        );
+        let subs = discover_subagents_for_session_at(&session, now);
+
+        // Expect exactly 3: waiting-3h-worker (Waiting), z-recent-backend (Completed), z-boundary-30m (Completed).
+        assert_eq!(subs.len(), 3, "unexpected discovered subagents: {subs:?}");
+        assert_eq!(subs[0].name, "waiting-3h-worker");
+        assert_eq!(subs[0].status, SubagentStatus::Waiting);
+
+        assert_eq!(subs[1].name, "z-recent-backend");
+        assert_eq!(subs[1].status, SubagentStatus::Completed);
+        assert_eq!(subs[1].role, "Implement 6-hour team office telemetry");
+        assert_eq!(
+            subs[1].current_focus.as_deref(),
+            Some("Finished cargo clippy audit")
+        );
+
+        assert_eq!(subs[2].name, "z-boundary-30m");
+        assert_eq!(subs[2].status, SubagentStatus::Completed);
+        assert_eq!(subs[2].role, "Verify exact 30m completion cutoff");
+        assert_eq!(subs[2].current_focus, None);
+
+        // Verify abandoned non-killed swarm (>6h stale on disk) is still excluded!
+        let stale_time = now - ChronoDuration::hours(7);
+        write_with_mtime(
+            &brain
+                .join("conv-wait-3h")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"step_index\":1}\n",
+            stale_time,
+        );
+        write_with_mtime(
+            &swarm_dir.join("members.json"),
+            &serde_json::json!({
+                "members": {
+                    "abandoned-worker": {
+                        "conversation_id": "conv-wait-3h",
+                        "role": "worker",
+                        "phase": "WAITING",
+                        "killed": false
+                    }
+                }
+            })
+            .to_string(),
+            stale_time,
+        );
+        let stale_subs = discover_subagents_for_session_at(&session, now);
+        assert!(
+            stale_subs.is_empty(),
+            "abandoned swarm >6h stale on disk must be filtered out"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completed_subagents_cap_at_6_never_crowd_out_active_and_never_promote_idle_room() {
+        use graft_watcher::SessionHealthStatus;
+
+        let root = temp_test_dir("ag-completed-caps");
+        let brain = root.join("brain");
+        let parent_conv = "coord-caps";
+        let now = Utc::now();
+
+        let parent_transcript = brain
+            .join(parent_conv)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        write_with_mtime(&parent_transcript, "{}\n", now - ChronoDuration::hours(7));
+        let swarm_dir = brain
+            .join(parent_conv)
+            .join(".system_generated")
+            .join("swarm");
+
+        // Case 1: 10 recently killed workers -> capped strictly at 6 newest, sorted updated_at DESC!
+        let mut only_completed = serde_json::Map::new();
+        for idx in 0..10usize {
+            let cid = format!("conv-done-{idx:02}");
+            only_completed.insert(
+                format!("done-{idx:02}"),
+                serde_json::json!({
+                    "conversation_id": cid,
+                    "role": "worker",
+                    "phase": "KILLED",
+                    "killed": true
+                }),
+            );
+            // `done-00` is 1m ago (newest), `done-09` is 10m ago (oldest).
+            write_with_mtime(
+                &brain
+                    .join(&cid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl"),
+                "{\"step_index\":1}\n",
+                now - ChronoDuration::minutes((idx + 1) as i64),
+            );
+        }
+        write_with_mtime(
+            &swarm_dir.join("members.json"),
+            &serde_json::json!({ "members": only_completed }).to_string(),
+            now,
+        );
+
+        let mut sess = make_session(
+            "sess-caps",
+            ToolKind::Antigravity,
+            &parent_transcript,
+            Some(parent_conv),
+        );
+        sess.workspace_id = Some("ws-1".to_string());
+        sess.topic_id = Some("topic-idle".to_string());
+        sess.last_event_at = format_utc_rfc3339(now - ChronoDuration::hours(7));
+
+        let subs_only_completed = discover_subagents_for_session_at(&sess, now);
+        assert_eq!(subs_only_completed.len(), MAX_COMPLETED_SUBAGENTS_PER_PARENT);
+        assert!(subs_only_completed
+            .iter()
+            .all(|s| s.status == SubagentStatus::Completed));
+        let kept_names: Vec<&str> = subs_only_completed.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            kept_names,
+            vec!["done-00", "done-01", "done-02", "done-03", "done-04", "done-05"]
+        );
+
+        // CRITICAL LIVENESS & COUNT INVARIANT: Completed subagents NEVER promote an Idle session
+        // or Idle room, and NEVER inflate `active_subagent_count` or `total_ai_count`!
+        let liveness = classify_session_liveness(&sess.last_event_at, &subs_only_completed, now);
+        assert_eq!(liveness, SessionLiveness::Idle);
+        let idle_view = ActiveSessionView {
+            session: sess.clone(),
+            workspace_name: Some("Graft".to_string()),
+            topic_title: Some("Old Topic".to_string()),
+            topic_archived: false,
+            shared_topic_session_count: 1,
+            context_limit: 200_000,
+            usage_ratio: 0.1,
+            status: SessionHealthStatus::Active,
+            model: None,
+            uncached_input_tokens: 1_000,
+            liveness,
+            live_shared_topic_session_count: 0,
+            subagents: subs_only_completed,
+        };
+        let idle_rooms = build_office_rooms(&[idle_view], None, None, &HashMap::new());
+        assert_eq!(idle_rooms.len(), 1);
+        assert_eq!(idle_rooms[0].liveness, SessionLiveness::Idle);
+        assert_eq!(idle_rooms[0].subagents.len(), 6);
+        assert_eq!(idle_rooms[0].main_ai_count, 1);
+        assert_eq!(idle_rooms[0].active_subagent_count, 0);
+        assert_eq!(idle_rooms[0].total_ai_count, 1);
+
+        // Case 2: 12 Working + 2 Waiting + 6 Completed (20 total) -> all 14 active survive,
+        // remaining 2 slots go to the 2 newest Completed (total 16)!
+        let mut mixed = only_completed.clone();
+        for idx in 0..12usize {
+            let cid = format!("conv-work-{idx:02}");
+            mixed.insert(
+                format!("work-{idx:02}"),
+                serde_json::json!({
+                    "conversation_id": cid,
+                    "role": "worker",
+                    "phase": "WORKING",
+                    "killed": false
+                }),
+            );
+            write_with_mtime(
+                &brain
+                    .join(&cid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl"),
+                "{\"step_index\":1}\n",
+                now - ChronoDuration::seconds((idx + 1) as i64),
+            );
+        }
+        for idx in 0..2usize {
+            let cid = format!("conv-wait-{idx:02}");
+            mixed.insert(
+                format!("wait-{idx:02}"),
+                serde_json::json!({
+                    "conversation_id": cid,
+                    "role": "worker",
+                    "phase": "WAITING",
+                    "killed": false
+                }),
+            );
+            write_with_mtime(
+                &brain
+                    .join(&cid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl"),
+                "{\"step_index\":1}\n",
+                now - ChronoDuration::seconds(30 + idx as i64),
+            );
+        }
+        write_with_mtime(
+            &swarm_dir.join("members.json"),
+            &serde_json::json!({ "members": mixed }).to_string(),
+            now,
+        );
+        let subs_mixed = discover_subagents_for_session_at(&sess, now);
+        assert_eq!(subs_mixed.len(), MAX_SUBAGENTS_PER_PARENT);
+        assert_eq!(
+            subs_mixed
+                .iter()
+                .filter(|s| s.status == SubagentStatus::Working)
+                .count(),
+            12
+        );
+        assert_eq!(
+            subs_mixed
+                .iter()
+                .filter(|s| s.status == SubagentStatus::Waiting)
+                .count(),
+            2
+        );
+        let mixed_completed: Vec<&str> = subs_mixed
+            .iter()
+            .filter(|s| s.status == SubagentStatus::Completed)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(mixed_completed, vec!["done-00", "done-01"]);
+
+        // Verify strict ordering Working < Waiting < Completed AND accurate room AI counts!
+        assert_eq!(subs_mixed[0].status, SubagentStatus::Working);
+        assert_eq!(subs_mixed[11].status, SubagentStatus::Working);
+        assert_eq!(subs_mixed[12].status, SubagentStatus::Waiting);
+        assert_eq!(subs_mixed[13].status, SubagentStatus::Waiting);
+        assert_eq!(subs_mixed[14].status, SubagentStatus::Completed);
+        assert_eq!(subs_mixed[15].status, SubagentStatus::Completed);
+
+        let active_view = ActiveSessionView {
+            session: sess.clone(),
+            workspace_name: Some("Graft".to_string()),
+            topic_title: Some("Active Topic".to_string()),
+            topic_archived: false,
+            shared_topic_session_count: 1,
+            context_limit: 200_000,
+            usage_ratio: 0.1,
+            status: SessionHealthStatus::Active,
+            model: None,
+            uncached_input_tokens: 1_000,
+            liveness: SessionLiveness::Running,
+            live_shared_topic_session_count: 1,
+            subagents: subs_mixed,
+        };
+        let active_rooms = build_office_rooms(&[active_view], None, None, &HashMap::new());
+        assert_eq!(active_rooms[0].subagents.len(), 16);
+        assert_eq!(active_rooms[0].active_subagent_count, 14);
+        assert_eq!(active_rooms[0].total_ai_count, 15); // 1 main + 14 active (Completed NOT counted!)
+
+        // Case 3: 10 Working + 6 Waiting + 10 Completed -> ALL 16 active survive, 0 Completed!
+        for idx in 2..6usize {
+            let cid = format!("conv-wait-{idx:02}");
+            mixed.insert(
+                format!("wait-{idx:02}"),
+                serde_json::json!({
+                    "conversation_id": cid,
+                    "role": "worker",
+                    "phase": "WAITING",
+                    "killed": false
+                }),
+            );
+            write_with_mtime(
+                &brain
+                    .join(&cid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl"),
+                "{\"step_index\":1}\n",
+                now - ChronoDuration::seconds(30 + idx as i64),
+            );
+        }
+        mixed.remove("work-10");
+        mixed.remove("work-11");
+        write_with_mtime(
+            &swarm_dir.join("members.json"),
+            &serde_json::json!({ "members": mixed }).to_string(),
+            now,
+        );
+        let subs_full_active = discover_subagents_for_session_at(&sess, now);
+        assert_eq!(subs_full_active.len(), MAX_SUBAGENTS_PER_PARENT);
+        assert_eq!(
+            subs_full_active
+                .iter()
+                .filter(|s| s.status == SubagentStatus::Working)
+                .count(),
+            10
+        );
+        assert_eq!(
+            subs_full_active
+                .iter()
+                .filter(|s| s.status == SubagentStatus::Waiting)
+                .count(),
+            6
+        );
+        assert_eq!(
+            subs_full_active
+                .iter()
+                .filter(|s| s.status == SubagentStatus::Completed)
+                .count(),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_discovery_cache_invalidates_immediately_on_worker_working_to_killed_transition() {
+        let root = temp_test_dir("cache-kill-transition");
+        let brain = root.join("brain");
+        let now = Utc::now();
+        let parent_conv = "coord-kill-cache";
+        let worker_conv = "worker-kill-1";
+
+        let parent_transcript = brain
+            .join(parent_conv)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        write_with_mtime(&parent_transcript, "{}\n", now);
+
+        let worker_transcript = brain
+            .join(worker_conv)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        write_with_mtime(
+            &worker_transcript,
+            "{\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"Running final verification\\\"\"}}]}\n",
+            now - ChronoDuration::seconds(3),
+        );
+
+        let members_path = brain
+            .join(parent_conv)
+            .join(".system_generated")
+            .join("swarm")
+            .join("members.json");
+        write_with_mtime(
+            &members_path,
+            &serde_json::json!({
+                "members": {
+                    "dev-worker": {
+                        "conversation_id": worker_conv,
+                        "role": "worker",
+                        "phase": "WORKING",
+                        "killed": false
+                    }
+                }
+            })
+            .to_string(),
+            now - ChronoDuration::seconds(4),
+        );
+
+        let sess = make_session(
+            "sess-kill-cache",
+            ToolKind::Antigravity,
+            &parent_transcript,
+            Some(parent_conv),
+        );
+        let mut cache = SubagentDiscoveryCache::new();
+        let before = cache.discover_or_get(&sess, now);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].status, SubagentStatus::Working);
+
+        // Simulate `swarm kill` rewriting `members.json` with newer mtime within the 1.5s TTL!
+        write_with_mtime(
+            &members_path,
+            &serde_json::json!({
+                "members": {
+                    "dev-worker": {
+                        "conversation_id": worker_conv,
+                        "role": "worker",
+                        "phase": "KILLED",
+                        "killed": true
+                    }
+                }
+            })
+            .to_string(),
+            now,
+        );
+        let after = cache.discover_or_get(&sess, now);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, before[0].id, "worker ID stays stable across Working -> Completed");
+        assert_eq!(after[0].status, SubagentStatus::Completed);
+        assert_eq!(
+            after[0].current_focus.as_deref(),
+            Some("Running final verification")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

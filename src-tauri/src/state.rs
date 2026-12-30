@@ -10284,7 +10284,7 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
             })
             .unwrap();
 
-        // Create real Antigravity swarm + worker focus on disk for Session 1 (`last_event_at` = 3 hours ago,
+        // Create real Antigravity swarm + worker focus on disk for Session 1 (`last_event_at` = 8 hours ago,
         // BUT promoted to `Running` because it has an active `Working` swarm worker!).
         let ag_brain = tmp.join("brain");
         let ag_parent_log = ag_brain
@@ -10292,7 +10292,7 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
-        write_file(&ag_parent_log, "{\"step_index\":0}\n", now - ChronoDuration::hours(3));
+        write_file(&ag_parent_log, "{\"step_index\":0}\n", now - ChronoDuration::hours(8));
         write_file(
             &ag_brain
                 .join("coord-live")
@@ -10357,7 +10357,7 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
         );
 
         // Upsert sessions into SQLite:
-        // S1: Antigravity on (ws_1, t_shared), last_event_at = 3h ago -> elevated to Running via Working worker!
+        // S1: Antigravity on (ws_1, t_shared), last_event_at = 8h ago -> elevated to Running via Working worker!
         store
             .upsert_session(UpsertSessionInput {
                 workspace_id: Some(ws_1.id.clone()),
@@ -10374,7 +10374,7 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
                 line_cursor: 1,
                 epoch: 0,
                 is_active: true,
-                last_event_at: Some(fmt_ts(now - ChronoDuration::hours(3))),
+                last_event_at: Some(fmt_ts(now - ChronoDuration::hours(8))),
             })
             .unwrap();
 
@@ -10399,7 +10399,7 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
             })
             .unwrap();
 
-        // S3: Idle Antigravity on SAME (ws_1, t_shared), last_event_at = 2h ago -> Idle!
+        // S3: Idle Antigravity on SAME (ws_1, t_shared), last_event_at = 8h ago (>6h window -> Idle)!
         //     Must report `shared_topic_session_count == 3` AND `live_shared_topic_session_count == 0`!
         store
             .upsert_session(UpsertSessionInput {
@@ -10417,7 +10417,7 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
                 line_cursor: 1,
                 epoch: 0,
                 is_active: true,
-                last_event_at: Some(fmt_ts(now - ChronoDuration::hours(2))),
+                last_event_at: Some(fmt_ts(now - ChronoDuration::hours(8))),
             })
             .unwrap();
 
@@ -10442,7 +10442,7 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
             })
             .unwrap();
 
-        // S5: Idle session on (ws_1, t_idle_topic), last_event_at = 90m ago (NEWER than S1's 3h,
+        // S5: Idle session on (ws_1, t_idle_topic), last_event_at = 7h ago (NEWER than S1's 8h,
         //     but S1 MUST rank ahead because S1 is promoted to Running by its Working subagent!).
         store
             .upsert_session(UpsertSessionInput {
@@ -10460,7 +10460,7 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
                 line_cursor: 1,
                 epoch: 0,
                 is_active: true,
-                last_event_at: Some(fmt_ts(now - ChronoDuration::minutes(90))),
+                last_event_at: Some(fmt_ts(now - ChronoDuration::hours(7))),
             })
             .unwrap();
 
@@ -10506,7 +10506,7 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
         assert_eq!(dash.office_rooms.len(), dash_cached.office_rooms.len());
 
         // 1. Verify active-first ordering in `active_session_views`:
-        //    Running (S4 1m, S1 3h-via-subagent) > Recent (S6 10m, S2 20m) > Idle (S5 90m, S3 2h).
+        //    Running (S4 1m, S1 8h-via-subagent) > Recent (S6 10m, S2 20m) > Idle (S5 7h, S3 8h).
         let ordered_ext: Vec<Option<&str>> = dash
             .active_session_views
             .iter()
@@ -10713,5 +10713,259 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
                 .as_deref(),
             Some("corrupt-ts")
         );
+    }
+
+    #[tokio::test]
+    async fn dashboard_state_6h_recent_window_and_completed_subagents_preserve_invariants() {
+        use chrono::Duration as ChronoDuration;
+        use std::io::Write;
+        use std::time::SystemTime;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "graft-state-6h-completed-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let write_file = |path: &Path, content: &str, mtime: DateTime<Utc>| {
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            let mut f = std::fs::File::create(path).unwrap();
+            f.write_all(content.as_bytes()).unwrap();
+            f.flush().unwrap();
+            f.set_modified(SystemTime::from(mtime)).unwrap();
+        };
+
+        let now = Utc::now();
+        let fmt_ts = |dt: DateTime<Utc>| dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-team-pet-ws", Some("TeamPetWs"))
+            .unwrap();
+        let t_team = store.create_topic(&ws.id, "Collaborative Team", "", true).unwrap();
+        let t_idle = store.create_topic(&ws.id, "Finished Earlier", "", false).unwrap();
+
+        let brain = tmp.join("brain");
+
+        // Running coordinator (3m ago) with 1 Working worker + 1 recently killed (8m ago -> Completed)
+        // + 1 old killed (45m ago -> excluded) + 1 killed monitor (1m ago -> excluded).
+        let run_log = brain
+            .join("coord-team")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        write_file(&run_log, "{}\n", now - ChronoDuration::minutes(3));
+        write_file(
+            &brain
+                .join("coord-team")
+                .join(".system_generated")
+                .join("swarm")
+                .join("members.json"),
+            &serde_json::json!({
+                "members": {
+                    "coordinator": { "conversation_id": "coord-team", "role": "coordinator", "phase": "RUNNING", "killed": false },
+                    "active-dev": { "conversation_id": "w-active", "role": "worker", "phase": "WORKING", "killed": false },
+                    "recent-auditor": { "conversation_id": "w-done-recent", "role": "worker", "phase": "KILLED", "killed": true },
+                    "old-auditor": { "conversation_id": "w-done-old", "role": "worker", "phase": "KILLED", "killed": true },
+                    "monitor": { "conversation_id": "w-mon", "role": "worker", "phase": "KILLED", "killed": true }
+                }
+            })
+            .to_string(),
+            now - ChronoDuration::minutes(1),
+        );
+        write_file(
+            &brain
+                .join("w-active")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"Implementing team pet\\\"\"}}]}\n",
+            now - ChronoDuration::seconds(20),
+        );
+        write_file(
+            &brain
+                .join("w-done-recent")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"Completed cold-start audit\\\"\"}}]}\n",
+            now - ChronoDuration::minutes(8),
+        );
+        write_file(
+            &brain
+                .join("w-done-old")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"step_index\":1}\n",
+            now - ChronoDuration::minutes(45),
+        );
+        write_file(
+            &brain
+                .join("w-mon")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"step_index\":1}\n",
+            now - ChronoDuration::minutes(1),
+        );
+
+        // Idle coordinator (7h ago) with a recently killed worker (5m ago -> Completed).
+        // Completed subagent MUST appear in `subagents` WITHOUT promoting Idle -> Recent/Running!
+        let idle_log = brain
+            .join("coord-idle")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        write_file(&idle_log, "{}\n", now - ChronoDuration::hours(7));
+        write_file(
+            &brain
+                .join("coord-idle")
+                .join(".system_generated")
+                .join("swarm")
+                .join("members.json"),
+            &serde_json::json!({
+                "members": {
+                    "post-run-cleanup": { "conversation_id": "w-idle-done", "role": "worker", "phase": "KILLED", "killed": true }
+                }
+            })
+            .to_string(),
+            now - ChronoDuration::minutes(5),
+        );
+        write_file(
+            &brain
+                .join("w-idle-done")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "{\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"Cleaned up artifacts\\\"\"}}]}\n",
+            now - ChronoDuration::minutes(5),
+        );
+
+        // Team sessions on `t_team`: 3m (Running), 90m (Recent), 3h (Recent).
+        for (ext_id, tool, log_path, age) in [
+            ("ag-3m", ToolKind::Antigravity, run_log.clone(), ChronoDuration::minutes(3)),
+            ("cdx-90m", ToolKind::Codex, tmp.join("cdx-90m.jsonl"), ChronoDuration::minutes(90)),
+            ("cld-3h", ToolKind::Claude, tmp.join("cld-3h.jsonl"), ChronoDuration::hours(3)),
+        ] {
+            store
+                .upsert_session(UpsertSessionInput {
+                    workspace_id: Some(ws.id.clone()),
+                    topic_id: Some(t_team.id.clone()),
+                    tool,
+                    external_session_id: Some(ext_id.to_string()),
+                    log_path: log_path.to_string_lossy().to_string(),
+                    cwd: Some(ws.root_path.clone()),
+                    input_tokens: 4_000,
+                    output_tokens: 200,
+                    cached_tokens: 0,
+                    total_tokens: 4_200,
+                    byte_offset: 10,
+                    line_cursor: 1,
+                    epoch: 0,
+                    is_active: true,
+                    last_event_at: Some(fmt_ts(now - age)),
+                })
+                .unwrap();
+        }
+        // Idle session on `t_idle`: 7h ago (>6h window -> Idle, even with Completed subagent!).
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id.clone()),
+                topic_id: Some(t_idle.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("ag-7h-idle".to_string()),
+                log_path: idle_log.to_string_lossy().to_string(),
+                cwd: Some(ws.root_path.clone()),
+                input_tokens: 3_000,
+                output_tokens: 100,
+                cached_tokens: 0,
+                total_tokens: 3_100,
+                byte_offset: 10,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some(fmt_ts(now - ChronoDuration::hours(7))),
+            })
+            .unwrap();
+
+        let sessions_before = store.list_sessions(None, false, 100).unwrap();
+        let brief_before = store.compile_brief(&ws.id, &t_team.id, None, 4_000).unwrap();
+
+        let state = AppState::from_store(store);
+        let dash = state.build_dashboard_state_async().await.unwrap();
+
+        // 1. Check 6-hour Recent window across all 4 sessions.
+        let find_view = |ext: &str| {
+            dash.active_session_views
+                .iter()
+                .find(|v| v.session.external_session_id.as_deref() == Some(ext))
+                .unwrap()
+        };
+        let v_3m = find_view("ag-3m");
+        let v_90m = find_view("cdx-90m");
+        let v_3h = find_view("cld-3h");
+        let v_7h = find_view("ag-7h-idle");
+
+        assert_eq!(v_3m.liveness, SessionLiveness::Running);
+        assert_eq!(v_90m.liveness, SessionLiveness::Recent);
+        assert_eq!(v_3h.liveness, SessionLiveness::Recent);
+        assert_eq!(v_7h.liveness, SessionLiveness::Idle);
+
+        // All 3 same-evening teammates on `t_team` (3m, 90m, 3h) count as live!
+        assert_eq!(v_3m.live_shared_topic_session_count, 3);
+        assert_eq!(v_90m.live_shared_topic_session_count, 3);
+        assert_eq!(v_3h.live_shared_topic_session_count, 3);
+        // Idle 7h session stays Idle -> live_shared_topic_session_count == 0!
+        assert_eq!(v_7h.live_shared_topic_session_count, 0);
+
+        // 2. Check rooms: team room has 3 live main AIs + 1 Working + 1 Completed subagent;
+        //    only Working counts toward active_subagent_count & total_ai_count!
+        assert_eq!(dash.office_rooms.len(), 2);
+        let team_room = &dash.office_rooms[0];
+        assert_eq!(team_room.topic_id.as_deref(), Some(t_team.id.as_str()));
+        assert_eq!(team_room.liveness, SessionLiveness::Running);
+        assert_eq!(team_room.main_ai_count, 3);
+        assert_eq!(team_room.subagents.len(), 2);
+        assert_eq!(team_room.subagents[0].name, "active-dev");
+        assert_eq!(team_room.subagents[0].status, SubagentStatus::Working);
+        assert_eq!(team_room.subagents[1].name, "recent-auditor");
+        assert_eq!(team_room.subagents[1].status, SubagentStatus::Completed);
+        assert_eq!(
+            team_room.subagents[1].current_focus.as_deref(),
+            Some("Completed cold-start audit")
+        );
+        assert_eq!(team_room.active_subagent_count, 1);
+        assert_eq!(team_room.total_ai_count, 4); // 3 main + 1 active (Completed NOT counted!)
+
+        // 3. Idle room has 1 recently Completed subagent, yet MUST remain Idle with 0 active subagents!
+        let idle_room = &dash.office_rooms[1];
+        assert_eq!(idle_room.topic_id.as_deref(), Some(t_idle.id.as_str()));
+        assert_eq!(idle_room.liveness, SessionLiveness::Idle);
+        assert_eq!(idle_room.main_ai_count, 1);
+        assert_eq!(idle_room.subagents.len(), 1);
+        assert_eq!(idle_room.subagents[0].name, "post-run-cleanup");
+        assert_eq!(idle_room.subagents[0].status, SubagentStatus::Completed);
+        assert_eq!(idle_room.active_subagent_count, 0);
+        assert_eq!(idle_room.total_ai_count, 1);
+
+        // 4. Strictly zero SQLite writes & untouched compile_brief.
+        let (sessions_after, brief_after) = state
+            .with_store(|s| {
+                Ok((
+                    s.list_sessions(None, false, 100)
+                        .map_err(|e| e.to_string())?,
+                    s.compile_brief(&ws.id, &t_team.id, None, 4_000)
+                        .map_err(|e| e.to_string())?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(sessions_after, sessions_before);
+        assert_eq!(brief_after.rendered_markdown, brief_before.rendered_markdown);
+        assert!(!brief_after.rendered_markdown.contains("recent-auditor"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
