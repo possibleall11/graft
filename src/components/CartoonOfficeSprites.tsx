@@ -1405,99 +1405,17 @@ export function SubagentMiniSprite({
 // 3. Illustrated Office Room Stage (Single-AI Desk & Multi-AI Round Table)
 // =============================================================================
 
-/** Subtle illustrated cozy room wall backdrop for the Desktop Pet diorama (pure vector shapes, no shared SVG IDs). */
-function PetRoomAmbientBackdrop({
-  isRunning,
-  warmTone = false,
-}: {
-  isRunning: boolean;
-  warmTone?: boolean;
-}) {
-  return (
-    <svg
-      viewBox="0 0 256 108"
-      fill="none"
-      preserveAspectRatio="xMidYMid slice"
-      className="pointer-events-none absolute inset-0 h-full w-full select-none opacity-65 dark:opacity-55"
-      aria-hidden="true"
-    >
-      {/* Subtle wall baseboard horizon */}
-      <line
-        x1="0"
-        y1="82"
-        x2="256"
-        y2="82"
-        stroke="currentColor"
-        strokeOpacity="0.08"
-        strokeWidth="1"
-      />
-
-      {/* Left studio window with gentle sky & sun/moon */}
-      <rect
-        x="10"
-        y="9"
-        width="38"
-        height="26"
-        rx="4"
-        fill="#BAE6FD"
-        fillOpacity="0.22"
-        stroke="#94A3B8"
-        strokeOpacity="0.45"
-        strokeWidth="1"
-      />
-      <line x1="29" y1="9" x2="29" y2="35" stroke="#94A3B8" strokeOpacity="0.35" strokeWidth="0.9" />
-      <line x1="10" y1="22" x2="48" y2="22" stroke="#94A3B8" strokeOpacity="0.35" strokeWidth="0.9" />
-      <circle cx="20" cy="16" r="2.7" fill="#FDE047" fillOpacity="0.82" />
-
-      {/* Warm ceiling pendant / ambient lamp halo */}
-      <line
-        x1={warmTone ? 128 : 88}
-        y1="0"
-        x2={warmTone ? 128 : 88}
-        y2="9"
-        stroke="#64748B"
-        strokeOpacity="0.45"
-        strokeWidth="1.1"
-      />
-      <path
-        d={
-          warmTone
-            ? "M119 13C119 9.5 123 8 128 8C133 8 137 9.5 137 13Z"
-            : "M81 13C81 9.8 84 8.2 88 8.2C92 8.2 95 9.8 95 13Z"
-        }
-        fill="#F59E0B"
-        fillOpacity="0.48"
-        stroke="#B45309"
-        strokeOpacity="0.45"
-        strokeWidth="0.9"
-      />
-      <ellipse
-        cx={warmTone ? 128 : 88}
-        cy={warmTone ? 21 : 22}
-        rx={warmTone ? 26 : 19}
-        ry={warmTone ? 12 : 11}
-        fill="#FDE68A"
-        fillOpacity="0.28"
-        className={isRunning ? "office-lamp-glow" : ""}
-      />
-
-      {/* Right floating mini shelf with tiny colorful books & plant leaf */}
-      <rect
-        x="208"
-        y="29"
-        width="36"
-        height="2.4"
-        rx="1.2"
-        fill="#94A3B8"
-        fillOpacity="0.36"
-      />
-      <rect x="212" y="20" width="4.5" height="9" rx="1" fill="#818CF8" fillOpacity="0.45" />
-      <rect x="218" y="22" width="4.5" height="7" rx="1" fill="#34D399" fillOpacity="0.45" />
-      <rect x="224" y="21" width="4" height="8" rx="1" fill="#FB923C" fillOpacity="0.45" />
-      <circle cx="236" cy="24.5" r="3.2" fill="#34D399" fillOpacity="0.45" />
-      <rect x="234" y="26.5" width="4" height="2.6" rx="0.8" fill="#FB923C" fillOpacity="0.5" />
-    </svg>
-  );
+function getToolDotColor(tool: ToolKind): string {
+  switch (tool) {
+    case "antigravity":
+      return "bg-indigo-500 dark:bg-indigo-400";
+    case "codex":
+      return "bg-emerald-500 dark:bg-emerald-400";
+    case "claude":
+      return "bg-orange-500 dark:bg-orange-400";
+    case "human":
+      return "bg-neutral-500 dark:bg-neutral-400";
+  }
 }
 
 interface OfficeRoomStageProps {
@@ -1519,7 +1437,7 @@ export function OfficeRoomStage({
 
   if (variant === "pet") {
     return (
-      <div className="flex min-h-0 flex-1 flex-col gap-1.5">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-transparent">
         {isRoundTable ? (
           <PetRoundTableScene
             room={room}
@@ -1536,38 +1454,46 @@ export function OfficeRoomStage({
           />
         )}
 
-        {/* Compact Live Subagent Helper Strip directly beneath desk/table */}
+        {/* Naked Dispatched Subagent Mini-Bots bustling directly in open air beneath the desk */}
         {visibleSubagents.length > 0 && (
           <div
-            data-tauri-drag-region="false"
-            className="flex h-[28px] shrink-0 items-center gap-1 rounded-lg border border-dashed border-black/[0.11] bg-black/[0.025] px-1.5 dark:border-white/[0.13] dark:bg-white/[0.035]"
+            data-pet-subagents="true"
+            className={`pet-no-scrollbar mt-0.5 flex h-[46px] w-full shrink-0 items-end gap-2 bg-transparent px-1.5 pt-[2px] pb-[6px] ${
+              visibleSubagents.length <= 3
+                ? "justify-center overflow-visible"
+                : "justify-start overflow-x-auto"
+            }`}
           >
-            <div className="graft-scroll-rail flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-              {visibleSubagents.map((sub, idx) => {
-                const tooltipParts = [
-                  sub.name,
-                  sub.role ? `角色: ${sub.role}` : null,
-                  sub.current_focus ? `当前: ${sub.current_focus}` : null,
-                  `来源: ${toolBadge(sub.parent_tool)} · ${subagentStatusLabel(sub.status)}`,
-                ].filter(Boolean);
+            {visibleSubagents.map((sub, idx) => {
+              const tooltipParts = [
+                sub.name,
+                sub.role ? `角色: ${sub.role}` : null,
+                sub.current_focus ? `当前: ${sub.current_focus}` : null,
+                `来源: ${toolBadge(sub.parent_tool)} · ${subagentStatusLabel(sub.status)}`,
+              ].filter(Boolean);
 
-                return (
-                  <div
-                    key={sub.id}
-                    title={tooltipParts.join(" | ")}
-                    className="flex shrink-0 items-center gap-1 rounded-md border border-black/[0.07] bg-white/85 px-1.5 py-[1.5px] text-[9.5px] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:border-white/[0.09] dark:bg-[#1E2028]/90"
-                  >
-                    <SubagentMiniSprite
-                      name={sub.name}
-                      role={sub.role}
-                      status={sub.status}
-                      size={18}
-                      animDelayMs={idx * 160}
-                      className="shrink-0"
-                    />
+              return (
+                <div
+                  key={sub.id}
+                  title={tooltipParts.join(" | ")}
+                  className="flex shrink-0 flex-col items-center"
+                >
+                  <SubagentMiniSprite
+                    name={sub.name}
+                    role={sub.role}
+                    status={sub.status}
+                    size={22}
+                    animDelayMs={idx * 160}
+                    className="pet-minibot-shadow relative z-10 -mb-[3px] shrink-0"
+                  />
+                  <div className="pet-glass-surface relative z-20 flex h-[16px] items-center gap-1 rounded-full px-1.5 text-[8.5px] leading-none ring-1 ring-black/[0.11] dark:ring-white/[0.16]">
                     <span
-                      className={`truncate font-medium text-neutral-800 dark:text-neutral-100 ${
-                        visibleSubagents.length === 1 ? "max-w-[140px]" : "max-w-[82px]"
+                      className={`truncate font-medium text-neutral-900 dark:text-neutral-50 ${
+                        visibleSubagents.length === 1
+                          ? "max-w-[132px]"
+                          : visibleSubagents.length === 2
+                            ? "max-w-[84px]"
+                            : "max-w-[66px]"
                       }`}
                     >
                       {sub.name}
@@ -1587,9 +1513,9 @@ export function OfficeRoomStage({
                       />
                     </span>
                   </div>
-                );
-              })}
-            </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -2021,7 +1947,7 @@ function RoundTableScene({
   );
 }
 
-/** Compact Lively Desktop-Pet Single-AI Desk Diorama */
+/** True Borderless Single-AI Desktop Pet Diorama (floating naked over desktop wallpaper) */
 function PetSingleDeskScene({
   room,
   primary,
@@ -2041,162 +1967,306 @@ function PetSingleDeskScene({
     liveness !== "idle" &&
     isSessionBloated(primary, bloatThreshold);
   const pct = primary ? Math.min(100, Math.round(primary.usage_ratio * 100)) : 0;
+  const tokens = primary?.session.input_tokens ?? 0;
   const accent = getToolAccentClasses(tool);
   const workHint = room.active_work_summary?.trim() || room.goal_summary?.trim() || null;
 
   return (
     <div
-      className={`office-pet-stage relative flex min-h-0 flex-1 items-center gap-2.5 overflow-hidden rounded-xl border border-black/[0.08] px-2.5 dark:border-white/[0.1] ${
-        compact ? "py-1.5" : "py-2"
-      }`}
+      data-pet-scene="single-desk"
+      className="relative flex min-h-0 w-full flex-1 flex-col items-center justify-center bg-transparent"
     >
-      <PetRoomAmbientBackdrop isRunning={isRunning} />
-
-      {/* Animated Cartoon Character Seated at Cozy Wooden Desk */}
-      <div className="relative z-10 flex h-[70px] w-[104px] shrink-0 items-end justify-center">
-        {/* Floating Animated Thought / Activity Bubble */}
-        {liveness !== "idle" && (
-          <div className="office-thought-float pointer-events-none absolute -top-0.5 right-1 z-30 flex items-center gap-[2px] rounded-full border border-black/[0.09] bg-white/95 px-1.5 py-[2.5px] shadow-xs dark:border-white/[0.14] dark:bg-[#232530]/95">
+      {/* Floating Animated Thought / Work Bubble Directly in Open Air */}
+      {liveness !== "idle" && (
+        <div className="office-thought-float pet-bubble-shadow pointer-events-none relative z-30 mb-0.5 flex flex-col items-center">
+          <div
+            className={`pet-glass-surface flex max-w-[206px] items-center gap-1.5 rounded-full px-2.5 py-[3px] ring-1 ${
+              bloated
+                ? "ring-amber-500/55 dark:ring-amber-400/55"
+                : "ring-black/[0.11] dark:ring-white/[0.16]"
+            }`}
+          >
             {bloated ? (
-              <span className="font-mono text-[8px] font-bold leading-none text-amber-600 dark:text-amber-300">
+              <span className="shrink-0 font-mono text-[9px] font-bold leading-none text-amber-600 dark:text-amber-300">
                 !
               </span>
             ) : isRunning ? (
-              <>
-                <span className="office-typing-dot-1 h-[3.5px] w-[3.5px] rounded-full bg-indigo-500 dark:bg-indigo-300" />
-                <span className="office-typing-dot-2 h-[3.5px] w-[3.5px] rounded-full bg-emerald-500 dark:bg-emerald-300" />
-                <span className="office-typing-dot-3 h-[3.5px] w-[3.5px] rounded-full bg-orange-500 dark:bg-orange-300" />
-              </>
+              <span className="flex shrink-0 items-center gap-[2.5px]">
+                <span className="office-typing-dot-1 h-[4px] w-[4px] rounded-full bg-indigo-500 dark:bg-indigo-300" />
+                <span className="office-typing-dot-2 h-[4px] w-[4px] rounded-full bg-emerald-500 dark:bg-emerald-300" />
+                <span className="office-typing-dot-3 h-[4px] w-[4px] rounded-full bg-orange-500 dark:bg-orange-300" />
+              </span>
             ) : (
-              <span className="h-[4px] w-[4px] rounded-full bg-sky-500 dark:bg-sky-300" />
+              <span className="h-[4.5px] w-[4.5px] shrink-0 rounded-full bg-sky-500 dark:bg-sky-300" />
+            )}
+            {workHint && (
+              <span className="truncate text-[9px] font-medium leading-none text-neutral-800 dark:text-neutral-100">
+                {workHint}
+              </span>
             )}
           </div>
-        )}
+          {/* Tiny comic thought trail dot */}
+          <span className="mt-[2px] h-[4px] w-[4px] rounded-full bg-white/92 shadow-xs dark:bg-[#2B2E3A]" />
+        </div>
+      )}
 
-        <div className="relative z-10 -mb-0.5">
+      {/* Animated Cartoon Character Seated Behind Cute Wooden Desk */}
+      <div className="relative z-10 flex flex-col items-center">
+        <div
+          className={`relative z-10 ${compact ? "-mb-[23px]" : "-mb-[26px]"}`}
+          title={`${toolBadge(tool)} · ${formatCompactTokens(tokens)} (${pct}%)${primary?.model ? ` · ${primary.model}` : ""}`}
+        >
           <ToolCartoonAvatar
             tool={tool}
             liveness={liveness}
             bloated={bloated}
-            size={compact ? 48 : 52}
+            size={compact ? 52 : 58}
+            className="pet-float-shadow"
           />
         </div>
 
-        {/* Desk Foreground: Wood Tabletop, Succulent, Blinking Monitor & Mug */}
+        {/* Illustrated Cute Wooden Desk + Potted Cactus + Glowing Monitor + Grounded Floor Shadow */}
         <svg
-          width="104"
-          height="28"
-          viewBox="0 0 104 28"
+          width={compact ? 148 : 160}
+          height={compact ? 38 : 42}
+          viewBox="0 0 160 42"
           fill="none"
-          className="pointer-events-none absolute inset-x-0 bottom-0 z-20"
+          className="pet-float-shadow pointer-events-none relative z-20 shrink-0"
           aria-hidden="true"
         >
-          <rect
-            x="4"
-            y="18"
-            width="96"
-            height="6.5"
-            rx="2.4"
-            fill="#FDE68A"
-            stroke="#92400E"
-            strokeWidth="1.2"
-          />
-          <line x1="9" y1="20.4" x2="95" y2="20.4" stroke="#FEF3C7" strokeWidth="1" opacity="0.82" />
-          <rect x="11" y="24.5" width="3.5" height="3" rx="1" fill="#B45309" />
-          <rect x="89.5" y="24.5" width="3.5" height="3" rx="1" fill="#B45309" />
+          {/* Soft grounded floor shadow ellipse directly beneath desk legs */}
+          <ellipse cx="80" cy="38.2" rx="66" ry="3.4" fill="#0F172A" fillOpacity="0.16" />
+          <ellipse cx="80" cy="38.4" rx="50" ry="1.9" fill="#0F172A" fillOpacity="0.22" />
 
-          {/* Potted Succulent */}
-          <path d="M13 18L12 12.5H18L17 18Z" fill="#FB923C" stroke="#7C2D12" strokeWidth="1" />
-          <ellipse cx="15" cy="10.2" rx="3.2" ry="2.2" fill="#34D399" stroke="#065F46" strokeWidth="1" />
-          <circle cx="13.2" cy="11.2" r="1.5" fill="#10B981" />
-
-          {/* Glowing Mini Monitor with Blinking LED Pixel */}
+          {/* Wooden Desk Legs & Front Bevel */}
           <rect
-            x="72"
-            y="5.5"
-            width="20"
-            height="11.5"
+            x="23"
+            y="28"
+            width="6"
+            height="10"
             rx="2"
-            fill="#1E293B"
-            stroke="#0F172A"
-            strokeWidth="1.15"
+            fill="#B45309"
+            stroke="#78350F"
+            strokeWidth="1.35"
           />
-          <g className={isRunning ? "office-monitor-flicker" : ""}>
-            <line x1="75" y1="9" x2="84" y2="9" stroke="#38BDF8" strokeWidth="1.2" strokeLinecap="round" />
-            <line x1="75" y1="11.8" x2="87" y2="11.8" stroke="#34D399" strokeWidth="1.2" strokeLinecap="round" />
-            <line x1="75" y1="14.4" x2="81" y2="14.4" stroke="#A78BFA" strokeWidth="1.1" strokeLinecap="round" />
-          </g>
-          <circle
-            cx="89"
-            cy="14.6"
-            r="0.95"
-            fill={isRunning ? "#34D399" : "#38BDF8"}
-            className={liveness !== "idle" ? "office-led-blink" : ""}
+          <rect
+            x="131"
+            y="28"
+            width="6"
+            height="10"
+            rx="2"
+            fill="#B45309"
+            stroke="#78350F"
+            strokeWidth="1.35"
           />
-          <rect x="80.5" y="17" width="3" height="1.5" fill="#475569" />
+          {/* Subtle under-desk crossbar */}
+          <rect
+            x="28"
+            y="29.5"
+            width="104"
+            height="3"
+            rx="1.2"
+            fill="#D97706"
+            stroke="#78350F"
+            strokeWidth="1.1"
+          />
 
-          {/* Tiny Coffee Mug */}
-          <rect x="63" y="13.5" width="5.2" height="4.5" rx="1.2" fill="#FFFFFF" stroke="#64748B" strokeWidth="1" />
-          <path d="M68.2 14.8C69.5 14.8 69.5 17 68.2 17" stroke="#64748B" strokeWidth="1" />
+          {/* Thick Warm Oak Tabletop with Crisp Dark Outline */}
+          <rect
+            x="12"
+            y="21"
+            width="136"
+            height="8.5"
+            rx="3.4"
+            fill="#FDE68A"
+            stroke="#78350F"
+            strokeWidth="1.5"
+          />
+          <line
+            x1="18"
+            y1="23.4"
+            x2="142"
+            y2="23.4"
+            stroke="#FFFBEB"
+            strokeWidth="1.2"
+            strokeLinecap="round"
+            opacity="0.85"
+          />
+
+          {/* Tiny Potted Cactus on Left */}
+          <g>
+            {/* Terracotta pot */}
+            <path
+              d="M24 21L22.5 14.5H31.5L30 21Z"
+              fill="#FB923C"
+              stroke="#7C2D12"
+              strokeWidth="1.25"
+              strokeLinejoin="round"
+            />
+            <rect
+              x="21.5"
+              y="13"
+              width="11"
+              height="2.4"
+              rx="1.1"
+              fill="#F97316"
+              stroke="#7C2D12"
+              strokeWidth="1.15"
+            />
+            {/* Plump green saguaro cactus + tiny arm */}
+            <rect
+              x="24.6"
+              y="5.6"
+              width="4.8"
+              height="7.6"
+              rx="2.4"
+              fill="#34D399"
+              stroke="#065F46"
+              strokeWidth="1.15"
+            />
+            <path
+              d="M29.4 9.8H31.4C32.2 9.8 32.6 9.2 32.6 8.3V7.6"
+              stroke="#065F46"
+              strokeWidth="2.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M29.4 9.8H31.4C32.2 9.8 32.6 9.2 32.6 8.3V7.6"
+              stroke="#34D399"
+              strokeWidth="1.25"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            {/* Tiny pink cactus blossom */}
+            <circle cx="27" cy="4.8" r="1.45" fill="#F472B6" stroke="#831843" strokeWidth="0.7" />
+          </g>
+
+          {/* Tiny Cozy Coffee Mug */}
+          <g>
+            <rect
+              x="100"
+              y="15.2"
+              width="6.5"
+              height="5.8"
+              rx="1.6"
+              fill="#FFFFFF"
+              stroke="#475569"
+              strokeWidth="1.2"
+            />
+            <path
+              d="M106.5 16.8C108.4 16.8 108.4 19.6 106.5 19.6"
+              stroke="#475569"
+              strokeWidth="1.15"
+              fill="none"
+            />
+            {isRunning && (
+              <path
+                d="M103.2 13.8C102.6 12.2 104.2 11.2 103.6 9.8"
+                stroke="#94A3B8"
+                strokeWidth="1.15"
+                strokeLinecap="round"
+                className="office-steam-puff-1"
+              />
+            )}
+          </g>
+
+          {/* Glowing Mini Monitor on Right */}
+          <g>
+            <rect
+              x="114"
+              y="5.5"
+              width="25"
+              height="14"
+              rx="2.6"
+              fill="#1E293B"
+              stroke="#0F172A"
+              strokeWidth="1.35"
+            />
+            <rect
+              x="116.2"
+              y="7.6"
+              width="20.6"
+              height="9.8"
+              rx="1.4"
+              fill="#0F172A"
+            />
+            <g className={isRunning ? "office-monitor-flicker" : ""}>
+              <line
+                x1="118.4"
+                y1="10.2"
+                x2="128.5"
+                y2="10.2"
+                stroke="#38BDF8"
+                strokeWidth="1.35"
+                strokeLinecap="round"
+              />
+              <line
+                x1="118.4"
+                y1="12.9"
+                x2="133"
+                y2="12.9"
+                stroke="#34D399"
+                strokeWidth="1.35"
+                strokeLinecap="round"
+              />
+              <line
+                x1="118.4"
+                y1="15.4"
+                x2="125"
+                y2="15.4"
+                stroke="#A78BFA"
+                strokeWidth="1.2"
+                strokeLinecap="round"
+              />
+            </g>
+            <circle
+              cx="134.8"
+              cy="15.4"
+              r="1.05"
+              fill={isRunning ? "#34D399" : "#38BDF8"}
+              className={liveness !== "idle" ? "office-led-blink" : ""}
+            />
+            <rect x="124.5" y="19.5" width="4" height="1.8" fill="#475569" />
+          </g>
         </svg>
       </div>
 
-      {/* Glanceable Pet Room Readout */}
-      <div className="relative z-10 flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex items-center justify-between gap-1">
+      {/* Floating RPG-Style Micro-Nameplate Directly Beneath Character & Desk */}
+      <div
+        data-pet-nameplates="true"
+        className="relative z-30 -mt-1 flex items-center justify-center"
+      >
+        <div
+          title={`${room.workspace_name} · ${toolBadge(tool)} · ${formatCompactTokens(tokens)} (${pct}%)`}
+          className={`pet-glass-surface flex h-[19px] items-center gap-1.5 rounded-full px-2 font-mono text-[9px] font-semibold tabular-nums ring-1 ${
+            bloated
+              ? "text-amber-800 ring-amber-500/55 dark:text-amber-200 dark:ring-amber-400/55"
+              : "text-neutral-900 ring-black/[0.11] dark:text-neutral-50 dark:ring-white/[0.16]"
+          }`}
+        >
           <span
-            className={`shrink-0 rounded border px-1.5 py-[0.5px] font-mono text-[9px] font-semibold ${accent.badge}`}
-          >
-            {toolBadge(tool)}
-          </span>
-          <span
-            className={`shrink-0 rounded-full px-1.5 py-[0.5px] font-mono text-[8.5px] font-medium ${
-              bloated
-                ? "bg-amber-500/15 text-amber-700 dark:bg-amber-400/18 dark:text-amber-300"
-                : isRunning
-                  ? "bg-emerald-500/14 text-emerald-700 dark:bg-emerald-400/16 dark:text-emerald-300"
-                  : "bg-sky-500/14 text-sky-700 dark:bg-sky-400/16 dark:text-sky-300"
+            className={`h-[5.5px] w-[5.5px] shrink-0 rounded-full ${
+              bloated ? "bg-amber-500 dark:bg-amber-400" : getToolDotColor(tool)
             }`}
-          >
-            {bloated ? "需换窗" : livenessLabel(liveness)}
-          </span>
-        </div>
-
-        <div className="truncate text-[10.5px] font-semibold tracking-tight text-neutral-900 dark:text-neutral-50">
-          {room.workspace_name}
-        </div>
-
-        {workHint && (
-          <div className="truncate text-[9.5px] leading-tight text-neutral-600 dark:text-neutral-300">
-            {workHint}
-          </div>
-        )}
-
-        <div className="mt-0.5 flex items-center gap-1.5">
-          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-black/[0.08] dark:bg-white/[0.11]">
+          />
+          <span>{toolBadge(tool)}</span>
+          <div className="h-[4px] w-[30px] overflow-hidden rounded-full bg-black/[0.12] dark:bg-white/[0.16]">
             <div
-              className={`h-full rounded-full transition-all duration-300 ${
+              className={`h-full rounded-full ${
                 bloated ? "bg-amber-500 dark:bg-amber-400" : accent.bar
               }`}
-              style={{ width: `${Math.max(5, pct)}%` }}
+              style={{ width: `${Math.max(8, pct)}%` }}
             />
           </div>
-          <span
-            className={`shrink-0 font-mono text-[9px] font-semibold tabular-nums ${
-              bloated
-                ? "text-amber-700 dark:text-amber-300"
-                : "text-neutral-600 dark:text-neutral-300"
-            }`}
-          >
-            {pct}%
-          </span>
+          <span className={bloated ? "office-bloat-pulse" : ""}>{pct}%</span>
         </div>
       </div>
     </div>
   );
 }
 
-/** Compact Lively Desktop-Pet Multi-AI Round Discussion Table Diorama */
+/** True Borderless Multi-AI Round Discussion Table Desktop Pet Diorama */
 function PetRoundTableScene({
   room,
   sessions,
@@ -2214,19 +2284,15 @@ function PetRoundTableScene({
 
   return (
     <div
-      className={`office-pet-roundtable relative flex min-h-0 flex-1 flex-col justify-between overflow-hidden rounded-xl border border-black/[0.08] px-2 dark:border-white/[0.1] ${
-        compact ? "py-1" : "py-1.5"
-      }`}
+      data-pet-scene="round-table"
+      className="relative flex min-h-0 w-full flex-1 flex-col items-center justify-center bg-transparent"
     >
-      <PetRoomAmbientBackdrop isRunning={isRunning} warmTone />
-
-      {/* Center Illustrated Round Table + Animated Characters */}
-      <div className="relative z-10 flex flex-1 flex-col items-center justify-center">
-        {/* Floating Animated Discussion Bubble */}
-        <div className="office-idea-bubble pointer-events-none z-20 -mb-2 flex items-center gap-1 rounded-full border border-amber-500/35 bg-white/95 px-2 py-[2px] shadow-xs dark:border-amber-400/35 dark:bg-[#232530]/95">
+      {/* Floating Animated Lightbulb & Discussion Dots Bouncing Directly in Open Air */}
+      <div className="office-idea-bubble pet-bubble-shadow pointer-events-none relative z-30 -mb-1.5 flex flex-col items-center">
+        <div className="pet-glass-surface flex items-center gap-1.5 rounded-full px-2.5 py-[3px] ring-1 ring-amber-500/45 dark:ring-amber-400/45">
           <svg
-            width="10"
-            height="10"
+            width="11"
+            height="11"
             viewBox="0 0 12 12"
             fill="none"
             className={isRunning ? "office-bulb-glow" : ""}
@@ -2236,131 +2302,189 @@ function PetRoundTableScene({
               d="M6 1.2C3.9 1.2 2.4 2.7 2.4 4.7C2.4 6 3.1 7 4.1 7.7V8.8C4.1 9.2 4.4 9.5 4.8 9.5H7.2C7.6 9.5 7.9 9.2 7.9 8.8V7.7C8.9 7 9.6 6 9.6 4.7C9.6 2.7 8.1 1.2 6 1.2Z"
               fill="#FDE047"
               stroke="#B45309"
-              strokeWidth="1"
+              strokeWidth="1.05"
             />
-            <line x1="4.7" y1="10.8" x2="7.3" y2="10.8" stroke="#B45309" strokeWidth="1.1" strokeLinecap="round" />
+            <line
+              x1="4.7"
+              y1="10.8"
+              x2="7.3"
+              y2="10.8"
+              stroke="#B45309"
+              strokeWidth="1.1"
+              strokeLinecap="round"
+            />
           </svg>
-          <span className="flex items-center gap-[2px]">
-            <span className="office-typing-dot-1 h-[3.5px] w-[3.5px] rounded-full bg-indigo-500 dark:bg-indigo-300" />
-            <span className="office-typing-dot-2 h-[3.5px] w-[3.5px] rounded-full bg-emerald-500 dark:bg-emerald-300" />
-            <span className="office-typing-dot-3 h-[3.5px] w-[3.5px] rounded-full bg-orange-500 dark:bg-orange-300" />
+          <span className="flex items-center gap-[2.5px]">
+            <span className="office-typing-dot-1 h-[4px] w-[4px] rounded-full bg-indigo-500 dark:bg-indigo-300" />
+            <span className="office-typing-dot-2 h-[4px] w-[4px] rounded-full bg-emerald-500 dark:bg-emerald-300" />
+            <span className="office-typing-dot-3 h-[4px] w-[4px] rounded-full bg-orange-500 dark:bg-orange-300" />
           </span>
         </div>
-
-        {/* Seated Animated Cartoon AIs */}
-        <div
-          className={`relative z-10 flex w-full items-end justify-center pt-0.5 ${
-            seated.length <= 2 ? "gap-5" : "gap-2"
-          }`}
-        >
-          {seated.map((sv, idx) => {
-            const live: SessionLiveness = sv.liveness ?? room.liveness;
-            const bloated =
-              sv.session.is_active &&
-              live !== "idle" &&
-              isSessionBloated(sv, bloatThreshold);
-            return (
-              <div
-                key={sv.session.id}
-                className="flex flex-col items-center"
-                title={`${toolBadge(sv.session.tool)} · ${formatCompactTokens(sv.session.input_tokens)} (${Math.round(sv.usage_ratio * 100)}%)`}
-              >
-                <ToolCartoonAvatar
-                  tool={sv.session.tool}
-                  liveness={live}
-                  bloated={bloated}
-                  size={compact ? (seated.length >= 4 ? 36 : 40) : 44}
-                  animDelayMs={idx * 240}
-                />
-              </div>
-            );
-          })}
-          {overflowCount > 0 && (
-            <span className="mb-2.5 rounded-full border border-black/[0.1] bg-white/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-neutral-700 dark:border-white/[0.14] dark:bg-[#232530] dark:text-neutral-200">
-              +{overflowCount}
-            </span>
-          )}
-        </div>
-
-        {/* Illustrated Oval Round Table Foreground */}
-        <svg
-          width="226"
-          height="20"
-          viewBox="0 0 240 24"
-          fill="none"
-          className="-mt-2.5 z-20 w-full max-w-[226px]"
-          aria-hidden="true"
-        >
-          <ellipse cx="120" cy="19.5" rx="92" ry="3.8" fill="#78350F" fillOpacity="0.14" />
-          <ellipse
-            cx="120"
-            cy="12.5"
-            rx="98"
-            ry="8.5"
-            fill="#FDE68A"
-            stroke="#92400E"
-            strokeWidth="1.35"
-          />
-          <ellipse cx="120" cy="11.2" rx="84" ry="5.2" fill="#FEF3C7" fillOpacity="0.65" />
-          <rect
-            x="105"
-            y="8.4"
-            width="30"
-            height="7.5"
-            rx="1.5"
-            fill="#FFFFFF"
-            stroke="#64748B"
-            strokeWidth="0.9"
-          />
-          <line x1="109" y1="10.8" x2="124" y2="10.8" stroke="#6366F1" strokeWidth="1" strokeLinecap="round" />
-          <line x1="109" y1="13.2" x2="130" y2="13.2" stroke="#10B981" strokeWidth="1" strokeLinecap="round" />
-          <circle cx="76" cy="11.8" r="2.6" fill="#FFFFFF" stroke="#92400E" strokeWidth="0.9" />
-          <circle cx="76" cy="11.8" r="1.4" fill="#92400E" />
-          <circle cx="164" cy="11.8" r="2.6" fill="#FFFFFF" stroke="#92400E" strokeWidth="0.9" />
-          <circle cx="164" cy="11.8" r="1.4" fill="#B45309" />
-        </svg>
+        <span className="mt-[2px] h-[4px] w-[4px] rounded-full bg-white/92 shadow-xs dark:bg-[#2B2E3A]" />
       </div>
 
-      {/* Ultra-Compact Participant Context Strip */}
-      <div className="relative z-10 mt-0.5 flex items-center justify-center gap-1 overflow-hidden">
-        {sessions.slice(0, 3).map((sv) => {
+      {/* Participating Animated Cartoon AIs Seated Around the Cozy Round Table */}
+      <div
+        className={`relative z-10 flex w-full items-end justify-center pt-0.5 ${
+          seated.length <= 2 ? "gap-6" : seated.length === 3 ? "gap-2.5" : "gap-1"
+        }`}
+      >
+        {seated.map((sv, idx) => {
+          const live: SessionLiveness = sv.liveness ?? room.liveness;
+          const bloated =
+            sv.session.is_active &&
+            live !== "idle" &&
+            isSessionBloated(sv, bloatThreshold);
+          const archOffset =
+            seated.length >= 3 && idx > 0 && idx < seated.length - 1 ? "-translate-y-[3px]" : "";
+
+          return (
+            <div
+              key={sv.session.id}
+              className={`flex flex-col items-center ${archOffset}`}
+              title={`${toolBadge(sv.session.tool)} · ${formatCompactTokens(sv.session.input_tokens)} (${Math.round(sv.usage_ratio * 100)}%)`}
+            >
+              <ToolCartoonAvatar
+                tool={sv.session.tool}
+                liveness={live}
+                bloated={bloated}
+                size={
+                  compact
+                    ? seated.length >= 4
+                      ? 40
+                      : 46
+                    : seated.length >= 4
+                      ? 44
+                      : 52
+                }
+                animDelayMs={idx * 240}
+                className="pet-float-shadow"
+              />
+            </div>
+          );
+        })}
+        {overflowCount > 0 && (
+          <span className="pet-glass-surface mb-3 rounded-full px-1.5 py-0.5 font-mono text-[9px] font-semibold text-neutral-800 ring-1 ring-black/[0.11] dark:text-neutral-100 dark:ring-white/[0.16]">
+            +{overflowCount}
+          </span>
+        )}
+      </div>
+
+      {/* Illustrated Cozy Round Wooden Conference Table + Grounded Floor Shadow */}
+      <svg
+        width="216"
+        height={compact ? 30 : 34}
+        viewBox="0 0 216 34"
+        fill="none"
+        className="pet-float-shadow pointer-events-none relative z-20 -mt-3.5 shrink-0"
+        aria-hidden="true"
+      >
+        {/* Soft grounded floor shadow ellipse directly under the round table */}
+        <ellipse cx="108" cy="29.6" rx="84" ry="3.8" fill="#0F172A" fillOpacity="0.16" />
+        <ellipse cx="108" cy="29.8" rx="52" ry="2.2" fill="#0F172A" fillOpacity="0.24" />
+
+        {/* Central Wooden Pedestal Base */}
+        <path
+          d="M99 20H117L122 28.5C122 29.8 115.7 30.8 108 30.8C100.3 30.8 94 29.8 94 28.5Z"
+          fill="#B45309"
+          stroke="#78350F"
+          strokeWidth="1.35"
+          strokeLinejoin="round"
+        />
+
+        {/* Thick Beveled Wooden Table Rim */}
+        <ellipse
+          cx="108"
+          cy="15.8"
+          rx="90"
+          ry="9.6"
+          fill="#D97706"
+          stroke="#78350F"
+          strokeWidth="1.45"
+        />
+        {/* Warm Oak Tabletop Surface */}
+        <ellipse
+          cx="108"
+          cy="13.2"
+          rx="89"
+          ry="8.8"
+          fill="#FDE68A"
+          stroke="#78350F"
+          strokeWidth="1.45"
+        />
+        <ellipse cx="108" cy="11.8" rx="76" ry="5.2" fill="#FFFBEB" fillOpacity="0.65" />
+
+        {/* Shared Blueprint / Notes Sheet in Center of Table */}
+        <rect
+          x="93"
+          y="8.4"
+          width="30"
+          height="8"
+          rx="1.6"
+          fill="#FFFFFF"
+          stroke="#475569"
+          strokeWidth="1"
+        />
+        <line
+          x1="97"
+          y1="11"
+          x2="112"
+          y2="11"
+          stroke="#6366F1"
+          strokeWidth="1.15"
+          strokeLinecap="round"
+        />
+        <line
+          x1="97"
+          y1="13.7"
+          x2="118"
+          y2="13.7"
+          stroke="#10B981"
+          strokeWidth="1.15"
+          strokeLinecap="round"
+        />
+
+        {/* Tiny Coffee Mugs Seated on Table Edges */}
+        <circle cx="64" cy="12.6" r="3" fill="#FFFFFF" stroke="#78350F" strokeWidth="1.05" />
+        <circle cx="64" cy="12.6" r="1.5" fill="#92400E" />
+        <circle cx="152" cy="12.6" r="3" fill="#FFFFFF" stroke="#78350F" strokeWidth="1.05" />
+        <circle cx="152" cy="12.6" r="1.5" fill="#B45309" />
+      </svg>
+
+      {/* RPG-Style Floating Translucent Micro-Nameplates Directly Beneath Characters */}
+      <div
+        data-pet-nameplates="true"
+        className={`relative z-30 -mt-1 flex w-full items-center justify-center ${
+          seated.length <= 2 ? "gap-4" : seated.length === 3 ? "gap-1.5" : "gap-1"
+        }`}
+      >
+        {seated.map((sv) => {
           const bloated =
             sv.session.is_active &&
             (sv.liveness ?? room.liveness) !== "idle" &&
             isSessionBloated(sv, bloatThreshold);
           const pct = Math.min(100, Math.round(sv.usage_ratio * 100));
-          const accent = getToolAccentClasses(sv.session.tool);
           return (
             <div
               key={sv.session.id}
-              className={`flex min-w-0 flex-1 items-center gap-1 rounded-md border px-1.5 py-[1.5px] text-[8.5px] ${
+              title={`${toolBadge(sv.session.tool)} · ${formatCompactTokens(sv.session.input_tokens)} (${pct}%)${sv.model ? ` · ${sv.model}` : ""}`}
+              className={`pet-glass-surface flex h-[18px] shrink-0 items-center rounded-full font-mono font-semibold leading-none tabular-nums ring-1 ${
+                seated.length >= 4
+                  ? "gap-0.5 px-1.5 text-[8.5px]"
+                  : "gap-1 px-2 text-[9px]"
+              } ${
                 bloated
-                  ? "border-amber-500/35 bg-amber-500/12 dark:border-amber-400/35 dark:bg-amber-400/12"
-                  : "border-black/[0.06] bg-white/80 dark:border-white/[0.08] dark:bg-[#1E2028]/85"
+                  ? "text-amber-800 ring-amber-500/55 dark:text-amber-200 dark:ring-amber-400/55"
+                  : "text-neutral-900 ring-black/[0.11] dark:text-neutral-50 dark:ring-white/[0.16]"
               }`}
             >
               <span
-                className={`shrink-0 rounded border px-1 py-[0.5px] font-mono text-[8px] font-semibold leading-none ${accent.badge}`}
-              >
-                {toolBadge(sv.session.tool)}
-              </span>
-              <div className="h-1 flex-1 overflow-hidden rounded-full bg-black/[0.08] dark:bg-white/[0.11]">
-                <div
-                  className={`h-full rounded-full ${
-                    bloated ? "bg-amber-500 dark:bg-amber-400" : accent.bar
-                  }`}
-                  style={{ width: `${Math.max(6, pct)}%` }}
-                />
-              </div>
-              <span
-                className={`shrink-0 font-mono font-semibold tabular-nums ${
-                  bloated
-                    ? "text-amber-700 dark:text-amber-300"
-                    : "text-neutral-600 dark:text-neutral-300"
+                className={`h-[5px] w-[5px] shrink-0 rounded-full ${
+                  bloated ? "bg-amber-500 dark:bg-amber-400" : getToolDotColor(sv.session.tool)
                 }`}
-              >
-                {pct}%
-              </span>
+              />
+              <span>{toolBadge(sv.session.tool)}</span>
+              <span className={bloated ? "office-bloat-pulse" : ""}>{pct}%</span>
             </div>
           );
         })}
@@ -2376,83 +2500,167 @@ function PetRoundTableScene({
 export function EmptyOfficeScene({ compact = false }: { compact?: boolean } = {}) {
   if (compact) {
     return (
-      <div className="office-pet-stage relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden rounded-xl border border-black/[0.08] px-3 py-2 text-center dark:border-white/[0.1]">
-        <PetRoomAmbientBackdrop isRunning={false} />
-        <div className="relative z-10 flex items-end justify-center gap-2">
-          {/* Curled-up napping desktop pet Space Cat */}
-          <div className="-mb-1">
-            <ToolCartoonAvatar tool="antigravity" liveness="idle" size={44} />
+      <div
+        data-pet-scene="empty-standby"
+        className="relative flex min-h-0 w-full flex-1 flex-col items-center justify-center bg-transparent text-center"
+      >
+        <div className="relative z-10 flex items-end justify-center gap-1">
+          {/* Curled-up sleeping Space Cat floating directly on desktop with soft rising Zzz */}
+          <div className="-mb-1 -mr-1">
+            <ToolCartoonAvatar
+              tool="antigravity"
+              liveness="idle"
+              size={52}
+              className="pet-float-shadow"
+            />
           </div>
-          {/* Resting cozy desk with warm lamp & blinking standby monitor */}
+
+          {/* Cozy Tiny Wooden Desk with Lamp, Cactus & Blinking Standby Monitor */}
           <svg
-            width="92"
-            height="46"
-            viewBox="0 0 92 46"
+            width="108"
+            height="52"
+            viewBox="0 0 108 52"
             fill="none"
-            className="shrink-0"
+            className="pet-float-shadow pointer-events-none shrink-0"
             aria-hidden="true"
           >
+            {/* Grounded floor shadow ellipse directly beneath desk legs */}
+            <ellipse cx="54" cy="48.2" rx="46" ry="3" fill="#0F172A" fillOpacity="0.16" />
+            <ellipse cx="54" cy="48.4" rx="34" ry="1.8" fill="#0F172A" fillOpacity="0.22" />
+
             {/* Warm desk lamp glow */}
             <ellipse
-              cx="23"
-              cy="22"
-              rx="12"
-              ry="7"
+              cx="26"
+              cy="24"
+              rx="13"
+              ry="7.5"
               fill="#FDE68A"
               fillOpacity="0.34"
               className="office-lamp-glow"
             />
             <path
-              d="M12 31L16 19L23 22"
-              stroke="#475569"
-              strokeWidth="1.6"
+              d="M15 34L19 21L26 24"
+              stroke="#334155"
+              strokeWidth="1.7"
               strokeLinecap="round"
               strokeLinejoin="round"
             />
-            <path d="M20 19L27 22.8L22 25.2Z" fill="#6366F1" stroke="#312E81" strokeWidth="1" />
-            <rect x="8.5" y="29" width="8" height="2" rx="1" fill="#475569" />
+            <path
+              d="M23 21L30 24.8L25 27.2Z"
+              fill="#6366F1"
+              stroke="#312E81"
+              strokeWidth="1.1"
+            />
+            <rect x="11.5" y="32" width="8" height="2.2" rx="1" fill="#334155" />
 
             {/* Sleeping monitor + blinking standby LED */}
             <rect
-              x="36"
-              y="16"
-              width="24"
-              height="14"
-              rx="2.5"
+              x="40"
+              y="18.5"
+              width="25"
+              height="14.5"
+              rx="2.6"
               fill="#1E293B"
               stroke="#0F172A"
-              strokeWidth="1.2"
+              strokeWidth="1.3"
             />
-            <path d="M43 23H46M50 23H53" stroke="#64748B" strokeWidth="1.4" strokeLinecap="round" />
-            <circle cx="56.5" cy="27.2" r="1" fill="#38BDF8" className="office-led-blink" />
-            <rect x="46" y="30" width="4" height="1.6" fill="#475569" />
+            <path
+              d="M47.5 25.5H50.5M54.5 25.5H57.5"
+              stroke="#64748B"
+              strokeWidth="1.45"
+              strokeLinecap="round"
+            />
+            <circle cx="61" cy="29.8" r="1.05" fill="#38BDF8" className="office-led-blink" />
+            <rect x="50.5" y="33" width="4" height="1.6" fill="#475569" />
 
             {/* Steaming resting mug */}
-            <rect x="65" y="26" width="5.2" height="5" rx="1.2" fill="#FFFFFF" stroke="#64748B" strokeWidth="1" />
-            <path
-              d="M67.5 24.4C67 23 68.5 22 68 20.8"
-              stroke="#94A3B8"
+            <rect
+              x="71"
+              y="28.5"
+              width="5.6"
+              height="5.4"
+              rx="1.3"
+              fill="#FFFFFF"
+              stroke="#475569"
               strokeWidth="1.1"
+            />
+            <path
+              d="M73.8 26.8C73.3 25.3 74.8 24.3 74.3 23"
+              stroke="#94A3B8"
+              strokeWidth="1.15"
               strokeLinecap="round"
               className="office-steam-puff-1"
             />
 
-            {/* Potted plant */}
-            <path d="M76 31L74.8 25H81.6L80.4 31Z" fill="#FB923C" stroke="#7C2D12" strokeWidth="1" />
-            <ellipse cx="78.2" cy="22.4" rx="3.4" ry="2.4" fill="#34D399" stroke="#065F46" strokeWidth="1" />
+            {/* Tiny potted cactus */}
+            <path
+              d="M84 34L82.8 28H90.2L89 34Z"
+              fill="#FB923C"
+              stroke="#7C2D12"
+              strokeWidth="1.15"
+            />
+            <rect
+              x="84.5"
+              y="21.8"
+              width="4"
+              height="6.4"
+              rx="2"
+              fill="#34D399"
+              stroke="#065F46"
+              strokeWidth="1.1"
+            />
+            <circle cx="86.5" cy="21" r="1.2" fill="#F472B6" />
 
-            {/* Wooden desk */}
-            <rect x="3" y="31" width="86" height="6.5" rx="2.5" fill="#FDE68A" stroke="#92400E" strokeWidth="1.2" />
-            <rect x="10" y="37.5" width="3.8" height="6" rx="1" fill="#B45309" />
-            <rect x="78.2" y="37.5" width="3.8" height="6" rx="1" fill="#B45309" />
+            {/* Wooden desk with crisp dark outline */}
+            <rect
+              x="7"
+              y="34"
+              width="94"
+              height="7.2"
+              rx="2.8"
+              fill="#FDE68A"
+              stroke="#78350F"
+              strokeWidth="1.4"
+            />
+            <line
+              x1="12"
+              y1="36.2"
+              x2="96"
+              y2="36.2"
+              stroke="#FFFBEB"
+              strokeWidth="1.1"
+              strokeLinecap="round"
+              opacity="0.82"
+            />
+            <rect
+              x="15"
+              y="41.2"
+              width="4.5"
+              height="6.8"
+              rx="1.3"
+              fill="#B45309"
+              stroke="#78350F"
+              strokeWidth="1.2"
+            />
+            <rect
+              x="88.5"
+              y="41.2"
+              width="4.5"
+              height="6.8"
+              rx="1.3"
+              fill="#B45309"
+              stroke="#78350F"
+              strokeWidth="1.2"
+            />
           </svg>
         </div>
 
-        <div className="relative z-10 mt-1 text-[10.5px] font-semibold tracking-tight text-neutral-800 dark:text-neutral-100">
-          桌宠安静待命中
-        </div>
-        <div className="relative z-10 text-[9.5px] text-neutral-500 dark:text-neutral-400">
-          在 Antigravity / Codex / Claude 对话即刻入驻
+        {/* Tiny RPG-style Standby Nameplate directly beneath desk */}
+        <div className="pet-glass-surface relative z-20 -mt-0.5 flex h-[18px] items-center gap-1.5 rounded-full px-2.5 text-[9px] font-medium text-neutral-800 ring-1 ring-black/[0.1] dark:text-neutral-100 dark:ring-white/[0.15]">
+          <span className="h-[5px] w-[5px] rounded-full bg-indigo-400" />
+          <span className="font-mono font-semibold">AGY</span>
+          <span className="opacity-45">·</span>
+          <span>安静待命中</span>
         </div>
       </div>
     );

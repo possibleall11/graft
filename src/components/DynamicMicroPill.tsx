@@ -166,9 +166,8 @@ function computePetHeight(
 ): number {
   if (!hydrated) return PET_DEFAULT_HEIGHT;
   if (liveRooms.length === 0) return PET_EMPTY_HEIGHT;
-  const hasTabs = liveRooms.length >= 2;
   const hasSubagents = (activePetRoom?.subagents.length ?? 0) > 0;
-  if (hasTabs || hasSubagents) return PET_RICH_HEIGHT;
+  if (hasSubagents) return PET_RICH_HEIGHT;
   return PET_DEFAULT_HEIGHT;
 }
 
@@ -212,6 +211,9 @@ export function DynamicMicroPill() {
   const [restingMode, setRestingMode] = useState<RestingMode>(() => readStoredRestingMode());
   const [pillState, setPillState] = useState<PillState>(restingMode);
   const [selectedPetRoomKey, setSelectedPetRoomKey] = useState<string | null>(null);
+  const [petHovered, setPetHovered] = useState(false);
+  const [petFocusWithin, setPetFocusWithin] = useState(false);
+  const [petDragging, setPetDragging] = useState(false);
   const [idleDrawerOpen, setIdleDrawerOpen] = useState(false);
   const [thirdActionMode, setThirdActionMode] = useState<"codex" | "fold">("codex");
   const [grafting, setGrafting] = useState<GraftingSession | null>(null);
@@ -267,6 +269,8 @@ export function DynamicMicroPill() {
     action: "drag-only" | "jump";
   } | null>(null);
   const suppressPetClickUntilRef = useRef<number>(0);
+  const petRootRef = useRef<HTMLDivElement | null>(null);
+  const petDraggingRef = useRef<boolean>(false);
   const roomTabsRef = useRef<HTMLDivElement | null>(null);
   const prevActualFocusedRoomKeyRef = useRef<string | null>(null);
   const hasHydratedFocusRef = useRef<boolean>(false);
@@ -1387,9 +1391,39 @@ export function DynamicMicroPill() {
     };
   }, [clearTimers, enqueuePillResize, refreshDashboard]);
 
-  // Clear dangling pointer drag refs in `"pet"` / `"capsule"` modes.
-  // CRITICAL: `window.blur` in `"pet"` NEVER collapses `"pet"`! It only cancels an
-  // in-flight `"pet"` -> `"office"` expansion if focus is lost mid-resize in Tauri.
+  // Clear pet hover / focus-within / drag flags whenever leaving `"pet"` or when the
+  // pointer exits the small transparent WebView boundary quickly.
+  useEffect(() => {
+    if (pillState !== "pet") {
+      petDraggingRef.current = false;
+      setPetDragging(false);
+      setPetHovered(false);
+      setPetFocusWithin(false);
+      return;
+    }
+    const handleDocMouseLeave = () => {
+      petDraggingRef.current = false;
+      setPetDragging(false);
+      setPetHovered(false);
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        petRootRef.current?.contains(active) &&
+        !active.matches(":focus-visible")
+      ) {
+        active.blur();
+        setPetFocusWithin(false);
+      }
+    };
+    document.addEventListener("mouseleave", handleDocMouseLeave);
+    return () => {
+      document.removeEventListener("mouseleave", handleDocMouseLeave);
+    };
+  }, [pillState]);
+
+  // Clear dangling pointer drag refs & hover/focus chrome in `"pet"` / `"capsule"` modes.
+  // CRITICAL: `window.blur` in `"pet"` NEVER collapses `"pet"`! It only resets transient
+  // hover/focus chrome and cancels an in-flight `"pet"` -> `"office"` resize in Tauri.
   useEffect(() => {
     if (pillState !== "pet" && pillState !== "capsule") {
       petPointerStartRef.current = null;
@@ -1399,10 +1433,26 @@ export function DynamicMicroPill() {
     const clearPointers = () => {
       petPointerStartRef.current = null;
       capsulePointerStartRef.current = null;
+      if (petDraggingRef.current) {
+        petDraggingRef.current = false;
+        setPetDragging(false);
+      }
     };
     const onRestingBlur = () => {
       petPointerStartRef.current = null;
       capsulePointerStartRef.current = null;
+      if (petDraggingRef.current) {
+        petDraggingRef.current = false;
+        setPetDragging(false);
+      }
+      if (pillStateRef.current === "pet") {
+        setPetHovered(false);
+        setPetFocusWithin(false);
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && petRootRef.current?.contains(active)) {
+          active.blur();
+        }
+      }
       if (
         pillStateRef.current === "pet" &&
         expandingRef.current &&
@@ -1486,6 +1536,19 @@ export function DynamicMicroPill() {
     };
   };
 
+  const beginPetWindowDrag = () => {
+    petDraggingRef.current = true;
+    setPetDragging(true);
+    setPetHovered(false);
+    setPetFocusWithin(false);
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && petRootRef.current?.contains(active)) {
+      active.blur();
+    }
+    suppressPetClickUntilRef.current = Date.now() + 260;
+    void api.startWindowDragging();
+  };
+
   const handlePetPointerMove = (e: React.PointerEvent<HTMLElement>) => {
     const start = petPointerStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
@@ -1497,8 +1560,7 @@ export function DynamicMicroPill() {
     if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 3) {
       start.dragged = true;
       petPointerStartRef.current = null;
-      suppressPetClickUntilRef.current = Date.now() + 260;
-      void api.startWindowDragging();
+      beginPetWindowDrag();
     }
   };
 
@@ -1512,8 +1574,7 @@ export function DynamicMicroPill() {
       Math.hypot(e.clientX - start.x, e.clientY - start.y) > 3
     ) {
       start.dragged = true;
-      suppressPetClickUntilRef.current = Date.now() + 260;
-      void api.startWindowDragging();
+      beginPetWindowDrag();
     }
   };
 
@@ -1616,21 +1677,35 @@ export function DynamicMicroPill() {
         ? `${liveRoomCount} 话题进行中`
         : "桌宠待命中";
 
+  const isBorderlessPet = pillState === "pet";
+  const showPetChrome = !petDragging && (petHovered || petFocusWithin);
   const cardBorderRadius =
-    pillState === "pet" ? 18 : pillState === "office" ? 16 : 999;
+    isBorderlessPet ? 0 : pillState === "office" ? 16 : 999;
 
-  const isAmberRim =
-    (pillState === "capsule" && isBloated) ||
-    (pillState === "pet" && activePetTelemetry.bloated);
+  const isAmberRim = pillState === "capsule" && isBloated;
+
+  // Strictly scope the pet bottom bar's amber bloat CTA to `activePetRoom`'s own live
+  // sessions so token count, percentage, and handoff target always match 1:1.
+  // (Global `bloatedAlertSession` remains used by `"capsule"` and `"office"` header,
+  // and any other bloated room's top switcher dot glows amber at rest.)
+  const petBloatTarget =
+    activePetRoom && activePetTelemetry.bloated
+      ? {
+          room: activePetRoom,
+          tokens: activePetTelemetry.tokens,
+          pct: activePetTelemetry.pct,
+        }
+      : null;
 
   return (
     <MotionConfig reducedMotion="user">
       <div
+        data-pill-canvas="true"
         data-tauri-drag-region={pillState === "capsule" ? "deep" : undefined}
         className={
           isBrowser
             ? "flex h-full w-full items-start justify-end bg-[#ECECEE] p-5 dark:bg-[#0D0D0F]"
-            : "flex h-full w-full items-start justify-end bg-transparent p-[4px]"
+            : "flex h-full w-full items-start justify-end bg-transparent p-[5px]"
         }
         onClick={(e) => {
           if (isBrowser && pillState === "office" && e.target === e.currentTarget) {
@@ -1649,34 +1724,82 @@ export function DynamicMicroPill() {
           style={{
             borderRadius: cardBorderRadius,
           }}
-          className={`relative overflow-hidden border text-[#111113] backdrop-blur-2xl dark:text-[#F5F5F7] ${
-            pillState === "pet"
-              ? "office-pet-card"
-              : "bg-white/[0.92] shadow-[0_4px_18px_rgba(15,23,42,0.11)] dark:bg-[#16171C]/[0.94] dark:shadow-[0_6px_22px_rgba(0,0,0,0.52)]"
-          } ${
-            isAmberRim
-              ? "border-amber-500/55 dark:border-amber-400/50"
-              : "border-black/[0.11] dark:border-white/[0.14]"
-          }`}
+          className={
+            isBorderlessPet
+              ? "relative overflow-visible border-0 bg-transparent text-[#111113] shadow-none backdrop-blur-none dark:text-[#F5F5F7]"
+              : `relative overflow-hidden border bg-white/[0.92] text-[#111113] shadow-[0_4px_18px_rgba(15,23,42,0.11)] backdrop-blur-2xl dark:bg-[#16171C]/[0.94] dark:text-[#F5F5F7] dark:shadow-[0_6px_22px_rgba(0,0,0,0.52)] ${
+                  isAmberRim
+                    ? "border-amber-500/55 dark:border-amber-400/50"
+                    : "border-black/[0.11] dark:border-white/[0.14]"
+                }`
+          }
         >
           <AnimatePresence mode="popLayout" initial={false}>
             {/* ============================================================== */}
-            {/* MODE 1 — DEFAULT DESKTOP PET OFFICE (`280 × 188..232` win)     */}
+            {/* MODE 1 — TRUE BORDERLESS DESKTOP PET (`280 × 188..232` win)    */}
+            {/* Zero outer card/box/border — floats naked over user's desktop! */}
             {/* ============================================================== */}
             {pillState === "pet" && (
               <motion.div
+                ref={petRootRef}
                 key="pet"
                 data-pill-state="pet"
+                data-pet-hovered={showPetChrome ? "true" : "false"}
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.14 }}
                 style={{ height: targetPetHeight - 10 }}
-                className="flex w-[270px] flex-col"
+                onMouseEnter={(e) => {
+                  if (!petDraggingRef.current && (e.buttons & 1) === 0) {
+                    setPetHovered(true);
+                  }
+                }}
+                onMouseMove={(e) => {
+                  if (petDraggingRef.current && (e.buttons & 1) === 0) {
+                    petDraggingRef.current = false;
+                    setPetDragging(false);
+                  }
+                  if (!petDraggingRef.current && (e.buttons & 1) === 0 && !petHovered) {
+                    setPetHovered(true);
+                  }
+                }}
+                onMouseLeave={(e) => {
+                  petDraggingRef.current = false;
+                  setPetDragging(false);
+                  setPetHovered(false);
+                  const active = document.activeElement;
+                  if (
+                    active instanceof HTMLElement &&
+                    e.currentTarget.contains(active) &&
+                    !active.matches(":focus-visible")
+                  ) {
+                    active.blur();
+                    setPetFocusWithin(false);
+                  }
+                }}
+                onFocus={(e) => {
+                  if (
+                    e.target instanceof HTMLElement &&
+                    e.target.matches(":focus-visible")
+                  ) {
+                    if (petDraggingRef.current) {
+                      petDraggingRef.current = false;
+                      setPetDragging(false);
+                    }
+                    setPetFocusWithin(true);
+                  }
+                }}
+                onBlur={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setPetFocusWithin(false);
+                  }
+                }}
+                className="relative flex w-[270px] flex-col border-0 bg-transparent shadow-none"
               >
-                {/* Top Draggable Roof Bar (~27px) */}
+                {/* TOP FLOATING MICRO-CONTROLS SLOT (fixed 26px tall — ZERO layout shift on hover) */}
                 <div
-                  data-pet-drag-handle="roof"
+                  data-pet-top-slot="true"
                   onPointerDown={(e) => handlePetPointerDown(e, "drag-only")}
                   onPointerMove={handlePetPointerMove}
                   onPointerLeave={handlePetPointerLeave}
@@ -1684,148 +1807,194 @@ export function DynamicMicroPill() {
                   onPointerCancel={() => {
                     petPointerStartRef.current = null;
                   }}
-                  title="拖拽移动桌宠办公室"
-                  className="flex h-[27px] shrink-0 cursor-grab items-center justify-between gap-1.5 border-b border-black/[0.075] px-2.5 active:cursor-grabbing dark:border-white/[0.09]"
+                  className="relative flex h-[26px] w-full shrink-0 items-center justify-center bg-transparent"
                 >
-                  <div className="flex min-w-0 items-center gap-1.5 select-none">
-                    <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
-                      {runningRoomCount > 0 && (
-                        <span className="office-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
-                      )}
-                      <span
-                        className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
-                          runningRoomCount > 0
-                            ? "bg-emerald-500"
-                            : liveRoomCount > 0
-                              ? "bg-sky-500"
-                              : "bg-neutral-400"
-                        }`}
-                      />
-                    </span>
-
-                    <div className="flex min-w-0 items-center gap-1 truncate font-mono text-[9.5px] font-medium tabular-nums text-neutral-700 dark:text-neutral-200">
-                      {liveRoomCount > 0 ? (
-                        <>
-                          <span className="shrink-0">
-                            {liveRoomCount} 话题 · {liveMainCount} AI
-                          </span>
-                          {liveSubagentCount > 0 && (
-                            <span className="shrink-0 rounded bg-emerald-500/12 px-1 py-[0.5px] text-[8.5px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
-                              +{liveSubagentCount} 子
-                            </span>
-                          )}
-                        </>
-                      ) : (
-                        <span className="font-sans text-[10px] font-medium text-neutral-600 dark:text-neutral-300">
-                          桌宠待命中
-                        </span>
-                      )}
+                  {/* At-Rest Minimal Multi-Room Indicator Dots (only when >= 2 live rooms & unhovered) */}
+                  {liveRooms.length >= 2 && (
+                    <div
+                      aria-hidden="true"
+                      data-pet-rest-dots="true"
+                      className={`pet-chrome-fade pet-glass-subtle pointer-events-none absolute flex h-[13px] items-center gap-1 rounded-full px-1.5 ring-1 ring-black/[0.09] dark:ring-white/[0.14] ${
+                        showPetChrome ? "opacity-0" : "opacity-90"
+                      }`}
+                    >
+                      {liveRooms.map((room) => {
+                        const isSelected = activePetRoom?.room_key === room.room_key;
+                        const roomBloated = getRoomDisplaySessions(room).some(
+                          (sv) =>
+                            sv.session.is_active &&
+                            (sv.liveness ?? room.liveness) !== "idle" &&
+                            isSessionBloated(sv, bloatThreshold),
+                        );
+                        return (
+                          <span
+                            key={room.room_key}
+                            className={`rounded-full transition-all ${
+                              isSelected
+                                ? roomBloated
+                                  ? "h-[4.5px] w-3 bg-amber-500 dark:bg-amber-400"
+                                  : "h-[4.5px] w-3 bg-indigo-500 dark:bg-indigo-400"
+                                : roomBloated
+                                  ? "h-[4.5px] w-[4.5px] bg-amber-500/80 dark:bg-amber-400/80"
+                                  : room.liveness === "running"
+                                    ? "h-[4.5px] w-[4.5px] bg-emerald-500/80 dark:bg-emerald-400/80"
+                                    : "h-[4.5px] w-[4.5px] bg-neutral-400/80 dark:bg-neutral-500"
+                            }`}
+                          />
+                        );
+                      })}
                     </div>
-                  </div>
+                  )}
 
-                  {/* Unobtrusive 1.25px Roof Action Controls */}
+                  {/* Hover / Focus-Visible Floating Glass Micro-Controls Bar */}
                   <div
-                    data-tauri-drag-region="false"
-                    data-no-drag="true"
-                    className="flex shrink-0 items-center gap-0.5"
+                    data-pet-hover-controls="true"
+                    className={`pet-chrome-fade flex h-[24px] w-full items-center justify-between gap-1.5 ${
+                      showPetChrome
+                        ? "pointer-events-auto opacity-100"
+                        : "pointer-events-none opacity-0"
+                    }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => void expandToOffice()}
-                      aria-label="展开全览"
-                      title="展开全览"
-                      className="flex h-[20px] w-[20px] cursor-pointer items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-400 dark:hover:bg-white/[0.09] dark:hover:text-neutral-100"
+                    {/* Left: Multi-Room Quick Switcher Pill (>=2 live rooms) OR Topic Count Glass Badge */}
+                    {liveRooms.length >= 2 ? (
+                      <div
+                        data-tauri-drag-region="false"
+                        data-no-drag="true"
+                        className="pet-glass-surface flex h-[24px] min-w-0 flex-1 items-center rounded-full px-0.5 ring-1 ring-black/[0.11] dark:ring-white/[0.16]"
+                      >
+                        <div
+                          ref={roomTabsRef}
+                          role="tablist"
+                          aria-label="活跃话题切换"
+                          className="pet-no-scrollbar flex h-full min-w-0 flex-1 items-center gap-0.5 overflow-x-auto px-[2px]"
+                        >
+                          {liveRooms.map((room) => {
+                            const displaySessions = getRoomDisplaySessions(room);
+                            const isSelected = activePetRoom?.room_key === room.room_key;
+                            const roomBloated = displaySessions.some(
+                              (sv) =>
+                                sv.session.is_active &&
+                                (sv.liveness ?? room.liveness) !== "idle" &&
+                                isSessionBloated(sv, bloatThreshold),
+                            );
+                            const countTag =
+                              displaySessions.length >= 2
+                                ? `圆桌 ${displaySessions.length}`
+                                : `${displaySessions.length} AI`;
+
+                            return (
+                              <button
+                                key={room.room_key}
+                                type="button"
+                                role="tab"
+                                aria-selected={isSelected}
+                                onClick={() =>
+                                  setSelectedPetRoomKey(
+                                    room.room_key === focusedLiveRoom?.room_key
+                                      ? null
+                                      : room.room_key,
+                                  )
+                                }
+                                title={`${room.workspace_name} · ${room.topic_title} (${countTag})`}
+                                className={`flex h-[18px] max-w-[92px] shrink-0 cursor-pointer items-center gap-[3px] rounded-full px-1.5 text-[8.5px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
+                                  isSelected
+                                    ? roomBloated
+                                      ? "bg-amber-500/18 text-amber-800 ring-1 ring-amber-500/50 dark:bg-amber-400/20 dark:text-amber-200 dark:ring-amber-400/50"
+                                      : "bg-indigo-500/15 text-indigo-800 ring-1 ring-indigo-500/45 dark:bg-indigo-400/20 dark:text-indigo-200 dark:ring-indigo-400/50"
+                                    : "text-neutral-600 hover:bg-black/[0.06] hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-white/[0.1] dark:hover:text-neutral-50"
+                                }`}
+                              >
+                                <span
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                    roomBloated
+                                      ? "bg-amber-500 dark:bg-amber-400"
+                                      : room.liveness === "running"
+                                        ? "bg-emerald-500 dark:bg-emerald-400"
+                                        : "bg-sky-500 dark:bg-sky-400"
+                                  }`}
+                                />
+                                <span className="truncate">{room.topic_title}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        title="拖拽移动桌宠办公室"
+                        className="pet-glass-surface flex h-[22px] max-w-[186px] cursor-grab items-center gap-1.5 rounded-full px-2.5 ring-1 ring-black/[0.11] select-none active:cursor-grabbing dark:ring-white/[0.16]"
+                      >
+                        <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+                          {runningRoomCount > 0 && (
+                            <span className="office-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                          )}
+                          <span
+                            className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
+                              runningRoomCount > 0
+                                ? "bg-emerald-500"
+                                : liveRoomCount > 0
+                                  ? "bg-sky-500"
+                                  : "bg-neutral-400"
+                            }`}
+                          />
+                        </span>
+                        <div className="flex min-w-0 items-center gap-1 truncate font-mono text-[9px] font-medium tabular-nums text-neutral-800 dark:text-neutral-100">
+                          {liveRoomCount > 0 ? (
+                            <>
+                              <span className="shrink-0">
+                                {liveRoomCount} 话题 · {liveMainCount} AI
+                              </span>
+                              {liveSubagentCount > 0 && (
+                                <span className="shrink-0 rounded-full bg-emerald-500/15 px-1 py-[0.5px] text-[8px] font-semibold text-emerald-700 dark:bg-emerald-400/20 dark:text-emerald-300">
+                                  +{liveSubagentCount} 子
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <span className="font-sans text-[9.5px] font-medium">桌宠待命中</span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Right: 3 Tiny Circular Floating Glass Icon Buttons */}
+                    <div
+                      data-tauri-drag-region="false"
+                      data-no-drag="true"
+                      className="flex shrink-0 items-center gap-[3px]"
                     >
-                      <Maximize2 className="h-[11.5px] w-[11.5px]" strokeWidth={1.25} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleShowMainWindow()}
-                      aria-label="打开主窗"
-                      title="打开主窗"
-                      className="flex h-[20px] w-[20px] cursor-pointer items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-400 dark:hover:bg-white/[0.09] dark:hover:text-neutral-100"
-                    >
-                      <PanelRightOpen className="h-[12px] w-[12px]" strokeWidth={1.25} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void minimizeToCapsule({ persist: true })}
-                      aria-label="缩小为胶囊"
-                      title="缩小为胶囊"
-                      className="flex h-[20px] w-[20px] cursor-pointer items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-400 dark:hover:bg-white/[0.09] dark:hover:text-neutral-100"
-                    >
-                      <Minimize2 className="h-[11.5px] w-[11.5px]" strokeWidth={1.25} />
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => void expandToOffice()}
+                        aria-label="展开全览"
+                        title="展开全览"
+                        className="pet-glass-surface flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-full text-neutral-700 ring-1 ring-black/[0.11] transition-colors hover:bg-white hover:text-neutral-950 active:scale-[0.94] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-200 dark:ring-white/[0.16] dark:hover:bg-[#262834] dark:hover:text-white"
+                      >
+                        <Maximize2 className="h-[11px] w-[11px]" strokeWidth={1.35} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleShowMainWindow()}
+                        aria-label="打开主窗"
+                        title="打开主窗"
+                        className="pet-glass-surface flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-full text-neutral-700 ring-1 ring-black/[0.11] transition-colors hover:bg-white hover:text-neutral-950 active:scale-[0.94] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-200 dark:ring-white/[0.16] dark:hover:bg-[#262834] dark:hover:text-white"
+                      >
+                        <PanelRightOpen className="h-[11.5px] w-[11.5px]" strokeWidth={1.35} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void minimizeToCapsule({ persist: true })}
+                        aria-label="缩小为胶囊"
+                        title="缩小为胶囊"
+                        className="pet-glass-surface flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-full text-neutral-700 ring-1 ring-black/[0.11] transition-colors hover:bg-white hover:text-neutral-950 active:scale-[0.94] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:text-neutral-200 dark:ring-white/[0.16] dark:hover:bg-[#262834] dark:hover:text-white"
+                      >
+                        <Minimize2 className="h-[11px] w-[11px]" strokeWidth={1.35} />
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                {/* Multi-Room Quick Switcher Strip (when >= 2 live rooms, wheel-scrollable) */}
-                {liveRooms.length >= 2 && (
-                  <div
-                    ref={roomTabsRef}
-                    data-tauri-drag-region="false"
-                    data-no-drag="true"
-                    role="tablist"
-                    aria-label="活跃话题切换"
-                    className="graft-scroll-rail flex h-[26px] shrink-0 items-center gap-1 overflow-x-auto px-2 py-[3px]"
-                  >
-                    {liveRooms.map((room) => {
-                      const displaySessions = getRoomDisplaySessions(room);
-                      const isSelected = activePetRoom?.room_key === room.room_key;
-                      const roomBloated = displaySessions.some(
-                        (sv) =>
-                          sv.session.is_active &&
-                          (sv.liveness ?? room.liveness) !== "idle" &&
-                          isSessionBloated(sv, bloatThreshold),
-                      );
-                      const countTag =
-                        displaySessions.length >= 2
-                          ? `圆桌 ${displaySessions.length}`
-                          : `${displaySessions.length} AI`;
-
-                      return (
-                        <button
-                          key={room.room_key}
-                          type="button"
-                          role="tab"
-                          aria-selected={isSelected}
-                          onClick={() =>
-                            setSelectedPetRoomKey(
-                              room.room_key === focusedLiveRoom?.room_key
-                                ? null
-                                : room.room_key,
-                            )
-                          }
-                          title={`${room.workspace_name} · ${room.topic_title}`}
-                          className={`flex h-[18px] max-w-[94px] shrink-0 cursor-pointer items-center gap-[3px] rounded-full px-1.5 text-[8.5px] font-medium transition-all focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
-                            isSelected
-                              ? roomBloated
-                                ? "bg-amber-500/14 text-amber-800 ring-1 ring-amber-500/50 dark:bg-amber-400/18 dark:text-amber-200 dark:ring-amber-400/50"
-                                : "bg-indigo-500/12 text-indigo-800 ring-1 ring-indigo-500/45 dark:bg-indigo-400/18 dark:text-indigo-200 dark:ring-indigo-400/50"
-                              : "border border-black/[0.07] bg-black/[0.025] text-neutral-600 hover:bg-black/[0.055] hover:text-neutral-900 dark:border-white/[0.09] dark:bg-white/[0.04] dark:text-neutral-300 dark:hover:bg-white/[0.08] dark:hover:text-neutral-100"
-                          }`}
-                        >
-                          <span
-                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                              roomBloated
-                                ? "bg-amber-500 dark:bg-amber-400"
-                                : room.liveness === "running"
-                                  ? "bg-emerald-500 dark:bg-emerald-400"
-                                  : "bg-sky-500 dark:bg-sky-400"
-                            }`}
-                          />
-                          <span className="shrink-0 font-mono text-[8.5px] font-semibold tabular-nums opacity-85">
-                            {countTag}
-                          </span>
-                          <span className="opacity-40">·</span>
-                          <span className="truncate">{room.topic_title}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Living Animated Diorama Centerpiece (click to focus topic in Main Window; drag >3px to move) */}
+                {/* CENTER LIVING BORDERLESS DIORAMA STAGE (Always 100% visible & draggable!) */}
                 <div
                   role="button"
                   tabIndex={0}
@@ -1844,7 +2013,7 @@ export function DynamicMicroPill() {
                       ? `${activePetRoom.workspace_name} · ${activePetRoom.topic_title}\n点击在主窗定位该话题 · 拖拽移动桌宠`
                       : "点击打开主窗 · 拖拽移动桌宠"
                   }
-                  className="flex min-h-0 flex-1 cursor-pointer flex-col px-2 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500/55"
+                  className="flex min-h-0 flex-1 cursor-grab flex-col items-center justify-center bg-transparent px-1 py-0.5 text-left outline-none active:cursor-grabbing focus-visible:rounded-2xl focus-visible:ring-2 focus-visible:ring-indigo-500/60"
                 >
                   {activePetRoom ? (
                     <OfficeRoomStage
@@ -1857,74 +2026,140 @@ export function DynamicMicroPill() {
                   )}
                 </div>
 
-                {/* Slim Bottom Bar (~34px): Room Title + Context Gauge + Lossless Handoff & Fold */}
+                {/* BOTTOM WHISPER-SLIM FLOATING STATUS & ACTION PILL SLOT (fixed 28px tall) */}
                 <div
-                  data-tauri-drag-region="false"
-                  data-no-drag="true"
-                  className="flex h-[34px] shrink-0 items-center justify-between gap-1.5 overflow-hidden border-t border-black/[0.075] bg-white/55 px-2 dark:border-white/[0.09] dark:bg-[#121318]/65"
+                  data-pet-bottom-slot="true"
+                  onPointerDown={(e) => handlePetPointerDown(e, "drag-only")}
+                  onPointerMove={handlePetPointerMove}
+                  onPointerLeave={handlePetPointerLeave}
+                  onPointerUp={handlePetPointerUp}
+                  onPointerCancel={() => {
+                    petPointerStartRef.current = null;
+                  }}
+                  className="flex h-[28px] w-full shrink-0 items-center justify-center bg-transparent px-0.5"
                 >
-                  {/* Left: Clickable Room Short Title + Live Context Gauge */}
+                  {/* Floating Sleek Status Pill (Always visible at rest, clickable to focus topic) */}
                   <button
                     type="button"
+                    data-tauri-drag-region="false"
+                    data-no-drag="true"
                     onClick={triggerPetStageJump}
                     title={
                       activePetRoom
                         ? `${activePetRoom.workspace_name} · ${activePetRoom.topic_title}（点击定位主窗）`
                         : "点击打开主窗"
                     }
-                    className="group flex min-w-0 flex-1 cursor-pointer flex-col justify-center gap-[1px] rounded px-0.5 text-left transition-colors hover:bg-black/[0.04] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:hover:bg-white/[0.05]"
+                    className="pet-glass-surface group/chip flex h-[24px] min-w-0 shrink cursor-pointer items-center gap-1 rounded-full px-2.5 text-left ring-1 ring-black/[0.11] transition-colors hover:bg-white focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:ring-white/[0.16] dark:hover:bg-[#222430]"
                   >
-                    <span className="truncate text-[10px] font-semibold leading-[12px] tracking-tight text-neutral-900 group-hover:text-indigo-700 dark:text-neutral-100 dark:group-hover:text-indigo-300">
-                      {activePetRoom ? activePetRoom.topic_title : "等待 AI 会话"}
-                    </span>
-                    <div className="flex items-center gap-1 font-mono text-[8.5px] leading-[12px] tabular-nums text-neutral-500 dark:text-neutral-400">
-                      <span className="shrink-0 font-medium leading-none text-neutral-700 dark:text-neutral-300">
-                        <NumberFlow
-                          value={petParts.value}
-                          suffix={petParts.suffix}
-                          format={{
-                            minimumFractionDigits: petParts.fractionDigits,
-                            maximumFractionDigits: petParts.fractionDigits,
-                          }}
-                        />
-                      </span>
-                      {activePetRoom && (
-                        <>
-                          <span className="opacity-40">·</span>
-                          {activePetTelemetry.bloated ? (
-                            <span className="office-bloat-pulse inline-flex items-center rounded bg-amber-500/15 px-1 leading-[12px] font-semibold text-amber-700 dark:bg-amber-400/18 dark:text-amber-300">
-                              需换窗 {activePetTelemetry.pct}%
-                            </span>
-                          ) : (
-                            <span>{activePetTelemetry.pct}%</span>
-                          )}
-                        </>
+                    <span className="relative flex h-[6px] w-[6px] shrink-0 items-center justify-center">
+                      {(activePetRoom
+                        ? activePetRoom.liveness === "running"
+                        : runningRoomCount > 0) && (
+                        <span className="office-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
                       )}
-                    </div>
+                      <span
+                        className={`relative inline-flex h-[5.5px] w-[5.5px] rounded-full ${
+                          activePetRoom
+                            ? activePetRoom.liveness === "running"
+                              ? "bg-emerald-500 dark:bg-emerald-400"
+                              : "bg-sky-500 dark:bg-sky-400"
+                            : runningRoomCount > 0
+                              ? "bg-emerald-500 dark:bg-emerald-400"
+                              : liveRoomCount > 0
+                                ? "bg-sky-500 dark:bg-sky-400"
+                                : "bg-neutral-400"
+                        }`}
+                      />
+                    </span>
+
+                    <span className="truncate text-[9.5px] font-semibold tracking-tight text-neutral-900 group-hover/chip:text-indigo-700 dark:text-neutral-50 dark:group-hover/chip:text-indigo-300">
+                      {activePetRoom ? activePetRoom.topic_title : "桌宠待命中"}
+                    </span>
+
+                    {activePetRoom ? (
+                      <>
+                        <span className="shrink-0 text-[9px] text-neutral-400 dark:text-neutral-400">
+                          ·
+                        </span>
+                        <span className="shrink-0 font-mono text-[9px] font-semibold tabular-nums text-neutral-700 dark:text-neutral-200">
+                          <NumberFlow
+                            value={petParts.value}
+                            suffix={petParts.suffix}
+                            format={{
+                              minimumFractionDigits: petParts.fractionDigits,
+                              maximumFractionDigits: petParts.fractionDigits,
+                            }}
+                          />
+                        </span>
+                      </>
+                    ) : (
+                      <span className="shrink-0 text-[9px] text-neutral-500 dark:text-neutral-400">
+                        · 等待会话
+                      </span>
+                    )}
                   </button>
 
-                  {/* Right: 1-Click Lossless New Window + Optional Compact Fold Button */}
-                  <div className="flex shrink-0 items-center gap-1">
+                  {/* 1-Tap Handoff Action Pill:
+                      - When bloated: warm amber glowing `↗ 需换窗 64%` ALWAYS visible & clickable even at rest!
+                      - When not bloated: inline `↗ 无损新窗` smoothly revealed on hover/focus-within! */}
+                  {petBloatTarget ? (
                     <button
                       type="button"
+                      data-tauri-drag-region="false"
+                      data-no-drag="true"
+                      data-pet-handoff-btn="bloated"
                       onClick={() =>
                         void handleHandoffAntigravity(
-                          activePetRoom,
-                          activePetTelemetry.tokens,
+                          petBloatTarget.room,
+                          petBloatTarget.tokens,
                         )
                       }
-                      title="编译确定性简报并无损开新窗"
-                      className={`flex h-[22px] cursor-pointer items-center gap-0.5 rounded-md px-2 text-[10px] font-semibold transition-all active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
-                        activePetTelemetry.bloated
-                          ? "bg-amber-600 text-white shadow-xs hover:bg-amber-700 dark:bg-amber-500 dark:text-neutral-950 dark:hover:bg-amber-400"
-                          : "bg-neutral-900 text-white shadow-xs hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-white"
+                      title={`${petBloatTarget.room?.topic_title ?? "当前话题"} 上下文偏满 (${petBloatTarget.pct}%) · 点击编译确定性简报并无损开新窗`}
+                      className="pet-amber-glow ml-1 flex h-[24px] shrink-0 cursor-pointer items-center gap-0.5 rounded-full bg-amber-500 px-2 text-[9.5px] font-semibold tabular-nums text-white ring-1 ring-amber-700/25 transition-colors hover:bg-amber-600 active:scale-[0.96] focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:outline-none dark:bg-amber-400 dark:text-neutral-950 dark:ring-amber-200/35 dark:hover:bg-amber-300"
+                    >
+                      <ArrowUpRight className="h-[11px] w-[11px] shrink-0" strokeWidth={1.65} />
+                      <span>需换窗 {petBloatTarget.pct}%</span>
+                    </button>
+                  ) : (
+                    <div
+                      data-tauri-drag-region="false"
+                      data-no-drag="true"
+                      data-pet-hover-actions="true"
+                      className={`flex h-[28px] shrink-0 items-center transition-[max-width,opacity,margin] duration-150 motion-reduce:transition-none ${
+                        showPetChrome
+                          ? "pointer-events-auto ml-1 max-w-[88px] overflow-visible opacity-100"
+                          : "pointer-events-none ml-0 max-w-0 overflow-hidden opacity-0"
                       }`}
                     >
-                      <ArrowUpRight className="h-[11px] w-[11px] shrink-0" strokeWidth={1.25} />
-                      <span>无损新窗</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleHandoffAntigravity(
+                            activePetRoom,
+                            activePetTelemetry.tokens,
+                          )
+                        }
+                        title="编译确定性简报并无损开新窗"
+                        className="flex h-[24px] shrink-0 cursor-pointer items-center gap-0.5 rounded-full bg-neutral-900/95 px-2 text-[9.5px] font-semibold text-white shadow-[0_3px_10px_rgba(0,0,0,0.22)] ring-1 ring-white/15 transition-colors hover:bg-neutral-800 active:scale-[0.96] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none dark:bg-neutral-100/95 dark:text-neutral-950 dark:ring-black/15 dark:hover:bg-white"
+                      >
+                        <ArrowUpRight className="h-[11px] w-[11px] shrink-0" strokeWidth={1.55} />
+                        <span>无损新窗</span>
+                      </button>
+                    </div>
+                  )}
 
-                    {proxyRunning && hasLiveCodexOrClaude && (
+                  {/* Compact Manual Sawtooth Fold Pill (revealed on hover when proxy running & Codex/Claude active) */}
+                  {proxyRunning && hasLiveCodexOrClaude && (
+                    <div
+                      data-tauri-drag-region="false"
+                      data-no-drag="true"
+                      data-pet-fold-wrap="true"
+                      className={`flex h-[28px] shrink-0 items-center transition-[max-width,opacity,margin] duration-150 motion-reduce:transition-none ${
+                        showPetChrome
+                          ? "pointer-events-auto ml-1 max-w-[44px] overflow-visible opacity-100"
+                          : "pointer-events-none ml-0 max-w-0 overflow-hidden opacity-0"
+                      }`}
+                    >
                       <button
                         type="button"
                         onClick={() => void handleManualFold()}
@@ -1934,16 +2169,16 @@ export function DynamicMicroPill() {
                             ? "已预约：下一次代理请求立即执行锯齿折叠"
                             : "下一次 Codex/Claude 代理请求立即执行锯齿折叠"
                         }
-                        className={`flex h-[22px] cursor-pointer items-center justify-center rounded-md border px-1.5 text-[10px] font-semibold transition-colors active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
+                        className={`pet-glass-surface flex h-[24px] shrink-0 cursor-pointer items-center justify-center rounded-full px-2 text-[9.5px] font-semibold ring-1 transition-colors active:scale-[0.96] focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:outline-none ${
                           manualFoldArmed
-                            ? "border-emerald-500/40 bg-emerald-500/14 text-emerald-700 dark:border-emerald-400/40 dark:bg-emerald-400/16 dark:text-emerald-300"
-                            : "border-black/[0.11] bg-white/85 text-neutral-700 hover:bg-black/[0.06] hover:text-neutral-950 dark:border-white/[0.14] dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:bg-white/[0.12]"
+                            ? "text-emerald-700 ring-emerald-500/50 dark:text-emerald-300 dark:ring-emerald-400/50"
+                            : "text-neutral-800 ring-black/[0.11] hover:bg-white hover:text-neutral-950 dark:text-neutral-100 dark:ring-white/[0.16] dark:hover:bg-[#262834]"
                         }`}
                       >
                         {manualFoldArmed ? "待折" : "折"}
                       </button>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               </motion.div>
             )}

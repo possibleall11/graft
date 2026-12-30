@@ -618,7 +618,7 @@
 }
 
 /* =============================================================================
- * Cozy Cartoon Office Surfaces (Light & Dark Adaptive)
+ * Cozy Cartoon Office Surfaces & Borderless Desktop Pet Depth (Light & Dark)
  * ============================================================================= */
 
 .office-stage-floor {
@@ -641,30 +641,57 @@
     linear-gradient(180deg, rgba(255, 251, 235, 0.55), rgba(241, 245, 249, 0.85));
 }
 
-.office-pet-card {
-  background:
-    radial-gradient(circle at 14% 0%, rgba(99, 102, 241, 0.065), transparent 48%),
-    radial-gradient(circle at 88% 100%, rgba(251, 191, 36, 0.06), transparent 50%),
-    rgba(255, 255, 255, 0.92);
+/* Volumetric per-element drop-shadows so borderless sprites & furniture pop over ANY wallpaper */
+.pet-float-shadow {
+  filter:
+    drop-shadow(0 4px 10px rgba(0, 0, 0, 0.24))
+    drop-shadow(0 1px 2px rgba(0, 0, 0, 0.14));
+}
+
+.pet-bubble-shadow {
+  filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.19));
+}
+
+.pet-minibot-shadow {
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.24));
+}
+
+/* High-contrast floating frosted glass surfaces for RPG nameplates & whisper pills */
+.pet-glass-surface {
+  background: rgba(255, 255, 255, 0.9);
+  backdrop-filter: blur(14px) saturate(1.25);
+  -webkit-backdrop-filter: blur(14px) saturate(1.25);
   box-shadow:
-    0 6px 20px rgba(15, 23, 42, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.82);
+    0 3px 12px rgba(15, 23, 42, 0.16),
+    0 1px 2px rgba(15, 23, 42, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.8);
 }
 
-.office-pet-stage {
-  background:
-    radial-gradient(circle at 22% 16%, rgba(251, 191, 36, 0.13), transparent 52%),
-    radial-gradient(circle at 84% 24%, rgba(99, 102, 241, 0.1), transparent 50%),
-    radial-gradient(circle at 76% 86%, rgba(16, 185, 129, 0.09), transparent 52%),
-    linear-gradient(180deg, rgba(255, 252, 245, 0.86), rgba(241, 245, 249, 0.9));
+.pet-glass-subtle {
+  background: rgba(255, 255, 255, 0.74);
+  backdrop-filter: blur(10px) saturate(1.2);
+  -webkit-backdrop-filter: blur(10px) saturate(1.2);
+  box-shadow: 0 2px 7px rgba(15, 23, 42, 0.14);
 }
 
-.office-pet-roundtable {
-  background:
-    radial-gradient(circle at 50% 24%, rgba(251, 191, 36, 0.16), transparent 58%),
-    radial-gradient(circle at 14% 78%, rgba(99, 102, 241, 0.11), transparent 52%),
-    radial-gradient(circle at 88% 76%, rgba(16, 185, 129, 0.1), transparent 52%),
-    linear-gradient(180deg, rgba(255, 251, 235, 0.72), rgba(241, 245, 249, 0.9));
+.pet-amber-glow {
+  box-shadow:
+    0 3px 12px rgba(217, 119, 6, 0.36),
+    0 1px 2px rgba(120, 53, 15, 0.22);
+}
+
+.pet-chrome-fade {
+  transition: opacity 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* Hide scrollbars cleanly inside borderless floating pills (wheel scrolling still active) */
+.pet-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.pet-no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -685,30 +712,39 @@
       rgba(24, 25, 33, 0.9);
   }
 
-  .office-pet-card {
-    background:
-      radial-gradient(circle at 14% 0%, rgba(99, 102, 241, 0.13), transparent 48%),
-      radial-gradient(circle at 88% 100%, rgba(245, 158, 11, 0.08), transparent 50%),
-      rgba(22, 23, 28, 0.94);
+  .pet-float-shadow {
+    filter:
+      drop-shadow(0 5px 12px rgba(0, 0, 0, 0.54))
+      drop-shadow(0 0 1px rgba(255, 255, 255, 0.2));
+  }
+
+  .pet-bubble-shadow {
+    filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.48));
+  }
+
+  .pet-minibot-shadow {
+    filter:
+      drop-shadow(0 4px 8px rgba(0, 0, 0, 0.52))
+      drop-shadow(0 0 1px rgba(255, 255, 255, 0.18));
+  }
+
+  .pet-glass-surface {
+    background: rgba(24, 24, 29, 0.88);
     box-shadow:
-      0 8px 24px rgba(0, 0, 0, 0.54),
-      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+      0 4px 14px rgba(0, 0, 0, 0.5),
+      0 1px 2px rgba(0, 0, 0, 0.36),
+      inset 0 1px 0 rgba(255, 255, 255, 0.11);
   }
 
-  .office-pet-stage {
-    background:
-      radial-gradient(circle at 22% 16%, rgba(245, 158, 11, 0.15), transparent 52%),
-      radial-gradient(circle at 84% 24%, rgba(99, 102, 241, 0.17), transparent 50%),
-      radial-gradient(circle at 76% 86%, rgba(16, 185, 129, 0.13), transparent 52%),
-      rgba(25, 27, 36, 0.92);
+  .pet-glass-subtle {
+    background: rgba(24, 24, 29, 0.72);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.44);
   }
 
-  .office-pet-roundtable {
-    background:
-      radial-gradient(circle at 50% 24%, rgba(245, 158, 11, 0.18), transparent 58%),
-      radial-gradient(circle at 14% 78%, rgba(99, 102, 241, 0.17), transparent 52%),
-      radial-gradient(circle at 88% 76%, rgba(16, 185, 129, 0.15), transparent 52%),
-      rgba(25, 26, 35, 0.93);
+  .pet-amber-glow {
+    box-shadow:
+      0 3px 14px rgba(245, 158, 11, 0.4),
+      0 1px 3px rgba(0, 0, 0, 0.48);
   }
 }
 
@@ -757,6 +793,10 @@
   .office-thought-float,
   .office-bloat-pulse {
     animation: none !important;
+  }
+
+  .pet-chrome-fade {
+    transition: none !important;
   }
 
   .office-crt-scan,
