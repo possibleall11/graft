@@ -18,6 +18,9 @@
   --graft-crimson: #9f1239;
   --graft-amber: #b45309;
   --graft-dot: rgba(0, 0, 0, 0.14);
+  --graft-scroll-thumb-idle: rgba(0, 0, 0, 0.08);
+  --graft-scroll-thumb: rgba(0, 0, 0, 0.16);
+  --graft-scroll-thumb-active: rgba(0, 0, 0, 0.28);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -35,6 +38,9 @@
     --graft-crimson: #fb7185;
     --graft-amber: #f59e0b;
     --graft-dot: rgba(255, 255, 255, 0.14);
+    --graft-scroll-thumb-idle: rgba(255, 255, 255, 0.09);
+    --graft-scroll-thumb: rgba(255, 255, 255, 0.18);
+    --graft-scroll-thumb-active: rgba(255, 255, 255, 0.30);
   }
 }
 
@@ -89,18 +95,20 @@ kbd {
   font-variant-numeric: tabular-nums;
 }
 
-/* Whisper-thin macOS scrollbars */
+/* Whisper-thin macOS scrollbars with crisp hover/scroll discoverability */
 .graft-scroll {
+  overscroll-behavior: contain;
   scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
+  scrollbar-color: var(--graft-scroll-thumb-idle) transparent;
 }
 
-.graft-scroll:hover {
-  scrollbar-color: var(--graft-border-strong) transparent;
+.graft-scroll:hover,
+.graft-scroll:focus-within {
+  scrollbar-color: var(--graft-scroll-thumb) transparent;
 }
 
 .graft-scroll::-webkit-scrollbar {
-  width: 5px;
+  width: 6px;
   height: 5px;
 }
 
@@ -109,12 +117,62 @@ kbd {
 }
 
 .graft-scroll::-webkit-scrollbar-thumb {
-  background: transparent;
+  background: var(--graft-scroll-thumb-idle);
   border-radius: 9999px;
+  transition: background-color 140ms ease;
 }
 
-.graft-scroll:hover::-webkit-scrollbar-thumb {
-  background: var(--graft-border-strong);
+.graft-scroll:hover::-webkit-scrollbar-thumb,
+.graft-scroll:focus-within::-webkit-scrollbar-thumb {
+  background: var(--graft-scroll-thumb);
+}
+
+.graft-scroll::-webkit-scrollbar-thumb:hover,
+.graft-scroll::-webkit-scrollbar-thumb:active {
+  background: var(--graft-scroll-thumb-active);
+}
+
+/* Ultra-slim horizontal chip rail scrollbar (hover-only to avoid visual clutter under pills) */
+.graft-scroll-rail {
+  scrollbar-width: none;
+}
+
+.graft-scroll-rail:hover {
+  scrollbar-width: thin;
+  scrollbar-color: var(--graft-scroll-thumb) transparent;
+}
+
+.graft-scroll-rail::-webkit-scrollbar {
+  height: 3px;
+}
+
+.graft-scroll-rail::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+.graft-scroll-rail:hover::-webkit-scrollbar-thumb {
+  background: var(--graft-scroll-thumb);
+}
+
+/* Calm live indicator pulse (zero neon glow, honors reduced-motion) */
+@keyframes graft-live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
+.graft-live-dot {
+  animation: graft-live-pulse 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .graft-live-dot {
+    animation: none;
+  }
 }
 
 /* Precision hairline range slider */

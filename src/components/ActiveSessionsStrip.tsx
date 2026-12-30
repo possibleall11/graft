@@ -1,6 +1,9 @@
 import {
   ArrowLeftRight,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
   GitBranchPlus,
   Link2,
   Loader2,
@@ -19,7 +22,13 @@ import { createPortal } from "react-dom";
 import { api } from "../api";
 import { isSessionBloated, shortenPath, toolBadge } from "../lib/format";
 import { formatError } from "../lib/utils";
-import type { ActiveSessionView, Topic, Workspace } from "../types";
+import type {
+  ActiveSessionView,
+  SessionLiveness,
+  SubagentActivityView,
+  Topic,
+  Workspace,
+} from "../types";
 
 export interface SplitSessionResult {
   status: "ok" | "rebind_failed";
@@ -59,10 +68,59 @@ interface SessionCluster {
   workspaceName: string | null;
   topicTitle: string | null;
   topicArchived: boolean;
+  liveness: SessionLiveness;
+  latestEventAt: string;
   isShared: boolean;
   sharedCount: number;
   isActiveTarget: boolean;
   members: ActiveSessionView[];
+  liveSubagents: SubagentActivityView[];
+}
+
+const RUNNING_WINDOW_MS = 5 * 60_000;
+const RECENT_WINDOW_MS = 60 * 60_000;
+
+function resolveSessionLiveness(view: ActiveSessionView): SessionLiveness {
+  if (view.liveness === "running" || view.liveness === "recent" || view.liveness === "idle") {
+    return view.liveness;
+  }
+  if (view.subagents?.some((s) => s.status === "working")) return "running";
+  const ts = Date.parse(view.session.last_event_at);
+  if (Number.isFinite(ts)) {
+    const ageMs = Math.max(0, Date.now() - ts);
+    if (ageMs <= RUNNING_WINDOW_MS) return "running";
+    if (ageMs <= RECENT_WINDOW_MS) return "recent";
+  }
+  if (view.subagents?.some((s) => s.status === "waiting")) return "recent";
+  return "idle";
+}
+
+function livenessOrder(liveness: SessionLiveness): number {
+  switch (liveness) {
+    case "running":
+      return 0;
+    case "recent":
+      return 1;
+    case "idle":
+      return 2;
+  }
+}
+
+function getLiveSubagents(view: ActiveSessionView): SubagentActivityView[] {
+  return (view.subagents ?? []).filter(
+    (s) => s.status === "working" || s.status === "waiting",
+  );
+}
+
+function formatSubagentsTooltip(subagents: SubagentActivityView[]): string {
+  if (subagents.length === 0) return "";
+  return subagents
+    .map((s) => {
+      const state = s.status === "working" ? "执行中" : "等待中";
+      const focus = s.current_focus?.trim() || s.role;
+      return `${s.name} (${state})${focus ? `: ${focus}` : ""}`;
+    })
+    .join("\n");
 }
 
 interface PopoverAnchor {
@@ -138,6 +196,9 @@ export function ActiveSessionsStrip({
   const [splitTitle, setSplitTitle] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [showIdleHistory, setShowIdleHistory] = useState(false);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
 
   const isMountedRef = useRef(true);
   const topicsFetchSeqRef = useRef(0);
@@ -210,71 +271,255 @@ export function ActiveSessionsStrip({
     }
   }, [anchor, closePopover, targetView]);
 
-  // Group concurrent active sessions by non-null `(workspace_id, topic_id)` while preserving
-  // chronological recency order (`last_event_at DESC`) and never grouping unmapped sessions.
-  const clusters = useMemo<SessionCluster[]>(() => {
-    const map = new Map<string, SessionCluster>();
-    const list: SessionCluster[] = [];
+  // Partition live vs historical idle sessions BEFORE clustering so mixed live+idle sessions
+  // on the same topic never inflate `共享 · N` or bypass `历史 · N` collapsing.
+  // Focused idle sessions stay visible up front only when no live session already occupies that topic.
+  const {
+    primaryClusters,
+    idleClusters,
+    runningSessionCount,
+    recentSessionCount,
+    idleSessionCount,
+    totalLiveSubagents,
+  } = useMemo(() => {
+    let runningCount = 0;
+    let recentCount = 0;
+    let liveSubCount = 0;
 
-    for (const view of activeSessionViews) {
+    const liveTopicKeys = new Set<string>();
+    const classified = activeSessionViews.map((view) => {
+      const liveness = resolveSessionLiveness(view);
+      if (liveness === "running") runningCount += 1;
+      else if (liveness === "recent") recentCount += 1;
+      const liveSubs = getLiveSubagents(view);
+      liveSubCount += liveSubs.length;
+
       const wsId = view.session.workspace_id;
       const tid = view.session.topic_id;
       const hasResolvedTarget = Boolean(
         wsId && tid && view.workspace_name && view.topic_title,
       );
-      const key = hasResolvedTarget ? `${wsId}::${tid}` : `solo::${view.session.id}`;
-
-      let cluster = map.get(key);
-      if (!cluster) {
-        cluster = {
-          key,
-          workspaceId: wsId,
-          topicId: tid,
-          workspaceName: view.workspace_name,
-          topicTitle: view.topic_title,
-          topicArchived: view.topic_archived,
-          isShared: false,
-          sharedCount: view.shared_topic_session_count,
-          isActiveTarget: Boolean(
-            activeWorkspaceId &&
-              activeTopicId &&
-              wsId === activeWorkspaceId &&
-              tid === activeTopicId,
-          ),
-          members: [],
-        };
-        map.set(key, cluster);
-        list.push(cluster);
+      const topicPairKey = hasResolvedTarget ? `${wsId}::${tid}` : null;
+      if (topicPairKey && liveness !== "idle") {
+        liveTopicKeys.add(topicPairKey);
       }
-      cluster.members.push(view);
-      if (view.shared_topic_session_count > cluster.sharedCount) {
-        cluster.sharedCount = view.shared_topic_session_count;
-      }
-      if (!cluster.workspaceName && view.workspace_name) {
-        cluster.workspaceName = view.workspace_name;
-      }
-      if (!cluster.topicTitle && view.topic_title) {
-        cluster.topicTitle = view.topic_title;
-      }
-      if (view.topic_archived) {
-        cluster.topicArchived = true;
-      }
-    }
-
-    for (const cluster of list) {
-      const hasResolvedTarget = Boolean(
-        cluster.workspaceId &&
-          cluster.topicId &&
-          cluster.workspaceName &&
-          cluster.topicTitle,
+      const isFocused = Boolean(
+        activeWorkspaceId &&
+          activeTopicId &&
+          wsId === activeWorkspaceId &&
+          tid === activeTopicId,
       );
-      const effectiveCount = Math.max(cluster.members.length, cluster.sharedCount);
-      cluster.sharedCount = hasResolvedTarget ? effectiveCount : 0;
-      cluster.isShared = hasResolvedTarget && cluster.members.length >= 2;
+      return { view, liveness, liveSubs, hasResolvedTarget, topicPairKey, isFocused };
+    });
+
+    const buildClusters = (
+      entries: typeof classified,
+      mode: "primary" | "idle",
+    ): SessionCluster[] => {
+      const map = new Map<string, SessionCluster>();
+      const list: SessionCluster[] = [];
+
+      for (const item of entries) {
+        const { view, liveness, liveSubs, topicPairKey, isFocused } = item;
+        const key = topicPairKey
+          ? `${mode}::${topicPairKey}`
+          : `${mode}::solo::${view.session.id}`;
+        const viewSharedMetric =
+          mode === "primary" && liveness !== "idle"
+            ? (view.live_shared_topic_session_count ?? 0)
+            : 0;
+
+        let cluster = map.get(key);
+        if (!cluster) {
+          cluster = {
+            key,
+            workspaceId: view.session.workspace_id,
+            topicId: view.session.topic_id,
+            workspaceName: view.workspace_name,
+            topicTitle: view.topic_title,
+            topicArchived: view.topic_archived,
+            liveness,
+            latestEventAt: view.session.last_event_at,
+            isShared: false,
+            sharedCount: viewSharedMetric,
+            isActiveTarget: isFocused,
+            members: [],
+            liveSubagents: [],
+          };
+          map.set(key, cluster);
+          list.push(cluster);
+        }
+
+        cluster.members.push(view);
+        if (livenessOrder(liveness) < livenessOrder(cluster.liveness)) {
+          cluster.liveness = liveness;
+        }
+        if (view.session.last_event_at > cluster.latestEventAt) {
+          cluster.latestEventAt = view.session.last_event_at;
+        }
+        if (viewSharedMetric > cluster.sharedCount) {
+          cluster.sharedCount = viewSharedMetric;
+        }
+        if (!cluster.workspaceName && view.workspace_name) {
+          cluster.workspaceName = view.workspace_name;
+        }
+        if (!cluster.topicTitle && view.topic_title) {
+          cluster.topicTitle = view.topic_title;
+        }
+        if (view.topic_archived) {
+          cluster.topicArchived = true;
+        }
+        for (const sub of liveSubs) {
+          if (!cluster.liveSubagents.some((s) => s.id === sub.id)) {
+            cluster.liveSubagents.push(sub);
+          }
+        }
+      }
+
+      for (const cluster of list) {
+        cluster.members.sort((a, b) => {
+          const lDiff =
+            livenessOrder(resolveSessionLiveness(a)) -
+            livenessOrder(resolveSessionLiveness(b));
+          if (lDiff !== 0) return lDiff;
+          return b.session.last_event_at.localeCompare(a.session.last_event_at);
+        });
+        const hasResolvedTarget = Boolean(
+          cluster.workspaceId &&
+            cluster.topicId &&
+            cluster.workspaceName &&
+            cluster.topicTitle,
+        );
+        const liveCount =
+          mode === "primary" && cluster.liveness !== "idle"
+            ? Math.max(cluster.members.length, cluster.sharedCount)
+            : cluster.members.length;
+        cluster.sharedCount = hasResolvedTarget ? liveCount : 0;
+        cluster.isShared = hasResolvedTarget && cluster.members.length >= 2;
+      }
+
+      const clusterTier = (c: SessionCluster): number => {
+        if (c.liveness === "running") return 0;
+        if (c.liveness === "recent") return 1;
+        if (c.isActiveTarget) return 2;
+        return 3;
+      };
+
+      list.sort((a, b) => {
+        const tierDiff = clusterTier(a) - clusterTier(b);
+        if (tierDiff !== 0) return tierDiff;
+        const focusDiff = (b.isActiveTarget ? 1 : 0) - (a.isActiveTarget ? 1 : 0);
+        if (focusDiff !== 0) return focusDiff;
+        return b.latestEventAt.localeCompare(a.latestEventAt);
+      });
+
+      return list;
+    };
+
+    const primaryEntries = classified.filter(
+      (item) =>
+        item.liveness !== "idle" ||
+        (item.isFocused && !(item.topicPairKey && liveTopicKeys.has(item.topicPairKey))),
+    );
+    const idleEntries = classified.filter(
+      (item) =>
+        item.liveness === "idle" &&
+        !(item.isFocused && !(item.topicPairKey && liveTopicKeys.has(item.topicPairKey))),
+    );
+
+    const primary = buildClusters(primaryEntries, "primary");
+    const idle = buildClusters(idleEntries, "idle");
+
+    return {
+      primaryClusters: primary,
+      idleClusters: idle,
+      runningSessionCount: runningCount,
+      recentSessionCount: recentCount,
+      idleSessionCount: idleEntries.length,
+      totalLiveSubagents: liveSubCount,
+    };
+  }, [activeSessionViews, activeTopicId, activeWorkspaceId]);
+
+  const clusters = useMemo(
+    () => (showIdleHistory ? [...primaryClusters, ...idleClusters] : primaryClusters),
+    [idleClusters, primaryClusters, showIdleHistory],
+  );
+
+  const hasSessions = activeSessionViews.length > 0;
+
+  const updateRailOverflow = useCallback(() => {
+    const rail = railRef.current;
+    if (!rail) {
+      setCanScrollLeft(false);
+      setCanScrollRight(false);
+      return;
+    }
+    const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth);
+    setCanScrollLeft(rail.scrollLeft > 2);
+    setCanScrollRight(maxScroll - rail.scrollLeft > 2);
+  }, []);
+
+  // Non-passive wheel listener: vertical mouse-wheel smoothly scrolls the horizontal rail
+  // while keeping native trackpad horizontal deltaX completely intact.
+  useEffect(() => {
+    if (!hasSessions) return;
+    const rail = railRef.current;
+    if (!rail) return;
+
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      const maxScroll = rail.scrollWidth - rail.clientWidth;
+      if (maxScroll <= 1) return;
+
+      const delta =
+        e.deltaMode === 1
+          ? e.deltaY * 24
+          : e.deltaMode === 2
+            ? e.deltaY * rail.clientWidth
+            : e.deltaY;
+      const prev = rail.scrollLeft;
+      const next = Math.max(0, Math.min(maxScroll, prev + delta));
+      if (Math.abs(next - prev) > 0.5) {
+        rail.scrollLeft = next;
+        e.preventDefault();
+        updateRailOverflow();
+      }
+    };
+
+    rail.addEventListener("wheel", onWheel, { passive: false });
+    updateRailOverflow();
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => updateRailOverflow());
+      ro.observe(rail);
     }
 
-    return list;
-  }, [activeSessionViews, activeTopicId, activeWorkspaceId]);
+    return () => {
+      rail.removeEventListener("wheel", onWheel);
+      ro?.disconnect();
+    };
+  }, [hasSessions, updateRailOverflow]);
+
+  useEffect(() => {
+    if (!hasSessions) return;
+    const raf = window.requestAnimationFrame(() => updateRailOverflow());
+    return () => window.cancelAnimationFrame(raf);
+  }, [
+    activeSessionViews,
+    clusters.length,
+    compact,
+    hasSessions,
+    idleClusters.length,
+    showIdleHistory,
+    updateRailOverflow,
+  ]);
+
+  const scrollRailBy = useCallback((delta: number) => {
+    const rail = railRef.current;
+    if (!rail) return;
+    rail.scrollBy({ left: delta, behavior: "smooth" });
+  }, []);
 
   const distinctWorkspaceCount = useMemo(() => {
     const ids = new Set<string>();
@@ -294,6 +539,53 @@ export function ActiveSessionsStrip({
     }
     return counts;
   }, [activeSessionViews]);
+
+  // Promote workspaces & topics strictly in `running (0) > recent (1) > focused (2) > idle/none (3)` order
+  const sortedPopoverWorkspaces = useMemo(() => {
+    const bestTierByWs = new Map<string, number>();
+    for (const view of activeSessionViews) {
+      const wsId = view.session.workspace_id;
+      if (!wsId) continue;
+      const t = livenessOrder(resolveSessionLiveness(view));
+      const prev = bestTierByWs.get(wsId);
+      if (prev === undefined || t < prev) bestTierByWs.set(wsId, t);
+    }
+    const rankWs = (wsId: string): number => {
+      const t = bestTierByWs.get(wsId);
+      if (t === 0) return 0;
+      if (t === 1) return 1;
+      if (wsId === activeWorkspaceId) return 2;
+      return 3;
+    };
+    return [...workspaces].sort((a, b) => {
+      const rDiff = rankWs(a.id) - rankWs(b.id);
+      if (rDiff !== 0) return rDiff;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+  }, [activeSessionViews, activeWorkspaceId, workspaces]);
+
+  const sortedPopoverTopics = useMemo(() => {
+    if (!selectedWorkspaceId) return workspaceTopics;
+    const bestTierByTopic = new Map<string, number>();
+    for (const view of activeSessionViews) {
+      if (view.session.workspace_id !== selectedWorkspaceId || !view.session.topic_id) continue;
+      const t = livenessOrder(resolveSessionLiveness(view));
+      const prev = bestTierByTopic.get(view.session.topic_id);
+      if (prev === undefined || t < prev) bestTierByTopic.set(view.session.topic_id, t);
+    }
+    const rankTopic = (tid: string): number => {
+      const t = bestTierByTopic.get(tid);
+      if (t === 0) return 0;
+      if (t === 1) return 1;
+      if (tid === activeTopicId) return 2;
+      return 3;
+    };
+    return [...workspaceTopics].sort((a, b) => {
+      const rDiff = rankTopic(a.id) - rankTopic(b.id);
+      if (rDiff !== 0) return rDiff;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+  }, [activeSessionViews, activeTopicId, selectedWorkspaceId, workspaceTopics]);
 
   const openRebindPopover = useCallback(
     (view: ActiveSessionView, triggerEl: HTMLElement | null) => {
@@ -630,6 +922,10 @@ export function ActiveSessionsStrip({
 
   const renderSessionChip = (view: ActiveSessionView, inSharedCluster: boolean) => {
     const { session } = view;
+    const liveness = resolveSessionLiveness(view);
+    const isRunning = liveness === "running";
+    const isIdle = liveness === "idle";
+    const liveSubagents = getLiveSubagents(view);
     const isCurrentActive = Boolean(
       activeWorkspaceId &&
         activeTopicId &&
@@ -640,8 +936,10 @@ export function ActiveSessionsStrip({
     const label = resolveSessionShortLabel(view, activeWorkspaceId);
     const isMenuOpen = anchor?.sessionId === session.id;
     const pctText = formatUsagePercent(view.usage_ratio);
+    const livenessLabel =
+      liveness === "running" ? "进行中" : liveness === "recent" ? "近期活跃" : "历史闲置";
     const tooltipParts = [
-      toolBadge(session.tool),
+      `${toolBadge(session.tool)} (${livenessLabel})`,
       view.workspace_name ?? "未绑定工作区",
       view.topic_title
         ? `${view.topic_title}${view.topic_archived ? " (已归档)" : ""}`
@@ -651,6 +949,9 @@ export function ActiveSessionsStrip({
     if (view.model) tooltipParts.push(view.model);
     if (view.shared_topic_session_count >= 2) {
       tooltipParts.push(`共享话题 · ${view.shared_topic_session_count} 会话`);
+    }
+    if (liveSubagents.length > 0) {
+      tooltipParts.push(`子Agent:\n${formatSubagentsTooltip(liveSubagents)}`);
     }
 
     const handleMainClick = () => {
@@ -668,6 +969,8 @@ export function ActiveSessionsStrip({
         key={session.id}
         data-tauri-drag-region="false"
         className={`inline-flex h-[24px] shrink-0 items-center transition-colors ${
+          isIdle && !isCurrentActive ? "opacity-65 hover:opacity-100" : ""
+        } ${
           inSharedCluster
             ? `rounded-[4px] ${
                 isMenuOpen
@@ -690,19 +993,24 @@ export function ActiveSessionsStrip({
           title={tooltipParts.join(" · ")}
           className="inline-flex h-full items-center gap-1.5 pl-1.5 pr-1 text-left outline-none"
         >
-          {!inSharedCluster && isCurrentActive && (
+          {isRunning ? (
+            <span
+              className="graft-live-dot h-[5.5px] w-[5.5px] shrink-0 rounded-full bg-emerald-500 dark:bg-emerald-400"
+              aria-label="进行中"
+            />
+          ) : !inSharedCluster && isCurrentActive ? (
             <span
               className="h-[5px] w-[5px] shrink-0 rounded-full bg-neutral-900 dark:bg-neutral-100"
               aria-label="当前聚焦议题"
             />
-          )}
+          ) : null}
           <span className="rounded border border-black/[0.09] px-1 py-[0.5px] font-mono text-[9px] font-medium leading-none text-neutral-600 dark:border-white/[0.11] dark:text-neutral-300">
             {toolBadge(session.tool)}
           </span>
           {!inSharedCluster && (
             <span
               className={`truncate text-[10.5px] leading-none ${
-                compact ? "max-w-[82px]" : "max-w-[128px]"
+                compact ? "max-w-[86px]" : "max-w-[132px]"
               } ${
                 isCurrentActive
                   ? "font-medium text-[#111113] dark:text-[#F5F5F7]"
@@ -734,6 +1042,14 @@ export function ActiveSessionsStrip({
           >
             {pctText}
           </span>
+          {liveSubagents.length > 0 && (
+            <span
+              title={`执行中子Agent:\n${formatSubagentsTooltip(liveSubagents)}`}
+              className="shrink-0 rounded border border-emerald-600/25 bg-emerald-600/[0.07] px-1 py-[0.5px] font-mono text-[9px] font-medium leading-none tabular-nums text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-400/[0.10] dark:text-emerald-300"
+            >
+              +{liveSubagents.length} 子
+            </span>
+          )}
         </button>
 
         <span className="h-3 w-px shrink-0 bg-black/[0.08] dark:bg-white/[0.10]" />
@@ -773,110 +1089,230 @@ export function ActiveSessionsStrip({
       {/* Compact hairline meta header */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="font-mono text-[9.5px] uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
-            活跃会话
-          </span>
-          <span className="font-mono text-[10px] font-medium tabular-nums text-neutral-700 dark:text-neutral-200">
-            {activeSessionViews.length}
-          </span>
+          {runningSessionCount > 0 ? (
+            <>
+              <span className="graft-live-dot h-[5.5px] w-[5.5px] shrink-0 rounded-full bg-emerald-500 dark:bg-emerald-400" />
+              <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                进行中
+              </span>
+              <span className="font-mono text-[10px] font-medium tabular-nums text-neutral-700 dark:text-neutral-200">
+                {runningSessionCount}
+              </span>
+              {totalLiveSubagents > 0 && (
+                <span className="font-mono text-[9.5px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                  · +{totalLiveSubagents} 子
+                </span>
+              )}
+            </>
+          ) : recentSessionCount > 0 ? (
+            <>
+              <span className="font-mono text-[9.5px] uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
+                近期活跃
+              </span>
+              <span className="font-mono text-[10px] font-medium tabular-nums text-neutral-700 dark:text-neutral-200">
+                {recentSessionCount}
+              </span>
+              {totalLiveSubagents > 0 && (
+                <span className="font-mono text-[9.5px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                  · +{totalLiveSubagents} 子
+                </span>
+              )}
+            </>
+          ) : (
+            <>
+              <span className="font-mono text-[9.5px] uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
+                历史会话
+              </span>
+              <span className="font-mono text-[10px] font-medium tabular-nums text-neutral-700 dark:text-neutral-200">
+                {activeSessionViews.length}
+              </span>
+            </>
+          )}
         </div>
         <span className="truncate font-mono text-[9.5px] tabular-nums text-neutral-400 dark:text-neutral-500">
-          {distinctWorkspaceCount > 1
-            ? `${distinctWorkspaceCount} 工作区 · ${clusters.length} 议题`
-            : clusters.length > 1
-              ? `${clusters.length} 个独立议题`
-              : clusters[0]?.isShared
-                ? "同议题协同"
-                : "点击跳转 · 右侧分流"}
+          {runningSessionCount === 0 && recentSessionCount === 0
+            ? "超过 60 分钟 · 点击展开查看"
+            : distinctWorkspaceCount > 1
+              ? `${distinctWorkspaceCount} 工作区 · ${primaryClusters.length} 活跃议题`
+              : primaryClusters.length > 1
+                ? `${primaryClusters.length} 个活跃议题`
+                : primaryClusters[0]?.isShared
+                  ? "同议题协同"
+                  : "滚轮左右滑动 · 点击跳转"}
         </span>
       </div>
 
-      {/* Horizontal scrollable session rail: shared-topic clusters vs separate-topic chips */}
-      <div
-        ref={railRef}
-        onScroll={() => {
-          if (!anchor || !railRef.current || submitBusyRef.current) return;
-          if (Math.abs(railRef.current.scrollLeft - anchor.initialRailScrollLeft) > 6) {
-            closePopover();
-          }
-        }}
-        className="graft-scroll flex items-center gap-1.5 overflow-x-auto pb-0.5"
-      >
-        {clusters.map((cluster) => {
-          if (!cluster.isShared) {
-            return renderSessionChip(cluster.members[0], false);
-          }
+      {/* Horizontal scrollable session rail with mouse-wheel support + overflow edge cues */}
+      <div className="relative flex items-center">
+        {canScrollLeft && (
+          <button
+            type="button"
+            data-tauri-drag-region="false"
+            aria-label="向左滚动活跃会话"
+            onClick={() => scrollRailBy(-168)}
+            className="graft-elevated-surface absolute left-0 z-10 flex h-[24px] w-5 items-center justify-center rounded-md border border-black/[0.10] text-neutral-600 shadow-sm transition-colors hover:text-neutral-950 dark:border-white/[0.12] dark:text-neutral-300 dark:hover:text-white"
+          >
+            <ChevronLeft className="h-3 w-3" strokeWidth={1.25} />
+          </button>
+        )}
 
-          const clusterLabel = resolveSessionShortLabel(cluster.members[0], activeWorkspaceId);
+        <div
+          ref={railRef}
+          onScroll={() => {
+            updateRailOverflow();
+            if (!anchor || !railRef.current || submitBusyRef.current) return;
+            if (Math.abs(railRef.current.scrollLeft - anchor.initialRailScrollLeft) > 6) {
+              closePopover();
+            }
+          }}
+          className="graft-scroll graft-scroll-rail flex w-full items-center gap-1.5 overflow-x-auto overscroll-contain pb-0.5"
+        >
+          {clusters.length === 0 && idleSessionCount > 0 && (
+            <span className="shrink-0 font-mono text-[10px] text-neutral-400 dark:text-neutral-500">
+              暂无进行中
+            </span>
+          )}
 
-          return (
-            <div
-              key={cluster.key}
+          {clusters.map((cluster) => {
+            if (!cluster.isShared) {
+              return renderSessionChip(cluster.members[0], false);
+            }
+
+            const clusterLabel = resolveSessionShortLabel(cluster.members[0], activeWorkspaceId);
+            const clusterRunning = cluster.liveness === "running";
+            const clusterIdle = cluster.liveness === "idle";
+            const clusterTooltipParts = [
+              `共享话题 · ${cluster.sharedCount} 个会话共用「${cluster.workspaceName ?? ""} · ${cluster.topicTitle ?? ""}${cluster.topicArchived ? " (已归档)" : ""}」`,
+            ];
+            if (cluster.liveSubagents.length > 0) {
+              clusterTooltipParts.push(
+                `活跃子Agent:\n${formatSubagentsTooltip(cluster.liveSubagents)}`,
+              );
+            }
+
+            return (
+              <div
+                key={cluster.key}
+                data-tauri-drag-region="false"
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border p-[2px] ${
+                  clusterIdle && !cluster.isActiveTarget ? "opacity-65 hover:opacity-100" : ""
+                } ${
+                  cluster.isActiveTarget
+                    ? "border-black/[0.20] bg-black/[0.04] dark:border-white/[0.22] dark:bg-white/[0.06]"
+                    : "border-black/[0.11] bg-black/[0.015] dark:border-white/[0.13] dark:bg-white/[0.025]"
+                }`}
+              >
+                <button
+                  type="button"
+                  data-tauri-drag-region="false"
+                  onClick={() => {
+                    if (submitBusyRef.current) return;
+                    void onJumpToSession(cluster.members[0]);
+                  }}
+                  title={clusterTooltipParts.join("\n")}
+                  className="inline-flex h-[24px] shrink-0 items-center gap-1 rounded-[4px] bg-black/[0.045] px-1.5 text-[10px] text-neutral-700 transition-colors hover:bg-black/[0.08] hover:text-neutral-950 dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:bg-white/[0.12] dark:hover:text-white"
+                >
+                  {clusterRunning ? (
+                    <span
+                      className="graft-live-dot h-[5.5px] w-[5.5px] shrink-0 rounded-full bg-emerald-500 dark:bg-emerald-400"
+                      aria-label="进行中"
+                    />
+                  ) : cluster.isActiveTarget ? (
+                    <span
+                      className="h-[5px] w-[5px] shrink-0 rounded-full bg-neutral-900 dark:bg-neutral-100"
+                      aria-label="当前聚焦议题"
+                    />
+                  ) : null}
+                  <Link2 className="h-2.5 w-2.5 shrink-0 opacity-80" strokeWidth={1.25} />
+                  <span className="shrink-0 font-mono text-[9.5px] font-medium tabular-nums">
+                    共享 · {cluster.sharedCount}
+                  </span>
+                  <span className="text-neutral-300 dark:text-neutral-600">·</span>
+                  <span
+                    className={`truncate text-[10.5px] leading-none ${
+                      compact ? "max-w-[74px]" : "max-w-[116px]"
+                    } ${
+                      cluster.isActiveTarget
+                        ? "font-medium text-[#111113] dark:text-[#F5F5F7]"
+                        : "text-neutral-600 dark:text-neutral-300"
+                    }`}
+                  >
+                    {clusterLabel.prefix && (
+                      <>
+                        <span className="font-mono text-[9.5px] text-neutral-400 dark:text-neutral-500">
+                          {clusterLabel.prefix}
+                        </span>
+                        <span className="mx-0.5 text-neutral-300 dark:text-neutral-600">·</span>
+                      </>
+                    )}
+                    <span>{clusterLabel.primary}</span>
+                    {cluster.topicArchived && (
+                      <span className="ml-0.5 font-mono text-[9px] text-amber-700 dark:text-amber-400">
+                        (归档)
+                      </span>
+                    )}
+                  </span>
+                </button>
+
+                {cluster.members.map((member, idx) => (
+                  <div key={member.session.id} className="inline-flex items-center">
+                    {idx > 0 && (
+                      <span className="mr-1 h-3.5 w-px shrink-0 bg-black/[0.09] dark:bg-white/[0.11]" />
+                    )}
+                    {renderSessionChip(member, true)}
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+
+          {/* Collapsible historical idle sessions toggle chip */}
+          {idleSessionCount > 0 && (
+            <button
+              type="button"
               data-tauri-drag-region="false"
-              className={`inline-flex shrink-0 items-center gap-1 rounded-md border p-[2px] ${
-                cluster.isActiveTarget
-                  ? "border-black/[0.20] bg-black/[0.04] dark:border-white/[0.22] dark:bg-white/[0.06]"
-                  : "border-black/[0.11] bg-black/[0.015] dark:border-white/[0.13] dark:bg-white/[0.025]"
+              aria-expanded={showIdleHistory}
+              onClick={() => {
+                const next = !showIdleHistory;
+                if (!next && submitBusyRef.current) return;
+                if (!next && anchor) {
+                  const anchorInIdle = idleClusters.some((c) =>
+                    c.members.some((m) => m.session.id === anchor.sessionId),
+                  );
+                  if (anchorInIdle) {
+                    closePopover();
+                  }
+                }
+                setShowIdleHistory(next);
+              }}
+              title={
+                showIdleHistory
+                  ? "收起超过 60 分钟的历史闲置会话"
+                  : `展开 ${idleSessionCount} 个超过 60 分钟的历史闲置会话`
+              }
+              className={`inline-flex h-[24px] shrink-0 items-center gap-1 rounded-md border px-2 font-mono text-[9.5px] tabular-nums transition-colors ${
+                showIdleHistory
+                  ? "border-black/[0.16] bg-black/[0.06] text-neutral-800 dark:border-white/[0.18] dark:bg-white/[0.09] dark:text-neutral-100"
+                  : "border-dashed border-black/[0.12] text-neutral-500 hover:border-black/[0.20] hover:bg-black/[0.03] hover:text-neutral-800 dark:border-white/[0.14] dark:text-neutral-400 dark:hover:border-white/[0.22] dark:hover:bg-white/[0.05] dark:hover:text-neutral-200"
               }`}
             >
-              <button
-                type="button"
-                data-tauri-drag-region="false"
-                onClick={() => {
-                  if (submitBusyRef.current) return;
-                  void onJumpToSession(cluster.members[0]);
-                }}
-                title={`共享话题 · ${cluster.sharedCount} 个活跃会话共用「${cluster.workspaceName ?? ""} · ${cluster.topicTitle ?? ""}${cluster.topicArchived ? " (已归档)" : ""}」`}
-                className="inline-flex h-[24px] shrink-0 items-center gap-1 rounded-[4px] bg-black/[0.045] px-1.5 text-[10px] text-neutral-700 transition-colors hover:bg-black/[0.08] hover:text-neutral-950 dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:bg-white/[0.12] dark:hover:text-white"
-              >
-                {cluster.isActiveTarget && (
-                  <span
-                    className="h-[5px] w-[5px] shrink-0 rounded-full bg-neutral-900 dark:bg-neutral-100"
-                    aria-label="当前聚焦议题"
-                  />
-                )}
-                <Link2 className="h-2.5 w-2.5 shrink-0 opacity-80" strokeWidth={1.25} />
-                <span className="shrink-0 font-mono text-[9.5px] font-medium tabular-nums">
-                  共享话题 · {cluster.sharedCount}
-                </span>
-                <span className="text-neutral-300 dark:text-neutral-600">·</span>
-                <span
-                  className={`truncate text-[10.5px] leading-none ${
-                    compact ? "max-w-[74px]" : "max-w-[116px]"
-                  } ${
-                    cluster.isActiveTarget
-                      ? "font-medium text-[#111113] dark:text-[#F5F5F7]"
-                      : "text-neutral-600 dark:text-neutral-300"
-                  }`}
-                >
-                  {clusterLabel.prefix && (
-                    <>
-                      <span className="font-mono text-[9.5px] text-neutral-400 dark:text-neutral-500">
-                        {clusterLabel.prefix}
-                      </span>
-                      <span className="mx-0.5 text-neutral-300 dark:text-neutral-600">·</span>
-                    </>
-                  )}
-                  <span>{clusterLabel.primary}</span>
-                  {cluster.topicArchived && (
-                    <span className="ml-0.5 font-mono text-[9px] text-amber-700 dark:text-amber-400">
-                      (归档)
-                    </span>
-                  )}
-                </span>
-              </button>
+              <Clock className="h-2.5 w-2.5 shrink-0 opacity-75" strokeWidth={1.25} />
+              <span>{showIdleHistory ? `收起历史 · ${idleSessionCount}` : `历史 · ${idleSessionCount}`}</span>
+            </button>
+          )}
+        </div>
 
-              {cluster.members.map((member, idx) => (
-                <div key={member.session.id} className="inline-flex items-center">
-                  {idx > 0 && (
-                    <span className="mr-1 h-3.5 w-px shrink-0 bg-black/[0.09] dark:bg-white/[0.11]" />
-                  )}
-                  {renderSessionChip(member, true)}
-                </div>
-              ))}
-            </div>
-          );
-        })}
+        {canScrollRight && (
+          <button
+            type="button"
+            data-tauri-drag-region="false"
+            aria-label="向右滚动活跃会话"
+            onClick={() => scrollRailBy(168)}
+            className="graft-elevated-surface absolute right-0 z-10 flex h-[24px] w-5 items-center justify-center rounded-md border border-black/[0.10] text-neutral-600 shadow-sm transition-colors hover:text-neutral-950 dark:border-white/[0.12] dark:text-neutral-300 dark:hover:text-white"
+          >
+            <ChevronRight className="h-3 w-3" strokeWidth={1.25} />
+          </button>
+        )}
       </div>
 
       {/* Portaled Non-Clipped Inline Merge / Split Rebind Popover */}
@@ -941,8 +1377,8 @@ export function ActiveSessionsStrip({
                       暂无已绑定工作区
                     </div>
                   ) : (
-                    <div className="graft-scroll flex items-center gap-1 overflow-x-auto pb-0.5">
-                      {workspaces.map((ws) => {
+                    <div className="graft-scroll flex items-center gap-1 overflow-x-auto overscroll-contain pb-0.5">
+                      {sortedPopoverWorkspaces.map((ws) => {
                         const selected = ws.id === selectedWorkspaceId;
                         return (
                           <button
@@ -989,8 +1425,8 @@ export function ActiveSessionsStrip({
                       {loadingTopics ? "加载议题中…" : "该工作区暂无活跃议题"}
                     </div>
                   ) : (
-                    <div className="graft-scroll flex max-h-[132px] flex-col gap-0.5 overflow-y-auto">
-                      {workspaceTopics.map((topic) => {
+                    <div className="graft-scroll flex max-h-[132px] flex-col gap-0.5 overflow-y-auto overscroll-contain">
+                      {sortedPopoverTopics.map((topic) => {
                         const isCurrentBinding =
                           targetView.session.workspace_id === selectedWorkspaceId &&
                           targetView.session.topic_id === topic.id;

@@ -461,6 +461,21 @@ export interface AppSettings {
   distiller: DistillerConfig;
 }
 
+export type SessionLiveness = "running" | "recent" | "idle";
+
+export type SubagentStatus = "working" | "waiting" | "completed";
+
+export interface SubagentActivityView {
+  id: string;
+  parent_session_id: string;
+  parent_tool: ToolKind;
+  name: string;
+  role: string;
+  status: SubagentStatus;
+  current_focus: string | null;
+  updated_at: string;
+}
+
 export interface SessionView extends Session {
   context_limit: number;
   usage_ratio: number;
@@ -475,11 +490,32 @@ export interface ActiveSessionView {
   topic_title: string | null;
   topic_archived: boolean;
   shared_topic_session_count: number;
+  live_shared_topic_session_count?: number;
+  liveness?: SessionLiveness;
+  subagents?: SubagentActivityView[];
   context_limit: number;
   usage_ratio: number;
   status: SessionHealthStatus;
   model: string | null;
   uncached_input_tokens: number;
+}
+
+export interface OfficeRoomView {
+  room_key: string;
+  workspace_id: string | null;
+  workspace_name: string;
+  topic_id: string | null;
+  topic_title: string;
+  topic_archived: boolean;
+  goal_summary: string | null;
+  active_work_summary: string | null;
+  liveness: SessionLiveness;
+  is_focused: boolean;
+  sessions: ActiveSessionView[];
+  subagents: SubagentActivityView[];
+  main_ai_count: number;
+  active_subagent_count: number;
+  total_ai_count: number;
 }
 
 export interface DashboardState {
@@ -491,6 +527,7 @@ export interface DashboardState {
   global_redlines: Node[];
   sessions: SessionView[];
   active_session_views?: ActiveSessionView[];
+  office_rooms?: OfficeRoomView[];
   proxy_telemetry: ProxyTelemetry;
   sawtooth_config: SawtoothConfig;
   settings: AppSettings;

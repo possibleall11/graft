@@ -70,10 +70,45 @@ import {
   type ProxyEvent,
   type RejectionOutcome,
   type SawtoothConfig,
+  type SessionLiveness,
   type SessionSnapshot,
   type SessionView,
+  type SubagentActivityView,
   type ToolKind,
 } from "./types";
+
+const RUNNING_WINDOW_MS = 5 * 60_000;
+const RECENT_WINDOW_MS = 60 * 60_000;
+
+function classifySessionLivenessFallback(
+  lastEventAt: string,
+  subagents: SubagentActivityView[] | undefined,
+  isLiveEvent?: boolean,
+): SessionLiveness {
+  if (isLiveEvent === true) return "running";
+  if (subagents?.some((s) => s.status === "working")) return "running";
+  const ts = Date.parse(lastEventAt);
+  if (Number.isFinite(ts)) {
+    const ageMs = Math.max(0, Date.now() - ts);
+    if (ageMs <= RUNNING_WINDOW_MS) return "running";
+    if (ageMs <= RECENT_WINDOW_MS) return "recent";
+  }
+  if (subagents?.some((s) => s.status === "waiting")) return "recent";
+  return "idle";
+}
+
+function resolveActiveViewLiveness(view: ActiveSessionView): SessionLiveness {
+  if (view.liveness === "running" || view.liveness === "recent" || view.liveness === "idle") {
+    return view.liveness;
+  }
+  return classifySessionLivenessFallback(view.session.last_event_at, view.subagents);
+}
+
+function countLiveSubagents(view: ActiveSessionView): number {
+  return (view.subagents ?? []).filter(
+    (s) => s.status === "working" || s.status === "waiting",
+  ).length;
+}
 
 interface StatusNoticeAction {
   label: string;
@@ -384,6 +419,11 @@ export function App() {
                   status: snap.status,
                   model: snap.model,
                   uncached_input_tokens: snap.uncached_input_tokens,
+                  liveness: classifySessionLivenessFallback(
+                    snap.last_event_at,
+                    prevView.subagents,
+                    snap.is_live_event,
+                  ),
                 };
                 nextActiveViews = [...prev.active_session_views];
                 nextActiveViews[avIdx] = updatedView;
@@ -715,6 +755,146 @@ export function App() {
   }, [briefOpen, clearConfirmOpen, openMenu, rejectTarget, settingsOpen]);
 
   const activeSessionViews = dashboard?.active_session_views ?? [];
+
+  // Per-workspace live session metrics for promoting active workspaces first in dropdowns
+  const workspaceActivityMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        runningCount: number;
+        recentCount: number;
+        liveSubagentCount: number;
+        latestEventAt: string;
+      }
+    >();
+    for (const view of activeSessionViews) {
+      const wsId = view.session.workspace_id;
+      if (!wsId) continue;
+      const liveness = resolveActiveViewLiveness(view);
+      const entry = map.get(wsId) ?? {
+        runningCount: 0,
+        recentCount: 0,
+        liveSubagentCount: 0,
+        latestEventAt: "",
+      };
+      if (liveness === "running") entry.runningCount += 1;
+      else if (liveness === "recent") entry.recentCount += 1;
+      entry.liveSubagentCount += countLiveSubagents(view);
+      if (view.session.last_event_at > entry.latestEventAt) {
+        entry.latestEventAt = view.session.last_event_at;
+      }
+      map.set(wsId, entry);
+    }
+    return map;
+  }, [activeSessionViews]);
+
+  const sortedWorkspaces = useMemo(() => {
+    const list = [...(dashboard?.workspaces ?? [])];
+    const activeWsId = dashboard?.active_workspace_id ?? null;
+    const rank = (wsId: string): number => {
+      const stats = workspaceActivityMap.get(wsId);
+      if (stats && stats.runningCount > 0) return 0;
+      if (stats && stats.recentCount > 0) return 1;
+      if (wsId === activeWsId) return 2;
+      return 3;
+    };
+    list.sort((a, b) => {
+      const rDiff = rank(a.id) - rank(b.id);
+      if (rDiff !== 0) return rDiff;
+      const sa = workspaceActivityMap.get(a.id);
+      const sb = workspaceActivityMap.get(b.id);
+      const runDiff = (sb?.runningCount ?? 0) - (sa?.runningCount ?? 0);
+      if (runDiff !== 0) return runDiff;
+      const recDiff = (sb?.recentCount ?? 0) - (sa?.recentCount ?? 0);
+      if (recDiff !== 0) return recDiff;
+      const evDiff = (sb?.latestEventAt ?? "").localeCompare(sa?.latestEventAt ?? "");
+      if (evDiff !== 0) return evDiff;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+    return list;
+  }, [dashboard?.active_workspace_id, dashboard?.workspaces, workspaceActivityMap]);
+
+  // Per-topic live session metrics for promoting active topics first in dropdowns
+  const topicActivityMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        runningCount: number;
+        recentCount: number;
+        liveSubagentCount: number;
+        runningTools: string[];
+        recentTools: string[];
+        latestEventAt: string;
+      }
+    >();
+    const activeWsId = dashboard?.active_workspace_id ?? null;
+    for (const view of activeSessionViews) {
+      if (!view.session.topic_id) continue;
+      if (activeWsId && view.session.workspace_id !== activeWsId) continue;
+      const tid = view.session.topic_id;
+      const liveness = resolveActiveViewLiveness(view);
+      const badge = toolBadge(view.session.tool);
+      const entry = map.get(tid) ?? {
+        runningCount: 0,
+        recentCount: 0,
+        liveSubagentCount: 0,
+        runningTools: [],
+        recentTools: [],
+        latestEventAt: "",
+      };
+      if (liveness === "running") {
+        entry.runningCount += 1;
+        if (!entry.runningTools.includes(badge)) entry.runningTools.push(badge);
+      } else if (liveness === "recent") {
+        entry.recentCount += 1;
+        if (!entry.recentTools.includes(badge)) entry.recentTools.push(badge);
+      }
+      entry.liveSubagentCount += countLiveSubagents(view);
+      if (view.session.last_event_at > entry.latestEventAt) {
+        entry.latestEventAt = view.session.last_event_at;
+      }
+      map.set(tid, entry);
+    }
+    return map;
+  }, [activeSessionViews, dashboard?.active_workspace_id]);
+
+  const sortedTopics = useMemo(() => {
+    const list = [...(dashboard?.topics ?? [])];
+    const activeTid = dashboard?.active_topic_id ?? null;
+    const rank = (tid: string): number => {
+      const stats = topicActivityMap.get(tid);
+      if (stats && stats.runningCount > 0) return 0;
+      if (stats && stats.recentCount > 0) return 1;
+      if (tid === activeTid) return 2;
+      return 3;
+    };
+    list.sort((a, b) => {
+      const rDiff = rank(a.id) - rank(b.id);
+      if (rDiff !== 0) return rDiff;
+      const sa = topicActivityMap.get(a.id);
+      const sb = topicActivityMap.get(b.id);
+      const runDiff = (sb?.runningCount ?? 0) - (sa?.runningCount ?? 0);
+      if (runDiff !== 0) return runDiff;
+      const recDiff = (sb?.recentCount ?? 0) - (sa?.recentCount ?? 0);
+      if (recDiff !== 0) return recDiff;
+      const evDiff = (sb?.latestEventAt ?? "").localeCompare(sa?.latestEventAt ?? "");
+      if (evDiff !== 0) return evDiff;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+    return list;
+  }, [dashboard?.active_topic_id, dashboard?.topics, topicActivityMap]);
+
+  const activeTopicSessions = useMemo(() => {
+    const wsId = dashboard?.active_workspace_id ?? null;
+    const tid = dashboard?.active_topic_id ?? null;
+    if (!wsId || !tid) return [];
+    return activeSessionViews
+      .filter((v) => v.session.workspace_id === wsId && v.session.topic_id === tid)
+      .map((v) => ({
+        ...v,
+        liveness: resolveActiveViewLiveness(v),
+      }));
+  }, [activeSessionViews, dashboard?.active_topic_id, dashboard?.active_workspace_id]);
 
   const primarySession = useMemo(
     () =>
@@ -1820,11 +2000,15 @@ export function App() {
               className="graft-elevated-surface absolute top-[40px] left-2.5 z-50 w-[290px] rounded-lg border border-black/[0.11] p-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.12)] dark:border-white/[0.13] dark:shadow-[0_10px_32px_rgba(0,0,0,0.52)]"
             >
               <div className="px-2 py-1 font-mono text-[9.5px] uppercase tracking-wider text-neutral-400">
-                工作区 (Workspaces)
+                工作区 (活跃优先)
               </div>
-              <div className="graft-scroll flex max-h-[180px] flex-col gap-0.5 overflow-y-auto">
-                {(dashboard?.workspaces ?? []).map((ws) => {
+              <div className="graft-scroll flex max-h-[210px] flex-col gap-0.5 overflow-y-auto overscroll-contain">
+                {sortedWorkspaces.map((ws) => {
                   const active = ws.id === dashboard?.active_workspace_id;
+                  const stats = workspaceActivityMap.get(ws.id);
+                  const runningCount = stats?.runningCount ?? 0;
+                  const recentCount = stats?.recentCount ?? 0;
+                  const subCount = stats?.liveSubagentCount ?? 0;
                   return (
                     <button
                       key={ws.id}
@@ -1836,8 +2020,34 @@ export function App() {
                           : "hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
                       }`}
                     >
-                      <span className="truncate text-[12px] font-medium">{ws.name}</span>
-                      <span className="truncate font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {runningCount > 0 && (
+                            <span
+                              className="graft-live-dot h-[5.5px] w-[5.5px] shrink-0 rounded-full bg-emerald-500 dark:bg-emerald-400"
+                              aria-label="运行中"
+                            />
+                          )}
+                          <span className="truncate text-[12px] font-medium">{ws.name}</span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1 font-mono text-[9.5px] tabular-nums">
+                          {runningCount > 0 ? (
+                            <span className="rounded border border-emerald-700/25 bg-emerald-600/[0.08] px-1.5 py-[0.5px] font-medium text-emerald-800 dark:border-emerald-400/25 dark:bg-emerald-400/[0.11] dark:text-emerald-300">
+                              {runningCount} 运行中
+                            </span>
+                          ) : recentCount > 0 ? (
+                            <span className="rounded border border-black/[0.09] px-1.5 py-[0.5px] text-neutral-500 dark:border-white/[0.11] dark:text-neutral-400">
+                              {recentCount} 近期
+                            </span>
+                          ) : null}
+                          {subCount > 0 && (
+                            <span className="rounded border border-black/[0.09] px-1 py-[0.5px] text-[9px] text-neutral-600 dark:border-white/[0.11] dark:text-neutral-300">
+                              +{subCount} 子
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <span className="mt-0.5 truncate font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
                         {ws.root_path}
                       </span>
                     </button>
@@ -1881,16 +2091,22 @@ export function App() {
               className="graft-elevated-surface absolute top-[40px] left-16 z-50 w-[290px] rounded-lg border border-black/[0.11] p-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.12)] dark:border-white/[0.13] dark:shadow-[0_10px_32px_rgba(0,0,0,0.52)]"
             >
               <div className="px-2 py-1 font-mono text-[9.5px] uppercase tracking-wider text-neutral-400">
-                议题图谱 (Topics)
+                议题图谱 (活跃优先)
               </div>
-              <div className="graft-scroll flex max-h-[180px] flex-col gap-0.5 overflow-y-auto">
-                {(dashboard?.topics ?? []).length === 0 ? (
+              <div className="graft-scroll flex max-h-[210px] flex-col gap-0.5 overflow-y-auto overscroll-contain">
+                {sortedTopics.length === 0 ? (
                   <div className="px-2 py-3 text-center text-[11px] text-neutral-400">
                     当前工作区暂无活跃议题
                   </div>
                 ) : (
-                  (dashboard?.topics ?? []).map((t) => {
+                  sortedTopics.map((t) => {
                     const active = t.id === dashboard?.active_topic_id;
+                    const stats = topicActivityMap.get(t.id);
+                    const runningCount = stats?.runningCount ?? 0;
+                    const recentCount = stats?.recentCount ?? 0;
+                    const subCount = stats?.liveSubagentCount ?? 0;
+                    const liveTools =
+                      runningCount > 0 ? stats?.runningTools ?? [] : stats?.recentTools ?? [];
                     return (
                       <div
                         key={t.id}
@@ -1906,11 +2122,43 @@ export function App() {
                           className="min-w-0 flex-1 text-left"
                         >
                           <div className="flex items-center gap-1.5">
+                            {runningCount > 0 && (
+                              <span
+                                className="graft-live-dot h-[5.5px] w-[5.5px] shrink-0 rounded-full bg-emerald-500 dark:bg-emerald-400"
+                                aria-label="运行中"
+                              />
+                            )}
                             <span className="truncate text-[12px] font-medium">{t.title}</span>
                             <span className="shrink-0 font-mono text-[10px] tabular-nums text-neutral-400">
                               r{t.revision}
                             </span>
                           </div>
+                          {(runningCount > 0 || recentCount > 0 || subCount > 0) && (
+                            <div className="mt-1 flex flex-wrap items-center gap-1 font-mono text-[9px] tabular-nums">
+                              {liveTools.map((tool) => (
+                                <span
+                                  key={`${t.id}::${tool}`}
+                                  className={`rounded border px-1 py-[0.5px] font-medium leading-none ${
+                                    runningCount > 0
+                                      ? "border-emerald-700/25 bg-emerald-600/[0.08] text-emerald-800 dark:border-emerald-400/25 dark:bg-emerald-400/[0.11] dark:text-emerald-300"
+                                      : "border-black/[0.09] text-neutral-500 dark:border-white/[0.11] dark:text-neutral-400"
+                                  }`}
+                                >
+                                  {tool}
+                                </span>
+                              ))}
+                              {subCount > 0 && (
+                                <span className="rounded border border-emerald-700/20 bg-emerald-600/[0.06] px-1 py-[0.5px] font-medium leading-none text-emerald-700 dark:border-emerald-400/20 dark:bg-emerald-400/[0.10] dark:text-emerald-300">
+                                  +{subCount} 子
+                                </span>
+                              )}
+                              {runningCount === 0 && recentCount > 0 && (
+                                <span className="text-neutral-400 dark:text-neutral-500">
+                                  近期活跃
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </button>
                         <button
                           type="button"
@@ -2465,6 +2713,7 @@ export function App() {
             translations={translations}
             showOriginal={showOriginal}
             activeSession={primarySession}
+            activeTopicSessions={activeTopicSessions}
             backfilling={backfilling}
             backfillBusyLabel={
               backfilling

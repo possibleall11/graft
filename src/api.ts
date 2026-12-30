@@ -31,6 +31,7 @@ import {
   type McpToolTarget,
   type Node,
   type NodeTranslation,
+  type OfficeRoomView,
   type ProxyEvent,
   type ProxyStatus,
   type RedlineMatch,
@@ -38,7 +39,10 @@ import {
   type RuntimeInfo,
   type SawtoothConfig,
   type Session,
+  type SessionLiveness,
   type SessionSnapshot,
+  type SubagentActivityView,
+  type SubagentStatus,
   type Topic,
   type TopicGraph,
   type TranslateStats,
@@ -100,6 +104,7 @@ interface MockStore {
   allTopics: Topic[];
   graphsByTopic: Record<string, { nodes: Node[]; edges: Edge[] }>;
   redlinesByWorkspace: Record<string, Node[]>;
+  subagentsBySession: Record<string, SubagentActivityView[]>;
   manualFoldPending: boolean;
   integrations: IntegrationsStatus;
   realApiKey: string | null;
@@ -109,6 +114,63 @@ interface MockStore {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function agoIso(ms: number): string {
+  return new Date(Date.now() - ms).toISOString();
+}
+
+const RUNNING_WINDOW_MS = 5 * 60_000;
+const RECENT_WINDOW_MS = 60 * 60_000;
+
+function computeMockSessionLiveness(
+  lastEventAt: string,
+  subagents?: SubagentActivityView[],
+): SessionLiveness {
+  if (subagents?.some((s) => s.status === "working")) return "running";
+  const ts = Date.parse(lastEventAt);
+  if (Number.isFinite(ts)) {
+    const ageMs = Math.max(0, Date.now() - ts);
+    if (ageMs <= RUNNING_WINDOW_MS) return "running";
+    if (ageMs <= RECENT_WINDOW_MS) return "recent";
+  }
+  if (subagents?.some((s) => s.status === "waiting")) return "recent";
+  return "idle";
+}
+
+function mockToolDisplayName(tool: Session["tool"]): string {
+  switch (tool) {
+    case "antigravity":
+      return "Antigravity";
+    case "codex":
+      return "Codex";
+    case "claude":
+      return "Claude Code";
+    case "human":
+      return "Human";
+  }
+}
+
+function livenessRank(liveness: SessionLiveness): number {
+  switch (liveness) {
+    case "running":
+      return 0;
+    case "recent":
+      return 1;
+    case "idle":
+      return 2;
+  }
+}
+
+function subagentStatusRank(status: SubagentStatus): number {
+  switch (status) {
+    case "working":
+      return 0;
+    case "waiting":
+      return 1;
+    case "completed":
+      return 2;
+  }
 }
 
 function mockSourceHash(node: Node): string {
@@ -177,57 +239,251 @@ function syncMockTranslations(mock: MockStore): void {
 function syncMockActiveSessionViews(mock: MockStore): void {
   const wsById = new Map(mock.state.workspaces.map((w) => [w.id, w]));
   const topicById = new Map(mock.allTopics.map((t) => [t.id, t]));
+  const langBucket = mock.translationsByLang[mock.state.display_language] ?? {};
   const activeSessions = mock.state.sessions
     .filter((s) => s.is_active && s.tool !== "human")
-    .sort((a, b) => b.last_event_at.localeCompare(a.last_event_at))
     .slice(0, 50);
 
+  const livenessBySessionId = new Map<string, SessionLiveness>();
   const sharedCounts = new Map<string, number>();
+  const liveSharedCounts = new Map<string, number>();
+
   for (const sess of activeSessions) {
+    const subs = mock.subagentsBySession[sess.id] ?? [];
+    const liveness = computeMockSessionLiveness(sess.last_event_at, subs);
+    livenessBySessionId.set(sess.id, liveness);
     if (sess.workspace_id && sess.topic_id) {
       const ws = wsById.get(sess.workspace_id);
       const rawTopic = topicById.get(sess.topic_id);
       if (ws && rawTopic && rawTopic.workspace_id === sess.workspace_id) {
         const key = `${sess.workspace_id}::${sess.topic_id}`;
         sharedCounts.set(key, (sharedCounts.get(key) ?? 0) + 1);
+        if (liveness !== "idle") {
+          liveSharedCounts.set(key, (liveSharedCounts.get(key) ?? 0) + 1);
+        }
       }
     }
   }
 
   const threshold = mock.state.settings.bloat_threshold || 0.45;
-  const views: ActiveSessionView[] = activeSessions.map((sv) => {
-    const {
-      context_limit,
-      usage_ratio,
-      model,
-      uncached_input_tokens,
-      ...session
-    } = sv;
-    const ws = session.workspace_id ? wsById.get(session.workspace_id) : undefined;
-    const rawTopic = session.topic_id ? topicById.get(session.topic_id) : undefined;
-    const resolvedTopic =
-      ws && rawTopic && rawTopic.workspace_id === session.workspace_id
-        ? rawTopic
-        : undefined;
-    const sharedCount =
-      ws && resolvedTopic && session.workspace_id && session.topic_id
-        ? (sharedCounts.get(`${session.workspace_id}::${session.topic_id}`) ?? 1)
-        : 0;
-    return {
-      session: structuredClone(session),
-      workspace_name: ws?.name ?? null,
-      topic_title: resolvedTopic?.title ?? null,
-      topic_archived: resolvedTopic?.status === "archived",
-      shared_topic_session_count: sharedCount,
-      context_limit,
-      usage_ratio,
-      status: context_limit > 0 && usage_ratio >= threshold ? "bloated" : "active",
-      model,
-      uncached_input_tokens,
-    };
-  });
+  const views: ActiveSessionView[] = activeSessions
+    .map((sv) => {
+      const {
+        context_limit,
+        usage_ratio,
+        model,
+        uncached_input_tokens,
+        ...session
+      } = sv;
+      const ws = session.workspace_id ? wsById.get(session.workspace_id) : undefined;
+      const rawTopic = session.topic_id ? topicById.get(session.topic_id) : undefined;
+      const resolvedTopic =
+        ws && rawTopic && rawTopic.workspace_id === session.workspace_id
+          ? rawTopic
+          : undefined;
+      const pairKey =
+        ws && resolvedTopic && session.workspace_id && session.topic_id
+          ? `${session.workspace_id}::${session.topic_id}`
+          : null;
+      const liveness = livenessBySessionId.get(session.id) ?? "idle";
+      const sharedCount = pairKey ? (sharedCounts.get(pairKey) ?? 1) : 0;
+      const liveSharedCount =
+        pairKey && liveness !== "idle" ? (liveSharedCounts.get(pairKey) ?? 0) : 0;
+      const subagents = structuredClone(mock.subagentsBySession[session.id] ?? []).sort(
+        (a, b) => {
+          const rankDiff = subagentStatusRank(a.status) - subagentStatusRank(b.status);
+          if (rankDiff !== 0) return rankDiff;
+          return b.updated_at.localeCompare(a.updated_at);
+        },
+      );
+
+      return {
+        session: structuredClone(session),
+        workspace_name: ws?.name ?? null,
+        topic_title: resolvedTopic?.title ?? null,
+        topic_archived: resolvedTopic?.status === "archived",
+        shared_topic_session_count: sharedCount,
+        live_shared_topic_session_count: liveSharedCount,
+        liveness,
+        subagents,
+        context_limit,
+        usage_ratio,
+        status: (context_limit > 0 && usage_ratio >= threshold ? "bloated" : "active") as
+          | "bloated"
+          | "active",
+        model,
+        uncached_input_tokens,
+      };
+    })
+    .sort((a, b) => {
+      const lDiff =
+        livenessRank(a.liveness ?? "idle") - livenessRank(b.liveness ?? "idle");
+      if (lDiff !== 0) return lDiff;
+      const evDiff = b.session.last_event_at.localeCompare(a.session.last_event_at);
+      if (evDiff !== 0) return evDiff;
+      return a.session.id.localeCompare(b.session.id);
+    });
 
   mock.state.active_session_views = views;
+
+  // Derive OfficeRoomView[] matching Rust `src-tauri/src/office.rs` verbatim
+  const roomMap = new Map<string, OfficeRoomView>();
+  const rooms: OfficeRoomView[] = [];
+
+  const localizedTitle = (node: Node): string => {
+    const tr = langBucket[node.id];
+    if (tr && tr.source_hash === mockSourceHash(node) && tr.title.trim()) {
+      return tr.title.trim();
+    }
+    return node.title;
+  };
+
+  for (const view of views) {
+    const wsId = view.session.workspace_id;
+    const tid = view.session.topic_id;
+    const hasResolvedTarget = Boolean(
+      wsId && tid && view.workspace_name && view.topic_title,
+    );
+    const roomKey = hasResolvedTarget ? `${wsId}::${tid}` : `solo::${view.session.id}`;
+    let room = roomMap.get(roomKey);
+    if (!room) {
+      const resolvedWsId = hasResolvedTarget
+        ? wsId
+        : view.workspace_name
+          ? wsId
+          : null;
+      const resolvedTid = hasResolvedTarget ? tid : null;
+      const cwdBase = view.session.cwd?.split("/").filter(Boolean).pop()?.trim() || "";
+      const fallbackWsName = view.workspace_name?.trim() || cwdBase || "Unassigned";
+      const fallbackTopicTitle = `${mockToolDisplayName(view.session.tool)} Session`;
+
+      const topicNodes = resolvedTid ? (mock.graphsByTopic[resolvedTid]?.nodes ?? []) : [];
+      const topicObj = resolvedTid ? topicById.get(resolvedTid) : undefined;
+      const goalNode =
+        topicNodes.find(
+          (n) => n.kind === "goal" && (n.status === "accepted" || n.status === "proposed"),
+        ) ??
+        topicNodes.find((n) => n.kind === "goal" && n.status !== "rejected") ??
+        null;
+      const activeProposal =
+        [...topicNodes]
+          .filter(
+            (n) =>
+              n.kind === "proposal" &&
+              (n.status === "proposed" || n.status === "accepted"),
+          )
+          .sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0] ?? null;
+
+      room = {
+        room_key: roomKey,
+        workspace_id: resolvedWsId,
+        workspace_name: hasResolvedTarget ? view.workspace_name! : fallbackWsName,
+        topic_id: resolvedTid,
+        topic_title: hasResolvedTarget ? view.topic_title! : fallbackTopicTitle,
+        topic_archived: hasResolvedTarget ? view.topic_archived : false,
+        goal_summary: goalNode
+          ? localizedTitle(goalNode)
+          : topicObj?.summary?.trim() || null,
+        active_work_summary: activeProposal ? localizedTitle(activeProposal) : null,
+        liveness: view.liveness ?? "idle",
+        is_focused: Boolean(
+          resolvedWsId &&
+            resolvedTid &&
+            mock.state.active_workspace_id &&
+            mock.state.active_topic_id &&
+            resolvedWsId === mock.state.active_workspace_id &&
+            resolvedTid === mock.state.active_topic_id,
+        ),
+        sessions: [],
+        subagents: [],
+        main_ai_count: 0,
+        active_subagent_count: 0,
+        total_ai_count: 0,
+      };
+      roomMap.set(roomKey, room);
+      rooms.push(room);
+    }
+
+    room.sessions.push(view);
+    if (livenessRank(view.liveness ?? "idle") < livenessRank(room.liveness)) {
+      room.liveness = view.liveness ?? "idle";
+    }
+    if (view.subagents && view.subagents.length > 0) {
+      for (const sub of view.subagents) {
+        if (!room.subagents.some((existing) => existing.id === sub.id)) {
+          room.subagents.push(sub);
+        }
+      }
+    }
+  }
+
+  for (const room of rooms) {
+    room.sessions.sort((a, b) => {
+      const lDiff =
+        livenessRank(a.liveness ?? "idle") - livenessRank(b.liveness ?? "idle");
+      if (lDiff !== 0) return lDiff;
+      const evDiff = b.session.last_event_at.localeCompare(a.session.last_event_at);
+      if (evDiff !== 0) return evDiff;
+      return a.session.id.localeCompare(b.session.id);
+    });
+    room.subagents.sort((a, b) => {
+      const rDiff = subagentStatusRank(a.status) - subagentStatusRank(b.status);
+      if (rDiff !== 0) return rDiff;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+
+    const bestSessionLiveness = room.sessions.reduce<SessionLiveness>(
+      (best, s) =>
+        livenessRank(s.liveness ?? "idle") < livenessRank(best)
+          ? (s.liveness ?? "idle")
+          : best,
+      "idle",
+    );
+    const subagentLiveness: SessionLiveness = room.subagents.some(
+      (s) => s.status === "working",
+    )
+      ? "running"
+      : room.subagents.some((s) => s.status === "waiting")
+        ? "recent"
+        : "idle";
+    room.liveness =
+      livenessRank(bestSessionLiveness) <= livenessRank(subagentLiveness)
+        ? bestSessionLiveness
+        : subagentLiveness;
+
+    if (!room.active_work_summary) {
+      const activeSubFocus = room.subagents.find(
+        (s) => s.status !== "completed" && s.current_focus,
+      )?.current_focus;
+      if (activeSubFocus) {
+        room.active_work_summary = activeSubFocus;
+      }
+    }
+
+    const nonIdleSessions = room.sessions.filter(
+      (s) => (s.liveness ?? "idle") !== "idle",
+    ).length;
+    room.main_ai_count =
+      room.liveness !== "idle" && nonIdleSessions > 0
+        ? nonIdleSessions
+        : room.sessions.length;
+    room.active_subagent_count = room.subagents.filter(
+      (s) => s.status === "working" || s.status === "waiting",
+    ).length;
+    room.total_ai_count = room.main_ai_count + room.active_subagent_count;
+  }
+
+  rooms.sort((a, b) => {
+    const lDiff = livenessRank(a.liveness) - livenessRank(b.liveness);
+    if (lDiff !== 0) return lDiff;
+    const fDiff = (b.is_focused ? 1 : 0) - (a.is_focused ? 1 : 0);
+    if (fDiff !== 0) return fDiff;
+    const aLatest = a.sessions[0]?.session.last_event_at ?? "";
+    const bLatest = b.sessions[0]?.session.last_event_at ?? "";
+    return bLatest.localeCompare(aLatest);
+  });
+
+  mock.state.office_rooms = rooms;
 }
 
 function syncMockActiveWorkspaceProjection(mock: MockStore): void {
@@ -283,30 +539,51 @@ function syncMockActiveWorkspaceProjection(mock: MockStore): void {
 function createInitialMockStore(): MockStore {
   const ws1Id = "ws-graft";
   const ws2Id = "ws-compiler";
+  const ws3Id = "ws-legacy";
   const topic1Id = "topic-sawtooth";
   const topic2Id = "topic-mcp";
   const topic3Id = "topic-ir";
+  const topic4Id = "topic-legacy";
+  const topic5Id = "topic-wal-history";
 
   const workspaces: Workspace[] = [
+    {
+      id: ws3Id,
+      name: "bench-archive",
+      root_path: "/Users/demo/projects/bench-archive",
+      active_topic_id: topic4Id,
+      created_at: agoIso(72 * 3600_000),
+      updated_at: agoIso(26 * 3600_000),
+    },
     {
       id: ws1Id,
       name: "graft",
       root_path: "/Users/demo/projects/graft",
       active_topic_id: topic1Id,
-      created_at: "2026-12-29T08:00:00.000000Z",
-      updated_at: "2026-12-29T12:40:00.000000Z",
+      created_at: agoIso(30 * 3600_000),
+      updated_at: agoIso(18_000),
     },
     {
       id: ws2Id,
       name: "llvm-jit-sandbox",
       root_path: "/Users/demo/projects/llvm-jit-sandbox",
       active_topic_id: topic3Id,
-      created_at: "2026-12-28T10:15:00.000000Z",
-      updated_at: "2026-12-29T09:10:00.000000Z",
+      created_at: agoIso(48 * 3600_000),
+      updated_at: agoIso(18 * 60_000),
     },
   ];
 
   const topics: Topic[] = [
+    {
+      id: topic5Id,
+      workspace_id: ws1Id,
+      title: "SQLite WAL 早期吞吐压测归档",
+      summary: "历史冷路径压测记录，已完成基线收敛",
+      status: "active",
+      revision: 4,
+      created_at: agoIso(52 * 3600_000),
+      updated_at: agoIso(30 * 3600_000),
+    },
     {
       id: topic1Id,
       workspace_id: ws1Id,
@@ -314,8 +591,8 @@ function createInitialMockStore(): MockStore {
       summary: "保持 Codex/Claude 旧窗永不触发平台 compact，Antigravity <50ms 确定性换窗",
       status: "active",
       revision: 14,
-      created_at: "2026-12-29T08:05:00.000000Z",
-      updated_at: "2026-12-29T12:42:00.000000Z",
+      created_at: agoIso(8 * 3600_000),
+      updated_at: agoIso(18_000),
     },
     {
       id: topic2Id,
@@ -324,8 +601,8 @@ function createInitialMockStore(): MockStore {
       summary: "JSONL 增量监听 + 防抖提炼，严禁覆盖人工裁决节点",
       status: "active",
       revision: 6,
-      created_at: "2026-12-29T09:00:00.000000Z",
-      updated_at: "2026-12-29T11:20:00.000000Z",
+      created_at: agoIso(6 * 3600_000),
+      updated_at: agoIso(75_000),
     },
     {
       id: topic3Id,
@@ -334,8 +611,18 @@ function createInitialMockStore(): MockStore {
       summary: "验证线性扫描与图着色在 ARM64 下的延迟权衡",
       status: "active",
       revision: 3,
-      created_at: "2026-12-28T10:20:00.000000Z",
-      updated_at: "2026-12-29T09:10:00.000000Z",
+      created_at: agoIso(28 * 3600_000),
+      updated_at: agoIso(18 * 60_000),
+    },
+    {
+      id: topic4Id,
+      workspace_id: ws3Id,
+      title: "早期上下文压缩基线回溯",
+      summary: "对比 128k 窗口下的手动截断与结构化简报召回率",
+      status: "active",
+      revision: 2,
+      created_at: agoIso(40 * 3600_000),
+      updated_at: agoIso(26 * 3600_000),
     },
   ];
 
@@ -477,6 +764,25 @@ function createInitialMockStore(): MockStore {
       updated_at: "2026-12-29T09:30:00.000000Z",
     },
     {
+      id: "n-prop-1c",
+      workspace_id: ws1Id,
+      topic_id: topic1Id,
+      kind: "proposal",
+      title: "Codex 独立 [profiles.graft] 配置自动备份与原子写入",
+      detail: "写入前自动生成时间戳 .bak 备份，不触碰用户原有 custom provider 字段。",
+      status: "completed",
+      verdict_reason: "已上线并通过配置回归测试",
+      verdict_by: "evidence",
+      is_global_redline: false,
+      human_locked: true,
+      source_tool: "codex",
+      source_session_id: "sess-cdx-1",
+      file_anchors: ["crates/graft-core/src/config_bridge.rs"],
+      confidence: 0.98,
+      created_at: "2026-12-29T08:48:00.000000Z",
+      updated_at: "2026-12-29T09:42:00.000000Z",
+    },
+    {
       id: "n-prop-1a",
       workspace_id: ws1Id,
       topic_id: topic1Id,
@@ -512,7 +818,7 @@ function createInitialMockStore(): MockStore {
       file_anchors: ["crates/graft-proxy/src/sawtooth.rs"],
       confidence: 0.87,
       created_at: "2026-12-29T10:30:00.000000Z",
-      updated_at: "2026-12-29T11:45:00.000000Z",
+      updated_at: "2026-12-29T12:45:00.000000Z",
     },
     {
       id: "n-prop-2",
@@ -591,6 +897,14 @@ function createInitialMockStore(): MockStore {
       created_at: "2026-12-29T08:41:00.000000Z",
     },
     {
+      id: "e-3c",
+      topic_id: topic1Id,
+      from_id: "n-prop-1c",
+      to_id: "n-prop-1",
+      kind: "part_of",
+      created_at: "2026-12-29T08:49:00.000000Z",
+    },
+    {
       id: "e-3",
       topic_id: topic1Id,
       from_id: "n-prop-1a",
@@ -637,7 +951,7 @@ function createInitialMockStore(): MockStore {
     fold_threshold_tokens: 45_000,
     keep_recent_turns: 5,
     brief_token_budget: 1_800,
-    active_workspace_path: workspaces[0].root_path,
+    active_workspace_path: workspaces.find((w) => w.id === ws1Id)?.root_path ?? workspaces[0].root_path,
     openai_upstream_base_url: "https://api.openai.com",
     anthropic_upstream_base_url: "https://api.anthropic.com",
   };
@@ -697,14 +1011,56 @@ function createInitialMockStore(): MockStore {
     },
   };
 
+  const graftWs = workspaces.find((w) => w.id === ws1Id)!;
+  const compilerWs = workspaces.find((w) => w.id === ws2Id)!;
+  const legacyWs = workspaces.find((w) => w.id === ws3Id)!;
+  const topic1 = topics.find((t) => t.id === topic1Id)!;
+
+  const subagentsBySession: Record<string, SubagentActivityView[]> = {
+    "sess-agy-1": [
+      {
+        id: "sub-agy-1a",
+        parent_session_id: "sess-agy-1",
+        parent_tool: "antigravity",
+        name: "proxy-auditor",
+        role: "audit",
+        status: "working",
+        current_focus: "审查 Responses API 原子轮次配对与回滚保护",
+        updated_at: agoIso(12_000),
+      },
+      {
+        id: "sub-agy-1b",
+        parent_session_id: "sess-agy-1",
+        parent_tool: "antigravity",
+        name: "ui-polish",
+        role: "ui",
+        status: "working",
+        current_focus: "验证树视图与 DAG 滚轮平移可读性",
+        updated_at: agoIso(28_000),
+      },
+    ],
+    "sess-agy-2": [
+      {
+        id: "sub-agy-2a",
+        parent_session_id: "sess-agy-2",
+        parent_tool: "antigravity",
+        name: "schema-research",
+        role: "research",
+        status: "working",
+        current_focus: "核对 JSONL 增量游标断点续读策略",
+        updated_at: agoIso(40_000),
+      },
+    ],
+  };
+
   const state: DashboardState = {
     workspaces,
     active_workspace_id: ws1Id,
     topics: topics.filter((t) => t.workspace_id === ws1Id),
     active_topic_id: topic1Id,
     graph: {
-      workspace: workspaces[0],
-      topic: topics[0],
+      workspace: graftWs,
+      topic: topic1,
       nodes,
       global_redlines: globalRedlines,
       edges,
@@ -712,13 +1068,38 @@ function createInitialMockStore(): MockStore {
     global_redlines: globalRedlines,
     sessions: [
       {
+        id: "sess-cdx-old",
+        workspace_id: ws3Id,
+        topic_id: topic4Id,
+        tool: "codex",
+        external_session_id: "rollout-yesterday-01",
+        log_path: "~/.codex/sessions/2026/12/28/rollout-legacy.jsonl",
+        cwd: legacyWs.root_path,
+        input_tokens: 29_400,
+        output_tokens: 1_950,
+        cached_tokens: 18_200,
+        total_tokens: 31_350,
+        byte_offset: 164_000,
+        line_cursor: 54,
+        epoch: 1,
+        is_active: true,
+        last_event_at: agoIso(26 * 3600_000),
+        created_at: agoIso(30 * 3600_000),
+        updated_at: agoIso(26 * 3600_000),
+        context_limit: 258_400,
+        usage_ratio: 29_400 / 258_400,
+        status: "active",
+        model: "gpt-5.2-codex",
+        uncached_input_tokens: 11_200,
+      },
+      {
         id: "sess-agy-1",
         workspace_id: ws1Id,
         topic_id: topic1Id,
         tool: "antigravity",
         external_session_id: "b565a000-db6f",
         log_path: "~/.gemini/antigravity/brain/b565a000/transcript.jsonl",
-        cwd: workspaces[0].root_path,
+        cwd: graftWs.root_path,
         input_tokens: 128_400,
         output_tokens: 6_420,
         cached_tokens: 96_200,
@@ -727,9 +1108,9 @@ function createInitialMockStore(): MockStore {
         line_cursor: 184,
         epoch: 0,
         is_active: true,
-        last_event_at: "2026-12-29T12:48:10.000Z",
-        created_at: "2026-12-29T08:10:00.000Z",
-        updated_at: "2026-12-29T12:48:10.000Z",
+        last_event_at: agoIso(18_000),
+        created_at: agoIso(4 * 3600_000),
+        updated_at: agoIso(18_000),
         context_limit: 200_000,
         usage_ratio: 128_400 / 200_000,
         status: "bloated",
@@ -743,7 +1124,7 @@ function createInitialMockStore(): MockStore {
         tool: "codex",
         external_session_id: "rollout-2026-12-29",
         log_path: "~/.codex/sessions/2026/12/29/rollout.jsonl",
-        cwd: workspaces[0].root_path,
+        cwd: graftWs.root_path,
         input_tokens: 42_800,
         output_tokens: 3_190,
         cached_tokens: 31_400,
@@ -752,9 +1133,9 @@ function createInitialMockStore(): MockStore {
         line_cursor: 72,
         epoch: 2,
         is_active: true,
-        last_event_at: "2026-12-29T12:46:40.000Z",
-        created_at: "2026-12-29T09:05:00.000Z",
-        updated_at: "2026-12-29T12:46:40.000Z",
+        last_event_at: agoIso(42_000),
+        created_at: agoIso(3 * 3600_000),
+        updated_at: agoIso(42_000),
         context_limit: 258_400,
         usage_ratio: 42_800 / 258_400,
         status: "active",
@@ -768,7 +1149,7 @@ function createInitialMockStore(): MockStore {
         tool: "antigravity",
         external_session_id: "89c4f112-aa3e",
         log_path: "~/.gemini/antigravity/brain/89c4f112/transcript.jsonl",
-        cwd: workspaces[0].root_path,
+        cwd: graftWs.root_path,
         input_tokens: 58_200,
         output_tokens: 2_840,
         cached_tokens: 41_000,
@@ -777,9 +1158,9 @@ function createInitialMockStore(): MockStore {
         line_cursor: 96,
         epoch: 0,
         is_active: true,
-        last_event_at: "2026-12-29T12:44:15.000Z",
-        created_at: "2026-12-29T10:15:00.000Z",
-        updated_at: "2026-12-29T12:44:15.000Z",
+        last_event_at: agoIso(75_000),
+        created_at: agoIso(2 * 3600_000),
+        updated_at: agoIso(75_000),
         context_limit: 200_000,
         usage_ratio: 58_200 / 200_000,
         status: "active",
@@ -793,7 +1174,7 @@ function createInitialMockStore(): MockStore {
         tool: "claude",
         external_session_id: "claude-ir-091",
         log_path: "~/.claude/projects/llvm-jit-sandbox/session-091.jsonl",
-        cwd: workspaces[1].root_path,
+        cwd: compilerWs.root_path,
         input_tokens: 74_500,
         output_tokens: 4_120,
         cached_tokens: 52_000,
@@ -802,9 +1183,9 @@ function createInitialMockStore(): MockStore {
         line_cursor: 118,
         epoch: 0,
         is_active: true,
-        last_event_at: "2026-12-29T12:41:05.000Z",
-        created_at: "2026-12-29T09:30:00.000Z",
-        updated_at: "2026-12-29T12:41:05.000Z",
+        last_event_at: agoIso(18 * 60_000),
+        created_at: agoIso(5 * 3600_000),
+        updated_at: agoIso(18 * 60_000),
         context_limit: 200_000,
         usage_ratio: 74_500 / 200_000,
         status: "active",
@@ -813,6 +1194,7 @@ function createInitialMockStore(): MockStore {
       },
     ],
     active_session_views: [],
+    office_rooms: [],
     proxy_telemetry: {
       running: true,
       bind_addr: "127.0.0.1:7788",
@@ -987,6 +1369,28 @@ function createInitialMockStore(): MockStore {
     },
   ];
 
+  const topic4Nodes: Node[] = [
+    {
+      id: "n-legacy-goal-1",
+      workspace_id: ws3Id,
+      topic_id: topic4Id,
+      kind: "goal",
+      title: "验证早期上下文压缩基线召回率",
+      detail: "用于历史对照实验的旧基准记录。",
+      status: "completed",
+      verdict_reason: "基线已完成",
+      verdict_by: "human",
+      is_global_redline: false,
+      human_locked: true,
+      source_tool: "codex",
+      source_session_id: "sess-cdx-old",
+      file_anchors: ["benches/recall.rs"],
+      confidence: 0.92,
+      created_at: agoIso(38 * 3600_000),
+      updated_at: agoIso(26 * 3600_000),
+    },
+  ];
+
   const store: MockStore = {
     state,
     allTopics: topics,
@@ -994,11 +1398,15 @@ function createInitialMockStore(): MockStore {
       [topic1Id]: { nodes, edges },
       [topic2Id]: { nodes: topic2Nodes, edges: [] },
       [topic3Id]: { nodes: topic3Nodes, edges: [] },
+      [topic4Id]: { nodes: topic4Nodes, edges: [] },
+      [topic5Id]: { nodes: [], edges: [] },
     },
     redlinesByWorkspace: {
       [ws1Id]: globalRedlines,
       [ws2Id]: [],
+      [ws3Id]: [],
     },
+    subagentsBySession,
     manualFoldPending: false,
     integrations,
     realApiKey: null,
@@ -1266,6 +1674,8 @@ export const api = {
     ws.active_topic_id = topic.id;
     if (mock.state.active_workspace_id === workspaceId) {
       syncMockActiveWorkspaceProjection(mock);
+    } else {
+      syncMockActiveSessionViews(mock);
     }
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: workspaceId,
@@ -1404,6 +1814,7 @@ export const api = {
         mock.state.global_redlines.push(node);
         mock.state.graph.global_redlines = [...mock.state.global_redlines];
       }
+      syncMockActiveSessionViews(mock);
     }
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: node.workspace_id,
@@ -1432,6 +1843,7 @@ export const api = {
     if (input.confidence !== undefined) node.confidence = input.confidence;
     node.updated_at = nowIso();
     syncMockTranslations(mock);
+    syncMockActiveSessionViews(mock);
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: node.workspace_id,
       topic_id: node.topic_id,
@@ -1446,26 +1858,49 @@ export const api = {
       return invokeCommand<boolean>("delete_node", { nodeId });
     }
     const mock = getMock();
-    if (!mock.state.graph) return false;
-    const before = mock.state.graph.nodes.length;
-    mock.state.graph.nodes = mock.state.graph.nodes.filter((n) => n.id !== nodeId);
-    mock.state.global_redlines = mock.state.global_redlines.filter((n) => n.id !== nodeId);
-    mock.state.graph.global_redlines = [...mock.state.global_redlines];
-    mock.state.graph.edges = mock.state.graph.edges.filter(
-      (e) => e.from_id !== nodeId && e.to_id !== nodeId,
-    );
-    for (const bucket of Object.values(mock.translationsByLang)) {
-      delete bucket[nodeId];
+    let deleted = false;
+    const touchedTopicIds = new Set<string>();
+
+    // Purge node and incident edges across ALL topics so cross-topic global redlines
+    // deleted from another topic never orphan or resurrect on topic switch.
+    for (const [tid, bucket] of Object.entries(mock.graphsByTopic)) {
+      const nextNodes = bucket.nodes.filter((n) => n.id !== nodeId);
+      const nextEdges = bucket.edges.filter(
+        (e) => e.from_id !== nodeId && e.to_id !== nodeId,
+      );
+      if (nextNodes.length !== bucket.nodes.length || nextEdges.length !== bucket.edges.length) {
+        bucket.nodes = nextNodes;
+        bucket.edges = nextEdges;
+        deleted = true;
+        touchedTopicIds.add(tid);
+      }
     }
-    syncMockTranslations(mock);
-    const deleted = mock.state.graph.nodes.length < before || true;
-    mock.state.graph.topic.revision += 1;
-    emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
-      workspace_id: mock.state.active_workspace_id,
-      topic_id: mock.state.active_topic_id,
-      revision: mock.state.graph.topic.revision,
-      reason: "node_deleted",
-    });
+
+    // Purge workspace global redlines across ALL workspaces even when `mock.state.graph === null`.
+    for (const [wsId, list] of Object.entries(mock.redlinesByWorkspace)) {
+      const nextRedlines = list.filter((n) => n.id !== nodeId);
+      if (nextRedlines.length !== list.length) {
+        mock.redlinesByWorkspace[wsId] = nextRedlines;
+        deleted = true;
+      }
+    }
+
+    if (deleted) {
+      for (const bucket of Object.values(mock.translationsByLang)) {
+        delete bucket[nodeId];
+      }
+      for (const tid of touchedTopicIds) {
+        const t = mock.allTopics.find((topic) => topic.id === tid);
+        if (t) t.revision += 1;
+      }
+      syncMockActiveWorkspaceProjection(mock);
+      emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
+        workspace_id: mock.state.active_workspace_id,
+        topic_id: mock.state.active_topic_id,
+        revision: mock.state.graph?.topic.revision ?? null,
+        reason: "node_deleted",
+      });
+    }
     return deleted;
   },
 
@@ -1505,8 +1940,13 @@ export const api = {
     const mock = getMock();
     if (!mock.state.graph) return false;
     const before = mock.state.graph.edges.length;
-    mock.state.graph.edges = mock.state.graph.edges.filter((e) => e.id !== edgeId);
-    return mock.state.graph.edges.length < before;
+    const nextEdges = mock.state.graph.edges.filter((e) => e.id !== edgeId);
+    mock.state.graph.edges = nextEdges;
+    const bucket = mock.graphsByTopic[mock.state.graph.topic.id];
+    if (bucket) {
+      bucket.edges = nextEdges;
+    }
+    return nextEdges.length < before;
   },
 
   async acceptNode(nodeId: string, reason?: string): Promise<AcceptOutcome> {
@@ -1533,6 +1973,7 @@ export const api = {
       }
     }
     graph.topic.revision += 1;
+    syncMockActiveSessionViews(mock);
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: node.workspace_id,
       topic_id: node.topic_id,
@@ -1625,6 +2066,7 @@ export const api = {
     }
 
     graph.topic.revision += 1;
+    syncMockActiveSessionViews(mock);
     emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
       workspace_id: node.workspace_id,
       topic_id: node.topic_id,
@@ -2165,6 +2607,7 @@ export const api = {
     }
 
     syncMockTranslations(mock);
+    syncMockActiveSessionViews(mock);
     if (translated > 0) {
       emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
         workspace_id: mock.state.active_workspace_id,
@@ -2223,10 +2666,12 @@ export const api = {
 
     const deletedCount = deletedIds.size;
     if (deletedCount > 0) {
-      graph.nodes = keptNodes;
-      graph.edges = graph.edges.filter(
+      const keptEdges = graph.edges.filter(
         (e) => !deletedIds.has(e.from_id) && !deletedIds.has(e.to_id),
       );
+      mock.graphsByTopic[resolvedTopicId] = { nodes: keptNodes, edges: keptEdges };
+      graph.nodes = keptNodes;
+      graph.edges = keptEdges;
       for (const bucket of Object.values(mock.translationsByLang)) {
         for (const id of deletedIds) {
           delete bucket[id];
@@ -2235,6 +2680,7 @@ export const api = {
       graph.topic.revision += 1;
       topic.revision = graph.topic.revision;
       syncMockTranslations(mock);
+      syncMockActiveSessionViews(mock);
       emitMock(GRAFT_EVENTS.GRAPH_UPDATED, {
         workspace_id: topic.workspace_id,
         topic_id: resolvedTopicId,
@@ -2436,6 +2882,7 @@ export const api = {
       graph.nodes.push(createdNode);
       graph.topic.revision += 1;
       stats.nodes_created = 1;
+      syncMockActiveSessionViews(mock);
     }
 
     const completedEvent: DistillCompletedEvent = {
