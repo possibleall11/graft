@@ -1,0 +1,631 @@
+/* =============================================================================
+ * Graft Floating AI Office — 60fps Cartoon SVG Animations & Surface Styling
+ * Pure GPU-composited transforms/opacities, zero external assets, crisp at 2x.
+ * Strictly honors `prefers-reduced-motion: reduce`.
+ * ============================================================================= */
+
+/* --- Space Cat (Antigravity / AGY) ---------------------------------------- */
+@keyframes office-cat-float {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -2.5px, 0);
+  }
+}
+
+@keyframes office-cat-halo {
+  0%,
+  100% {
+    transform: rotate(-6deg) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: rotate(5deg) translate3d(0, -1px, 0);
+  }
+}
+
+@keyframes office-paw-tap {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  45% {
+    transform: translate3d(0, -2.2px, 0);
+  }
+  70% {
+    transform: translate3d(0, 0.6px, 0);
+  }
+}
+
+@keyframes office-holo-glow {
+  0%,
+  100% {
+    opacity: 0.78;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* --- Retro Terminal Bot (Codex / CDX) ------------------------------------- */
+@keyframes office-bot-bob {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -1.8px, 0);
+  }
+}
+
+@keyframes office-antenna-wiggle {
+  0%,
+  100% {
+    transform: rotate(-7deg);
+  }
+  50% {
+    transform: rotate(7deg);
+  }
+}
+
+@keyframes office-antenna-spark {
+  0%,
+  100% {
+    transform: scale(0.86);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 1;
+  }
+}
+
+@keyframes office-clack {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -2px, 0);
+  }
+}
+
+@keyframes office-crt-scan {
+  0% {
+    transform: translate3d(0, -4px, 0);
+    opacity: 0.1;
+  }
+  50% {
+    opacity: 0.24;
+  }
+  100% {
+    transform: translate3d(0, 8px, 0);
+    opacity: 0.05;
+  }
+}
+
+/* --- Craftsman Owl/Fox (Claude Code / CLD) -------------------------------- */
+@keyframes office-owl-sway {
+  0%,
+  100% {
+    transform: rotate(-1.6deg);
+  }
+  50% {
+    transform: rotate(1.6deg);
+  }
+}
+
+@keyframes office-owl-ears {
+  0%,
+  84%,
+  100% {
+    transform: rotate(0deg);
+  }
+  89% {
+    transform: rotate(-5deg);
+  }
+  94% {
+    transform: rotate(4deg);
+  }
+}
+
+@keyframes office-owl-write {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  33% {
+    transform: translate3d(1.6px, -1.4px, 0) rotate(-6deg);
+  }
+  66% {
+    transform: translate3d(-1px, 0.5px, 0) rotate(4deg);
+  }
+}
+
+/* --- Shared Facial, Mood & Status Keyframes ------------------------------- */
+@keyframes office-eye-blink {
+  0%,
+  90%,
+  100% {
+    transform: scaleY(1);
+  }
+  95% {
+    transform: scaleY(0.12);
+  }
+}
+
+@keyframes office-recent-breathe {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -1px, 0);
+  }
+}
+
+@keyframes office-sweat-drop {
+  0% {
+    transform: translate3d(0, -2px, 0) scale(0.75);
+    opacity: 0;
+  }
+  25% {
+    transform: translate3d(0, 0.5px, 0) scale(1);
+    opacity: 1;
+  }
+  80% {
+    transform: translate3d(0, 5px, 0) scale(0.95);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(0, 7px, 0) scale(0.7);
+    opacity: 0;
+  }
+}
+
+@keyframes office-steam-puff {
+  0% {
+    transform: translate3d(0, 0.5px, 0) scale(0.72);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(1px, -4.5px, 0) scale(1.12);
+    opacity: 0;
+  }
+}
+
+@keyframes office-zzz-rise {
+  0% {
+    transform: translate3d(0, 1px, 0) scale(0.75);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.9;
+  }
+  85% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(2.2px, -4.5px, 0) scale(1.05);
+    opacity: 0;
+  }
+}
+
+/* --- Subagent Mini-Bots --------------------------------------------------- */
+@keyframes office-minibot-work {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  40% {
+    transform: translate3d(0, -2.2px, 0) rotate(-2deg);
+  }
+  75% {
+    transform: translate3d(0, -0.6px, 0) rotate(2deg);
+  }
+}
+
+@keyframes office-minibot-wait {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -1.2px, 0);
+  }
+}
+
+@keyframes office-minibot-done {
+  0%,
+  72%,
+  100% {
+    transform: rotate(0deg);
+  }
+  82% {
+    transform: rotate(-5deg);
+  }
+  92% {
+    transform: rotate(5deg);
+  }
+}
+
+@keyframes office-minibot-spin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes office-minibot-pip {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(0, -2.2px, 0) scale(1.12);
+  }
+}
+
+/* --- Round-Table Bubbles, Monitors & Grafting Courier --------------------- */
+@keyframes office-idea-bubble {
+  0%,
+  100% {
+    transform: translate3d(0, 0.5px, 0) scale(0.97);
+  }
+  50% {
+    transform: translate3d(0, -3px, 0) scale(1.04);
+  }
+}
+
+@keyframes office-typing-dot {
+  0%,
+  80%,
+  100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0.45;
+  }
+  40% {
+    transform: translate3d(0, -1.8px, 0);
+    opacity: 1;
+  }
+}
+
+@keyframes office-bulb-glow {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: scale(0.94);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+@keyframes office-monitor-flicker {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes office-courier-dash {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) rotate(-2deg);
+  }
+  50% {
+    transform: translate3d(2.5px, -2px, 0) rotate(3deg);
+  }
+}
+
+@keyframes office-scroll-bob {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) rotate(-8deg);
+  }
+  50% {
+    transform: translate3d(1px, -1.8px, 0) rotate(-2deg);
+  }
+}
+
+@keyframes office-live-ping {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+/* =============================================================================
+ * Animation Utility Classes
+ * ============================================================================= */
+
+.office-cat-float {
+  animation: office-cat-float 2.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+.office-cat-halo {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-cat-halo 3.2s ease-in-out infinite;
+}
+
+.office-paw-left {
+  animation: office-paw-tap 0.38s ease-in-out infinite;
+}
+
+.office-paw-right {
+  animation: office-paw-tap 0.38s ease-in-out 0.19s infinite;
+}
+
+.office-holo-glow {
+  animation: office-holo-glow 1.8s ease-in-out infinite;
+}
+
+.office-bot-bob {
+  animation: office-bot-bob 1.35s ease-in-out infinite;
+  will-change: transform;
+}
+
+.office-antenna-wiggle {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: office-antenna-wiggle 1.7s ease-in-out infinite;
+}
+
+.office-antenna-spark {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-antenna-spark 1.1s ease-in-out infinite;
+}
+
+.office-clack-left {
+  animation: office-clack 0.28s ease-in-out infinite;
+}
+
+.office-clack-right {
+  animation: office-clack 0.28s ease-in-out 0.14s infinite;
+}
+
+.office-crt-scan {
+  animation: office-crt-scan 2.4s linear infinite;
+}
+
+.office-owl-sway {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: office-owl-sway 2.8s ease-in-out infinite;
+  will-change: transform;
+}
+
+.office-owl-ears {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: office-owl-ears 3.8s ease-in-out infinite;
+}
+
+.office-owl-write {
+  transform-box: fill-box;
+  transform-origin: left center;
+  animation: office-owl-write 0.56s ease-in-out infinite;
+}
+
+.office-eye-blink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-eye-blink 4.2s ease-in-out infinite;
+}
+
+.office-recent-breathe {
+  animation: office-recent-breathe 3.4s ease-in-out infinite;
+}
+
+.office-sweat-drop {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-sweat-drop 1.55s ease-in infinite;
+}
+
+.office-steam-puff-1 {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-steam-puff 1.75s ease-out infinite;
+}
+
+.office-steam-puff-2 {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-steam-puff 1.75s ease-out 0.85s infinite;
+}
+
+.office-zzz-1 {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-zzz-rise 2.4s ease-out infinite;
+}
+
+.office-zzz-2 {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-zzz-rise 2.4s ease-out 1.15s infinite;
+}
+
+.office-minibot-work {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: office-minibot-work 0.72s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  will-change: transform;
+}
+
+.office-minibot-wait {
+  animation: office-minibot-wait 2.6s ease-in-out infinite;
+}
+
+.office-minibot-done {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: office-minibot-done 3.2s ease-in-out infinite;
+}
+
+.office-minibot-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-minibot-spin 2.2s linear infinite;
+}
+
+.office-minibot-pip {
+  animation: office-minibot-pip 0.9s ease-in-out infinite;
+}
+
+.office-idea-bubble {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: office-idea-bubble 2.1s ease-in-out infinite;
+}
+
+.office-typing-dot-1 {
+  animation: office-typing-dot 1.2s ease-in-out infinite;
+}
+
+.office-typing-dot-2 {
+  animation: office-typing-dot 1.2s ease-in-out 0.2s infinite;
+}
+
+.office-typing-dot-3 {
+  animation: office-typing-dot 1.2s ease-in-out 0.4s infinite;
+}
+
+.office-bulb-glow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-bulb-glow 1.8s ease-in-out infinite;
+}
+
+.office-monitor-flicker {
+  animation: office-monitor-flicker 1.6s ease-in-out infinite;
+}
+
+.office-courier-dash {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: office-courier-dash 0.48s ease-in-out infinite;
+}
+
+.office-scroll-bob {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: office-scroll-bob 0.72s ease-in-out infinite;
+}
+
+.office-live-ping {
+  animation: office-live-ping 1.9s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+/* =============================================================================
+ * Cozy Cartoon Office Surfaces (Light & Dark Adaptive)
+ * ============================================================================= */
+
+.office-stage-floor {
+  background:
+    radial-gradient(circle at 18% 18%, rgba(99, 102, 241, 0.08), transparent 55%),
+    radial-gradient(circle at 84% 82%, rgba(16, 185, 129, 0.08), transparent 55%),
+    linear-gradient(180deg, rgba(248, 250, 252, 0.92), rgba(241, 245, 249, 0.85));
+  background-image:
+    radial-gradient(circle at 18% 18%, rgba(99, 102, 241, 0.09), transparent 55%),
+    radial-gradient(circle at 84% 82%, rgba(16, 185, 129, 0.08), transparent 55%),
+    radial-gradient(rgba(15, 23, 42, 0.055) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 12px 12px;
+}
+
+.office-stage-roundtable {
+  background:
+    radial-gradient(circle at 50% 35%, rgba(251, 191, 36, 0.11), transparent 62%),
+    radial-gradient(circle at 15% 80%, rgba(99, 102, 241, 0.09), transparent 52%),
+    radial-gradient(circle at 88% 75%, rgba(16, 185, 129, 0.09), transparent 52%),
+    linear-gradient(180deg, rgba(255, 251, 235, 0.55), rgba(241, 245, 249, 0.85));
+}
+
+@media (prefers-color-scheme: dark) {
+  .office-stage-floor {
+    background-image:
+      radial-gradient(circle at 18% 18%, rgba(99, 102, 241, 0.16), transparent 55%),
+      radial-gradient(circle at 84% 82%, rgba(16, 185, 129, 0.12), transparent 55%),
+      radial-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+    background-color: rgba(24, 25, 32, 0.86);
+    background-size: 100% 100%, 100% 100%, 12px 12px;
+  }
+
+  .office-stage-roundtable {
+    background:
+      radial-gradient(circle at 50% 35%, rgba(245, 158, 11, 0.15), transparent 60%),
+      radial-gradient(circle at 15% 80%, rgba(99, 102, 241, 0.16), transparent 52%),
+      radial-gradient(circle at 88% 75%, rgba(16, 185, 129, 0.14), transparent 52%),
+      rgba(24, 25, 33, 0.9);
+  }
+}
+
+/* =============================================================================
+ * Accessibility: Respect Reduced Motion Strictly
+ * ============================================================================= */
+@media (prefers-reduced-motion: reduce) {
+  .office-cat-float,
+  .office-cat-halo,
+  .office-paw-left,
+  .office-paw-right,
+  .office-holo-glow,
+  .office-bot-bob,
+  .office-antenna-wiggle,
+  .office-antenna-spark,
+  .office-clack-left,
+  .office-clack-right,
+  .office-crt-scan,
+  .office-owl-sway,
+  .office-owl-ears,
+  .office-owl-write,
+  .office-eye-blink,
+  .office-recent-breathe,
+  .office-sweat-drop,
+  .office-steam-puff-1,
+  .office-steam-puff-2,
+  .office-zzz-1,
+  .office-zzz-2,
+  .office-minibot-work,
+  .office-minibot-wait,
+  .office-minibot-done,
+  .office-minibot-spin,
+  .office-minibot-pip,
+  .office-idea-bubble,
+  .office-typing-dot-1,
+  .office-typing-dot-2,
+  .office-typing-dot-3,
+  .office-bulb-glow,
+  .office-monitor-flicker,
+  .office-courier-dash,
+  .office-scroll-bob,
+  .office-live-ping {
+    animation: none !important;
+  }
+
+  .office-crt-scan,
+  .office-live-ping {
+    opacity: 0 !important;
+  }
+}
