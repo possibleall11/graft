@@ -4,14 +4,15 @@
 //! Lock ordering invariant (strictly observed across all methods to prevent deadlocks):
 //! 1. `settings_update_lock` (`tokio::sync::Mutex`)
 //! 2. `proxy_handle` (`tokio::sync::Mutex`)
-//! 3. `watcher` (`tokio::sync::Mutex`)
-//! 4. Short non-blocking `std::sync::RwLock`s / leaf `Mutex`s (`settings`, `active_workspace_id`,
-//!    `last_workspace_sync_at`, `in_flight_backfills`, `in_flight_translations`,
+//! 3. `routing_lock` (`tokio::sync::Mutex`)
+//! 4. Short non-blocking `std::sync::Mutex` / `RwLock` leaf locks (`watcher` before `settings`;
+//!    `active_workspace_id`, `auto_follow`, `in_flight_backfills`, `in_flight_translations`,
 //!    `in_flight_bg_keys`, `background_tasks`, `manual_translation_gate`) — NEVER held across
 //!    `.await` or nested with `store`
 //! 5. `store` (`std::sync::Mutex<GraftStore>`) — NEVER held across `.await`; always accessed
 //!    via `with_store_blocking` (`tokio::task::spawn_blocking`) from async/UI paths.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
@@ -23,8 +24,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use graft_core::config_bridge::{detect_default_codex_upstream, CodexUpstreamInfo};
 use graft_core::{
-    normalize_lang_code, ClearAutoNodesOutcome, GraftStore, Node, NodeTranslation, Session, Topic,
-    TopicGraph, TopicStatus, Workspace, DEFAULT_BRIEF_TOKEN_BUDGET,
+    canonicalize_workspace_path, normalize_lang_code, ClearAutoNodesOutcome, GraftStore, Node,
+    NodeTranslation, Session, ToolKind, Topic, TopicGraph, TopicStatus, UpsertSessionInput,
+    Workspace, DEFAULT_BRIEF_TOKEN_BUDGET,
 };
 use graft_proxy::{
     build_upstream_url, is_self_loop_url, GraftStoreBriefProvider, ProxyEvent, ProxyHandle,
@@ -34,10 +36,10 @@ use graft_proxy::{
 use graft_watcher::{
     compute_session_status, default_watch_roots, detect_local_cli_distillers,
     distill_session_backfill, infer_context_limit, load_session_meta, resolve_display_language,
-    translate_topic_nodes, AgentSource, CliDistillerStatus, DistillApplyStats,
-    DistillCompletedEvent, Distiller, DistillerConfig, DistillerProvider, SessionHealthStatus,
-    SessionSnapshot, SessionWatcher, TranslateStats, WatcherConfig, WatcherEvent,
-    DEFAULT_BLOAT_THRESHOLD,
+    save_session_meta, translate_topic_nodes, AgentSource, CliDistillerStatus, CwdProvenance,
+    DistillApplyStats, DistillCompletedEvent, Distiller, DistillerConfig, DistillerProvider,
+    PersistedSessionMeta, SessionHealthStatus, SessionSnapshot, SessionWatcher, TranslateStats,
+    WatcherConfig, WatcherEvent, DEFAULT_BLOAT_THRESHOLD,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -88,6 +90,10 @@ const KV_SETTINGS_KEY: &str = "app.settings";
 const KV_SAWTOOTH_KEY: &str = "app.sawtooth_config";
 const KV_ACTIVE_WORKSPACE_KEY: &str = "app.active_workspace_id";
 
+/// Generous cap on active/recent sessions hydrated into `DashboardState` so simultaneous
+/// multi-window Antigravity, Codex, and Claude Code sessions remain visible across workspaces.
+pub const MAX_DASHBOARD_SESSIONS: usize = 50;
+
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Persisted desktop application settings stored in `kv_settings` (`"app.settings"`).
@@ -104,6 +110,11 @@ pub struct AppSettings {
     /// When `true`, sends Return (`key code 36`) automatically after pasting.
     #[serde(default)]
     pub auto_send_enter: bool,
+    /// When `true` (default), live coding-agent turns automatically switch the active
+    /// workspace & topic in Graft's sidebar/pill; when `false`, pin mode keeps the user's
+    /// current selection untouched.
+    #[serde(default = "default_true")]
+    pub auto_follow_active_session: bool,
     /// Optional explicit Antigravity macOS app name (strictly validated against allowlist).
     #[serde(default)]
     pub antigravity_app_name: Option<String>,
@@ -129,6 +140,10 @@ pub struct AppSettings {
     pub distiller: DistillerConfig,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_proxy_auto_start() -> bool {
     true
 }
@@ -151,6 +166,7 @@ impl Default for AppSettings {
             proxy_auto_start: true,
             proxy_port: DEFAULT_PROXY_PORT,
             auto_send_enter: false,
+            auto_follow_active_session: true,
             antigravity_app_name: None,
             default_brief_token_budget: DEFAULT_BRIEF_TOKEN_BUDGET,
             bloat_threshold: DEFAULT_BLOAT_THRESHOLD,
@@ -168,6 +184,10 @@ impl fmt::Debug for AppSettings {
             .field("proxy_auto_start", &self.proxy_auto_start)
             .field("proxy_port", &self.proxy_port)
             .field("auto_send_enter", &self.auto_send_enter)
+            .field(
+                "auto_follow_active_session",
+                &self.auto_follow_active_session,
+            )
             .field("antigravity_app_name", &self.antigravity_app_name)
             .field(
                 "default_brief_token_budget",
@@ -306,6 +326,22 @@ pub struct SessionView {
     pub uncached_input_tokens: u64,
 }
 
+/// Multi-workspace active session view enriched with resolved workspace/topic labels,
+/// shared-topic collaborator counts, and context window telemetry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveSessionView {
+    pub session: Session,
+    pub workspace_name: Option<String>,
+    pub topic_title: Option<String>,
+    pub topic_archived: bool,
+    pub shared_topic_session_count: usize,
+    pub context_limit: u64,
+    pub usage_ratio: f64,
+    pub status: SessionHealthStatus,
+    pub model: Option<String>,
+    pub uncached_input_tokens: u64,
+}
+
 /// Unified dashboard hydration payload returned by `get_dashboard_state()`.
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardState {
@@ -316,6 +352,7 @@ pub struct DashboardState {
     pub graph: Option<TopicGraph>,
     pub global_redlines: Vec<Node>,
     pub sessions: Vec<SessionView>,
+    pub active_session_views: Vec<ActiveSessionView>,
     pub proxy_telemetry: ProxyTelemetry,
     pub sawtooth_config: SawtoothConfig,
     pub settings: AppSettings,
@@ -402,12 +439,52 @@ pub fn resolve_first_run_settings(detected_clis: &[CliDistillerStatus]) -> AppSe
 }
 
 /// Payload emitted over `graft://graph-updated` so both `"main"` and `"pill"` refresh cleanly.
+///
+/// Auto-follow switches (`reason == "auto_follow_session"`) populate the optional previous/target
+/// routing metadata so the UI can show a subtle switch toast with a 1-click "切回" action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphUpdatedEvent {
     pub workspace_id: Option<String>,
     pub topic_id: Option<String>,
     pub revision: Option<i64>,
     pub reason: String,
+    #[serde(default)]
+    pub previous_workspace_id: Option<String>,
+    #[serde(default)]
+    pub previous_topic_id: Option<String>,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+    #[serde(default)]
+    pub topic_title: Option<String>,
+    #[serde(default)]
+    pub source_tool: Option<ToolKind>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub log_path: Option<String>,
+}
+
+impl GraphUpdatedEvent {
+    pub fn basic(
+        workspace_id: Option<String>,
+        topic_id: Option<String>,
+        revision: Option<i64>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            workspace_id,
+            topic_id,
+            revision,
+            reason: reason.into(),
+            previous_workspace_id: None,
+            previous_topic_id: None,
+            workspace_name: None,
+            topic_title: None,
+            source_tool: None,
+            session_id: None,
+            log_path: None,
+        }
+    }
 }
 
 /// Live proxy status payload returned by `get_proxy_status()` and `toggle_proxy()`.
@@ -486,6 +563,19 @@ pub(crate) fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
         .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Returns `true` when `raw` is a valid RFC 3339 timestamp with whole-second precision
+/// (no fractional `.` digits in its time component, e.g. `"2026-12-30T04:05:22Z"` or
+/// `"2026-12-30T12:05:22+08:00"` as written by Antigravity transcripts).
+pub(crate) fn is_whole_second_rfc3339(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if parse_rfc3339_utc(trimmed).is_none() {
+        return false;
+    }
+    trimmed
+        .find(['T', 't', ' '])
+        .is_some_and(|t_idx| !trimmed[t_idx..].contains('.'))
 }
 
 fn loopback_addr(port: u16) -> SocketAddr {
@@ -617,14 +707,202 @@ impl Drop for ManualTranslationActivityGuard {
     }
 }
 
+const MAX_OBSERVED_LIVE_SESSIONS: usize = 512;
+
+#[derive(Debug, Clone)]
+struct ForegroundLiveSession {
+    raw_log_path: String,
+    session_id: String,
+    workspace_id: String,
+    topic_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedLiveProgress {
+    cursor_offset: u64,
+    line_cursor: u64,
+    event_ts: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AutoFollowState {
+    /// Timestamp of the latest live auto-follow event observed since startup or the
+    /// latest manual switch (reset to `None` on manual switch so an earlier skewed
+    /// future timestamp never poisons real-clock events after a manual switch).
+    last_live_event_at: Option<DateTime<Utc>>,
+    /// Wall-clock timestamp of the latest explicit manual workspace/topic switch.
+    last_manual_switch_at: Option<DateTime<Utc>>,
+    /// Per-session live progress watermark (`log_path -> (cursor_offset, line_cursor, event_ts)`)
+    /// so exact/stale replayed snapshots (including pre-`切回` snapshots) are always rejected
+    /// while unseen new progress (including same-second Antigravity turns) is accepted.
+    observed_sessions: HashMap<String, ObservedLiveProgress>,
+    /// Most-recently-followed live session (cleared on manual switch or pin mode so
+    /// delayed `DistillCompleted` events from prior/background sessions never hijack).
+    foreground_session: Option<ForegroundLiveSession>,
+}
+
+impl AutoFollowState {
+    /// Returns `true` when `snapshot` represents unseen live progress for its session
+    /// (new session, advanced `(cursor_offset, line_cursor)`, or strictly newer `event_ts`
+    /// covering truncation/rotation).
+    fn has_new_session_progress(
+        &self,
+        snapshot: &SessionSnapshot,
+        event_ts: Option<DateTime<Utc>>,
+    ) -> bool {
+        let Some(prev) = self.observed_sessions.get(&snapshot.log_path) else {
+            return true;
+        };
+        if snapshot.cursor_offset > prev.cursor_offset || snapshot.line_cursor > prev.line_cursor {
+            return true;
+        }
+        match (prev.event_ts, event_ts) {
+            (Some(p), Some(c)) => c > p,
+            (None, Some(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Evaluate whether a live `SessionSnapshot` passes both manual-switch gating and
+    /// chronological live-event ordering (accounting for whole-second Antigravity timestamps
+    /// and per-session progress watermarks).
+    fn should_accept_live_event(
+        &self,
+        snapshot: &SessionSnapshot,
+        event_ts: Option<DateTime<Utc>>,
+        is_whole_second: bool,
+    ) -> bool {
+        // 1. Always reject exact/stale replayed snapshots for an already-observed session.
+        let has_new_progress = self.has_new_session_progress(snapshot, event_ts);
+        if !has_new_progress {
+            return false;
+        }
+
+        // 2. Gate against explicit manual switches (`last_manual_switch_at`).
+        if let Some(manual_ts) = self.last_manual_switch_at {
+            let Some(curr) = event_ts else {
+                return false;
+            };
+            if is_whole_second {
+                // Reject whole-second timestamps strictly in an earlier second; allow unseen
+                // new progress within the exact same second (`curr <= manual_ts < curr + 1s`).
+                if curr + chrono::Duration::seconds(1) <= manual_ts {
+                    return false;
+                }
+            } else if curr <= manual_ts {
+                return false;
+            }
+        }
+
+        // 3. Enforce chronological ordering against prior live events since the last manual
+        //    switch (`last_live_event_at`): reject `curr < prev`, allow `curr == prev` when
+        //    genuine unseen progress occurred (different session or advanced cursor).
+        if let Some(prev_live) = self.last_live_event_at {
+            let Some(curr) = event_ts else {
+                return false;
+            };
+            if curr < prev_live {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn record_observed_session(
+        &mut self,
+        snapshot: &SessionSnapshot,
+        event_ts: Option<DateTime<Utc>>,
+    ) {
+        if !self.observed_sessions.contains_key(&snapshot.log_path)
+            && self.observed_sessions.len() >= MAX_OBSERVED_LIVE_SESSIONS
+        {
+            if let Some(oldest_key) = self
+                .observed_sessions
+                .iter()
+                .min_by_key(|(_, obs)| obs.event_ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.observed_sessions.remove(&oldest_key);
+            }
+        }
+        self.observed_sessions.insert(
+            snapshot.log_path.clone(),
+            ObservedLiveProgress {
+                cursor_offset: snapshot.cursor_offset,
+                line_cursor: snapshot.line_cursor,
+                event_ts,
+            },
+        );
+    }
+
+    /// Monotonically advance a session's observed live watermark (e.g. on manual
+    /// `rebind_session_topic`) so pre-rebind or ABA snapshots at or below the rebound
+    /// cursor/timestamp are always rejected.
+    fn advance_observed_session_watermark(
+        &mut self,
+        log_path: &str,
+        cursor_offset: u64,
+        line_cursor: u64,
+        event_ts: Option<DateTime<Utc>>,
+    ) {
+        if let Some(existing) = self.observed_sessions.get_mut(log_path) {
+            existing.cursor_offset = existing.cursor_offset.max(cursor_offset);
+            existing.line_cursor = existing.line_cursor.max(line_cursor);
+            existing.event_ts = match (existing.event_ts, event_ts) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            return;
+        }
+        if self.observed_sessions.len() >= MAX_OBSERVED_LIVE_SESSIONS {
+            if let Some(oldest_key) = self
+                .observed_sessions
+                .iter()
+                .min_by_key(|(_, obs)| obs.event_ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.observed_sessions.remove(&oldest_key);
+            }
+        }
+        self.observed_sessions.insert(
+            log_path.to_string(),
+            ObservedLiveProgress {
+                cursor_offset,
+                line_cursor,
+                event_ts,
+            },
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingSessionRebind {
+    /// Canonical path deduplication key (resolved off-thread before acquiring `self.watcher`)
+    /// so repeated pre-startup rebinds across symlink/raw aliases collapse to the latest binding.
+    dedup_key: String,
+    log_path: PathBuf,
+    workspace_id: String,
+    topic_id: String,
+}
+
+struct WatcherSlot {
+    watcher: Option<SessionWatcher>,
+    fallback_workspace_path: Option<PathBuf>,
+    pending_rebinds: Vec<PendingSessionRebind>,
+}
+
 /// Shared Tauri-managed application state coordinating SQLite storage, persisted settings,
 /// `SessionWatcher`, `ProxyServer`, and graceful lifecycle shutdown.
 pub struct AppState {
     store: Arc<Mutex<GraftStore>>,
     settings_update_lock: AsyncMutex<()>,
+    routing_lock: AsyncMutex<()>,
     settings: RwLock<AppSettings>,
     active_workspace_id: RwLock<Option<String>>,
-    last_workspace_sync_at: RwLock<Option<DateTime<Utc>>>,
+    auto_follow: RwLock<AutoFollowState>,
     in_flight_backfills: Arc<Mutex<HashSet<(String, String)>>>,
     in_flight_translations: Arc<Mutex<HashSet<(String, String)>>>,
     in_flight_bg_keys: BgFlightKeySet,
@@ -633,7 +911,7 @@ pub struct AppState {
     background_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     manual_translation_gate: Arc<Mutex<ManualTranslationGate>>,
     manual_translation_drained: Arc<Notify>,
-    watcher: AsyncMutex<Option<SessionWatcher>>,
+    watcher: Mutex<WatcherSlot>,
     proxy_handle: AsyncMutex<Option<ProxyHandle>>,
     proxy_telemetry: Arc<ProxyTelemetryState>,
     forwarder_tasks: AsyncMutex<Vec<JoinHandle<()>>>,
@@ -704,6 +982,11 @@ impl AppState {
             .as_deref()
             .and_then(|id| store.get_workspace(id).ok())
             .map(|ws| ws.root_path);
+        let initial_fallback_ws_path = initial_ws_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
 
         let sawtooth_cfg = resolve_initial_sawtooth_config(
             saved_sawtooth,
@@ -719,9 +1002,10 @@ impl AppState {
         Self {
             store: Arc::new(Mutex::new(store)),
             settings_update_lock: AsyncMutex::new(()),
+            routing_lock: AsyncMutex::new(()),
             settings: RwLock::new(settings),
             active_workspace_id: RwLock::new(active_workspace_id),
-            last_workspace_sync_at: RwLock::new(None),
+            auto_follow: RwLock::new(AutoFollowState::default()),
             in_flight_backfills: Arc::new(Mutex::new(HashSet::new())),
             in_flight_translations: Arc::new(Mutex::new(HashSet::new())),
             in_flight_bg_keys: Arc::new(Mutex::new(HashSet::new())),
@@ -735,7 +1019,11 @@ impl AppState {
                 active_count: 0,
             })),
             manual_translation_drained: Arc::new(Notify::new()),
-            watcher: AsyncMutex::new(None),
+            watcher: Mutex::new(WatcherSlot {
+                watcher: None,
+                fallback_workspace_path: initial_fallback_ws_path,
+                pending_rebinds: Vec::new(),
+            }),
             proxy_handle: AsyncMutex::new(None),
             proxy_telemetry,
             forwarder_tasks: AsyncMutex::new(Vec::new()),
@@ -801,9 +1089,111 @@ impl AppState {
         &self.proxy_telemetry
     }
 
+    /// Update the live `SessionWatcher`'s fallback workspace path cleanly without holding
+    /// locks across `.await`. Also records the desired path if the watcher has not finished
+    /// starting yet so startup installs it without a race window.
+    pub fn sync_watcher_fallback_workspace(&self, root_path: Option<PathBuf>) {
+        let normalized = root_path.filter(|p| !p.to_string_lossy().trim().is_empty());
+        let mut slot = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        slot.fallback_workspace_path = normalized.clone();
+        if let Some(ref watcher) = slot.watcher {
+            watcher.set_fallback_workspace_path(normalized);
+        }
+    }
+
+    /// Synchronize a session's sticky `(workspace_id, topic_id)` binding with the running
+    /// `SessionWatcher` without holding locks across `.await`. Queues the rebind deduplicated
+    /// by canonical path if called before `SessionWatcher` finishes starting.
+    pub fn rebind_watcher_session_binding(
+        &self,
+        log_path: &Path,
+        workspace_id: String,
+        topic_id: String,
+    ) {
+        // Resolve canonical dedup key BEFORE acquiring `self.watcher` so no disk I/O runs under lock.
+        let dedup_key = canonicalize_workspace_path(log_path)
+            .to_string_lossy()
+            .to_string();
+        self.rebind_watcher_session_binding_with_key(dedup_key, log_path, workspace_id, topic_id);
+    }
+
+    fn rebind_watcher_session_binding_with_key(
+        &self,
+        dedup_key: String,
+        log_path: &Path,
+        workspace_id: String,
+        topic_id: String,
+    ) {
+        let mut slot = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref watcher) = slot.watcher {
+            watcher.rebind_session_binding(log_path, workspace_id, topic_id);
+        } else {
+            // Collapse any prior raw/symlink/canonical aliases for the same session so
+            // pre-startup drain never replays an obsolete binding ahead of the latest one.
+            slot.pending_rebinds.retain(|e| e.dedup_key != dedup_key);
+            slot.pending_rebinds.push(PendingSessionRebind {
+                dedup_key,
+                log_path: log_path.to_path_buf(),
+                workspace_id,
+                topic_id,
+            });
+        }
+    }
+
+    /// Snapshot the currently desired watcher fallback workspace path from `WatcherSlot`.
+    pub(crate) fn current_watcher_fallback_workspace(&self) -> Option<PathBuf> {
+        self.watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fallback_workspace_path
+            .clone()
+    }
+
+    /// Install a started `SessionWatcher` into `AppState`, synchronizing the latest
+    /// distiller config, fallback workspace path, and any pending manual rebinds.
+    /// Reads `self.settings()` AFTER acquiring `self.watcher` (consistent with lock order
+    /// `watcher` -> `settings`; `update_settings_with_meta` drops `settings` before locking
+    /// `watcher`) to prevent a startup TOCTOU from applying a stale distiller config.
+    /// Returns `Err(watcher)` if shutdown already began so the caller can await
+    /// `watcher.shutdown().await` without holding any lock across `.await`.
+    pub(crate) fn install_watcher(&self, watcher: SessionWatcher) -> Result<(), SessionWatcher> {
+        let mut slot = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_quitting() {
+            return Err(watcher);
+        }
+        let distiller_cfg = self.settings().distiller;
+        watcher.update_distiller_config(distiller_cfg);
+        watcher.set_fallback_workspace_path(slot.fallback_workspace_path.clone());
+        for pending in slot.pending_rebinds.drain(..) {
+            watcher.rebind_session_binding(
+                &pending.log_path,
+                pending.workspace_id,
+                pending.topic_id,
+            );
+        }
+        slot.watcher = Some(watcher);
+        Ok(())
+    }
+
+    /// Stamp a manual workspace/topic selection so older or replayed watcher events and
+    /// delayed `DistillCompleted` callbacks cannot hijack the user's explicit selection,
+    /// without letting an earlier skewed future timestamp poison subsequent real-clock turns.
+    fn record_manual_routing_switch(&self) {
+        let now = Utc::now();
+        let mut af = self.auto_follow.write().unwrap_or_else(|e| e.into_inner());
+        af.last_manual_switch_at = Some(
+            af.last_manual_switch_at
+                .map_or(now, |prev| prev.max(now)),
+        );
+        af.last_live_event_at = None;
+        af.foreground_session = None;
+    }
+
     /// Explicitly switch the active workspace, persist it in `kv_settings` via
-    /// `spawn_blocking`, and sync `active_workspace_path` into `ProxyTelemetryState`.
+    /// `spawn_blocking`, and sync `active_workspace_path` into `ProxyTelemetryState`
+    /// and the live `SessionWatcher`.
     pub async fn set_active_workspace_async(&self, workspace_id: String) -> Result<Workspace, String> {
+        let _routing_guard = self.routing_lock.lock().await;
         let ws = self
             .with_store_blocking(move |store| {
                 let ws = store
@@ -818,6 +1208,239 @@ impl AppState {
 
         self.apply_active_workspace_memory(&ws);
         Ok(ws)
+    }
+
+    /// Explicitly switch the active topic for `workspace_id` and stamp manual-switch
+    /// monotonicity so pre-click live turns or delayed distill completions never revert it.
+    pub async fn set_active_topic_async(
+        &self,
+        workspace_id: String,
+        topic_id: String,
+    ) -> Result<Workspace, String> {
+        let _routing_guard = self.routing_lock.lock().await;
+        let ws = self
+            .with_store_blocking(move |store| {
+                store
+                    .set_active_topic(&workspace_id, &topic_id)
+                    .map_err(|e| e.to_string())
+            })
+            .await?;
+
+        self.record_manual_routing_switch();
+        Ok(ws)
+    }
+
+    /// Explicitly create and activate a new topic in `workspace_id`, stamping manual-switch
+    /// monotonicity so a concurrent stale watcher event cannot immediately bounce away.
+    pub async fn create_topic_async(
+        &self,
+        workspace_id: String,
+        title: String,
+        summary: Option<String>,
+    ) -> Result<Topic, String> {
+        let _routing_guard = self.routing_lock.lock().await;
+        let topic = self
+            .with_store_blocking(move |store| {
+                store
+                    .create_topic(&workspace_id, &title, summary.as_deref().unwrap_or(""), true)
+                    .map_err(|e| e.to_string())
+            })
+            .await?;
+
+        self.record_manual_routing_switch();
+        Ok(topic)
+    }
+
+    /// Manually rebind a tracked session (`log_path`) to another non-archived topic in
+    /// `workspace_id`, persist sticky pin metadata across restarts, and immediately sync
+    /// the live `SessionWatcher`.
+    pub async fn rebind_session_topic_async(
+        &self,
+        log_path: String,
+        workspace_id: String,
+        topic_id: String,
+    ) -> Result<(Session, Option<i64>), String> {
+        let clean_log_path = validate_explicit_log_path(&log_path)?;
+        let clean_workspace_id = normalize_optional_id_arg("workspace_id", Some(workspace_id))?
+            .ok_or_else(|| "workspace_id cannot be empty".to_string())?;
+        let clean_topic_id = normalize_optional_id_arg("topic_id", Some(topic_id))?
+            .ok_or_else(|| "topic_id cannot be empty".to_string())?;
+
+        let _routing_guard = self.routing_lock.lock().await;
+        let bloat_threshold = self.settings().bloat_threshold;
+        let log_for_db = clean_log_path.clone();
+        let ws_for_db = clean_workspace_id.clone();
+        let tid_for_db = clean_topic_id.clone();
+
+        let (updated, topic_revision, canonical_dedup_key) = self
+            .with_store_blocking(move |store| {
+                // Capture prior workspace before rebinding so cross-workspace rebinds
+                // cleanly sync `sessions.cwd` and downgrade stale `BriefHeader` provenance.
+                let prev_workspace_id = lookup_session_by_path_flexible(store, &log_for_db)
+                    .and_then(|s| s.workspace_id);
+
+                let mut updated = store
+                    .rebind_session_topic(&log_for_db, &ws_for_db, &tid_for_db)
+                    .map_err(|e| e.to_string())?;
+                let target_ws = store.get_workspace(&ws_for_db).map_err(|e| e.to_string())?;
+
+                let ws_changed = prev_workspace_id.as_deref() != Some(ws_for_db.as_str());
+                let cwd_resolves_to_target = updated
+                    .cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .and_then(|c| store.find_workspace_for_path(c).ok().flatten())
+                    .is_some_and(|w| w.id == target_ws.id);
+
+                if ws_changed || !cwd_resolves_to_target {
+                    updated = store
+                        .upsert_session(UpsertSessionInput {
+                            workspace_id: Some(ws_for_db.clone()),
+                            topic_id: Some(tid_for_db.clone()),
+                            tool: updated.tool,
+                            external_session_id: updated.external_session_id.clone(),
+                            log_path: updated.log_path.clone(),
+                            cwd: Some(target_ws.root_path.clone()),
+                            input_tokens: updated.input_tokens,
+                            output_tokens: updated.output_tokens,
+                            cached_tokens: updated.cached_tokens,
+                            total_tokens: updated.total_tokens,
+                            byte_offset: updated.byte_offset,
+                            line_cursor: updated.line_cursor,
+                            epoch: updated.epoch,
+                            is_active: updated.is_active,
+                            last_event_at: Some(updated.last_event_at.clone()),
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+
+                // Persist sticky manual-override flags in sidecar metadata so an app restart
+                // before the session's next turn preserves the manual rebind (and downgrades
+                // stale `BriefHeader` provenance on cross-workspace rebinds to match watcher).
+                let updated_meta = if let Ok(Some(mut meta)) = load_session_meta(store, &updated.id)
+                {
+                    meta.topic_routed = true;
+                    meta.manual_workspace_pinned = true;
+                    if ws_changed
+                        || !cwd_resolves_to_target
+                        || meta
+                            .cwd_provenance
+                            .is_none_or(|p| p <= CwdProvenance::Mapped)
+                    {
+                        meta.cwd_provenance = Some(CwdProvenance::Mapped);
+                    }
+                    meta
+                } else {
+                    let source = AgentSource::from_tool_kind(updated.tool)
+                        .unwrap_or(AgentSource::Antigravity);
+                    let context_limit = infer_context_limit(source, None);
+                    let input_tokens = updated.input_tokens.max(0) as u64;
+                    let cached_tokens = updated.cached_tokens.max(0) as u64;
+                    let usage_ratio = if context_limit > 0 {
+                        input_tokens as f64 / context_limit as f64
+                    } else {
+                        0.0
+                    };
+                    PersistedSessionMeta {
+                        context_limit,
+                        context_limit_explicit: false,
+                        status: compute_session_status(
+                            input_tokens,
+                            context_limit,
+                            bloat_threshold,
+                        ),
+                        usage_ratio,
+                        model: None,
+                        uncached_input_tokens: input_tokens.saturating_sub(cached_tokens),
+                        cwd_provenance: Some(CwdProvenance::Mapped),
+                        topic_routed: true,
+                        manual_workspace_pinned: true,
+                    }
+                };
+                if let Err(err) = save_session_meta(store, &updated.id, &updated_meta) {
+                    warn!(
+                        session_id = %updated.id,
+                        error = %err,
+                        "failed to persist manual rebind sidecar metadata"
+                    );
+                }
+
+                let rev = store.get_topic(&tid_for_db).ok().map(|t| t.revision);
+                let canon_key = canonicalize_workspace_path(&updated.log_path)
+                    .to_string_lossy()
+                    .to_string();
+                Ok((updated, rev, canon_key))
+            })
+            .await?;
+
+        // Sync watcher using the off-thread canonical dedup key so pre-startup symlink/raw
+        // aliases collapse to a single entry (zero disk I/O under `self.watcher` mutex).
+        {
+            let mut slot = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref watcher) = slot.watcher {
+                watcher.rebind_session_binding(
+                    Path::new(&updated.log_path),
+                    clean_workspace_id.clone(),
+                    clean_topic_id.clone(),
+                );
+                if clean_log_path != updated.log_path {
+                    watcher.rebind_session_binding(
+                        Path::new(&clean_log_path),
+                        clean_workspace_id.clone(),
+                        clean_topic_id.clone(),
+                    );
+                }
+            } else {
+                slot.pending_rebinds
+                    .retain(|e| e.dedup_key != canonical_dedup_key);
+                slot.pending_rebinds.push(PendingSessionRebind {
+                    dedup_key: canonical_dedup_key,
+                    log_path: PathBuf::from(&updated.log_path),
+                    workspace_id: clean_workspace_id.clone(),
+                    topic_id: clean_topic_id.clone(),
+                });
+            }
+        }
+
+        // Advance per-session watermark monotonically (preventing stale pre-rebind / ABA
+        // snapshots from hijacking) and keep foreground session tracker consistent.
+        let active_ws = self.active_workspace_id();
+        let rebound_offset = u64::try_from(updated.byte_offset).unwrap_or(0);
+        let rebound_line = u64::try_from(updated.line_cursor).unwrap_or(0);
+        let rebound_ts = parse_rfc3339_utc(&updated.last_event_at);
+        {
+            let mut af = self.auto_follow.write().unwrap_or_else(|e| e.into_inner());
+            af.advance_observed_session_watermark(
+                &updated.log_path,
+                rebound_offset,
+                rebound_line,
+                rebound_ts,
+            );
+            if clean_log_path != updated.log_path {
+                af.advance_observed_session_watermark(
+                    &clean_log_path,
+                    rebound_offset,
+                    rebound_line,
+                    rebound_ts,
+                );
+            }
+            if let Some(ref mut fg) = af.foreground_session {
+                let matches = fg.raw_log_path == updated.log_path
+                    || fg.raw_log_path == clean_log_path
+                    || fg.session_id == updated.id;
+                if matches {
+                    if active_ws.as_deref() == Some(clean_workspace_id.as_str()) {
+                        fg.workspace_id = clean_workspace_id;
+                        fg.topic_id = Some(clean_topic_id);
+                    } else {
+                        af.foreground_session = None;
+                    }
+                }
+            }
+        }
+
+        Ok((updated, topic_revision))
     }
 
     /// Synchronous helper for unit tests.
@@ -844,101 +1467,465 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner());
             *active = Some(ws.id.clone());
         }
-        {
-            let mut ts = self
-                .last_workspace_sync_at
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            *ts = Some(Utc::now());
-        }
+        self.record_manual_routing_switch();
         self.sync_proxy_workspace_path(Some(ws.root_path.clone()));
+        self.sync_watcher_fallback_workspace(Some(PathBuf::from(&ws.root_path)));
     }
 
-    /// Async-safe watcher sync: resolves workspace root path & persists default active
-    /// workspace via `spawn_blocking` without ever blocking Tokio worker threads.
-    /// Compares parsed `DateTime<Utc>` chronologically so mixed RFC 3339 formats (`Z`,
-    /// `.100Z`, `.500000Z`, `+08:00`) stay strictly monotonic.
-    pub async fn sync_active_workspace_from_watcher_async(&self, snapshot: &SessionSnapshot) {
+    /// Async-safe live auto-follow & bootstrap handler for `WatcherEvent::SessionUpdated`:
+    ///
+    /// - **Bootstrap (`active_workspace_id == None`)**: initializes from the first available
+    ///   valid snapshot (setting active workspace + proxy/watcher fallback path).
+    /// - **Startup catch-up (`is_live_event == false`)** when an active workspace is already
+    ///   selected: never hijacks the user's selected workspace or topic.
+    /// - **Pin mode (`auto_follow_active_session == false`)**: never auto-switches workspace
+    ///   or topic once an active workspace is selected.
+    /// - **Live auto-follow (`auto_follow_active_session == true && is_live_event == true`)**:
+    ///   enforces strict chronological monotonicity against `AutoFollowState::last_sync_at`
+    ///   (stamped on manual workspace/topic switches and prior auto-follow events), validates
+    ///   workspace & non-archived topic ownership in `GraftStore`, switches active workspace
+    ///   and/or active topic when changed, syncs `ProxyTelemetryState` + watcher fallback
+    ///   workspace, tracks the foreground live session for `DistillCompleted`, and returns a
+    ///   structured `GraphUpdatedEvent` (`reason: "auto_follow_session"`) when switched.
+    pub async fn sync_active_workspace_from_watcher_async(
+        &self,
+        snapshot: &SessionSnapshot,
+    ) -> Option<GraphUpdatedEvent> {
+        let _routing_guard = self.routing_lock.lock().await;
+
+        let auto_follow = self.settings().auto_follow_active_session;
+        let current_ws_id = self.active_workspace_id();
         let event_ts = parse_rfc3339_utc(&snapshot.last_event_at);
-        let should_sync = {
-            let last_ts = self
-                .last_workspace_sync_at
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            match (*last_ts, event_ts) {
-                (None, _) => true,
-                (Some(prev), Some(curr)) => curr >= prev,
-                (Some(_), None) => false,
-            }
-        };
+        let is_whole_second = is_whole_second_rfc3339(&snapshot.last_event_at);
 
-        if !should_sync {
-            return;
-        }
+        // 1. Bootstrap path when no active workspace is selected yet.
+        if current_ws_id.is_none() {
+            let target_ws_id = snapshot.workspace_id.clone()?;
+            let target_tid = snapshot.topic_id.clone();
+            let log_path_for_db = snapshot.log_path.clone();
+            let prefer_snapshot_topic = snapshot.is_live_event && auto_follow;
 
-        let ws_id_opt = snapshot.workspace_id.clone();
-        let fallback_cwd = snapshot.cwd.clone();
-        let resolved_ws_path = if let Some(ws_id) = ws_id_opt.clone() {
-            self.with_store_blocking(move |store| {
-                store
-                    .get_workspace(&ws_id)
-                    .map(|ws| ws.root_path)
-                    .map_err(|e| e.to_string())
-            })
-            .await
-            .ok()
-            .or(fallback_cwd)
-        } else {
-            fallback_cwd
-        };
-
-        // Re-check chronological monotonicity after `.await` so a concurrent explicit user switch wins.
-        if let Some(ws_path) = resolved_ws_path {
-            let still_fresh = {
-                let mut ts = self
-                    .last_workspace_sync_at
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                let ok = match (*ts, event_ts) {
-                    (None, _) => true,
-                    (Some(prev), Some(curr)) => curr >= prev,
-                    (Some(_), None) => false,
-                };
-                if ok {
-                    if let Some(curr) = event_ts {
-                        *ts = Some(curr);
+            let bootstrap_res = self
+                .with_store_blocking(move |store| {
+                    // Reject stale pre-rebind / pre-distill-route snapshots whose binding
+                    // disagrees with SQLite's current `sessions` row.
+                    if snapshot_binding_is_stale_in_db(
+                        store,
+                        &log_path_for_db,
+                        &target_ws_id,
+                        target_tid.as_deref(),
+                    ) {
+                        return Ok(None);
                     }
-                }
-                ok
-            };
-            if still_fresh {
-                self.sync_proxy_workspace_path(Some(ws_path));
-            }
-        }
 
-        if let Some(ws_id) = ws_id_opt {
-            let claimed_default = {
+                    let ws = match store.get_workspace(&target_ws_id) {
+                        Ok(w) => w,
+                        Err(_) => return Ok(None),
+                    };
+
+                    let validated_topic = target_tid
+                        .as_deref()
+                        .and_then(|tid| store.get_topic(tid).ok())
+                        .filter(|t| {
+                            t.workspace_id == ws.id && t.status != TopicStatus::Archived
+                        });
+
+                    let existing_active_topic = ws
+                        .active_topic_id
+                        .as_deref()
+                        .and_then(|tid| store.get_topic(tid).ok())
+                        .filter(|t| {
+                            t.workspace_id == ws.id && t.status != TopicStatus::Archived
+                        });
+
+                    let mut final_topic = existing_active_topic;
+                    if let Some(ref candidate) = validated_topic {
+                        let should_set_topic = final_topic.is_none()
+                            || (prefer_snapshot_topic
+                                && final_topic
+                                    .as_ref()
+                                    .is_none_or(|cur| cur.id != candidate.id));
+                        if should_set_topic {
+                            store
+                                .set_active_topic(&ws.id, &candidate.id)
+                                .map_err(|e| e.to_string())?;
+                            final_topic = Some(candidate.clone());
+                        }
+                    }
+
+                    store
+                        .set_setting(KV_ACTIVE_WORKSPACE_KEY, &ws.id)
+                        .map_err(|e| e.to_string())?;
+
+                    Ok(Some((ws, final_topic)))
+                })
+                .await
+                .ok()
+                .flatten();
+
+            let (ws, final_topic) = bootstrap_res?;
+            {
                 let mut active = self
                     .active_workspace_id
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                if active.is_none() {
-                    *active = Some(ws_id.clone());
-                    true
-                } else {
-                    false
+                *active = Some(ws.id.clone());
+            }
+            self.sync_proxy_workspace_path(Some(ws.root_path.clone()));
+            self.sync_watcher_fallback_workspace(Some(PathBuf::from(&ws.root_path)));
+
+            let final_tid = final_topic.as_ref().map(|t| t.id.clone());
+            let final_title = final_topic.as_ref().map(|t| t.title.clone());
+            let final_rev = final_topic.as_ref().map(|t| t.revision);
+
+            if snapshot.is_live_event && auto_follow {
+                let mut af = self.auto_follow.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(curr) = event_ts {
+                    af.last_live_event_at =
+                        Some(af.last_live_event_at.map_or(curr, |prev| prev.max(curr)));
                 }
-            };
-            if claimed_default {
-                let _ = self
-                    .with_store_blocking(move |store| {
+                af.record_observed_session(snapshot, event_ts);
+                af.foreground_session = Some(ForegroundLiveSession {
+                    raw_log_path: snapshot.log_path.clone(),
+                    session_id: snapshot.session_id.clone(),
+                    workspace_id: ws.id.clone(),
+                    topic_id: final_tid.clone(),
+                });
+                return Some(GraphUpdatedEvent {
+                    workspace_id: Some(ws.id),
+                    topic_id: final_tid,
+                    revision: final_rev,
+                    reason: "auto_follow_session".to_string(),
+                    previous_workspace_id: None,
+                    previous_topic_id: None,
+                    workspace_name: Some(ws.name),
+                    topic_title: final_title,
+                    source_tool: Some(snapshot.tool),
+                    session_id: Some(snapshot.session_id.clone()),
+                    log_path: Some(snapshot.log_path.clone()),
+                });
+            }
+
+            return Some(GraphUpdatedEvent::basic(
+                Some(ws.id),
+                final_tid,
+                final_rev,
+                "workspace_bootstrapped",
+            ));
+        }
+
+        // 2. When an active workspace is already selected:
+        //    - Startup catch-up (`!snapshot.is_live_event`) NEVER hijacks.
+        //    - Pin mode (`!auto_follow`) NEVER auto-switches.
+        if !auto_follow || !snapshot.is_live_event {
+            return None;
+        }
+
+        // 3. Enforce manual-switch gating, per-session replay deduplication, and
+        //    chronological live-event ordering (accounting for whole-second Antigravity
+        //    timestamps and rapid same-second turns / provenance upgrades).
+        let should_accept = {
+            let af = self.auto_follow.read().unwrap_or_else(|e| e.into_inner());
+            af.should_accept_live_event(snapshot, event_ts, is_whole_second)
+        };
+        if !should_accept {
+            return None;
+        }
+
+        let target_ws_id = snapshot.workspace_id.clone()?;
+        let target_tid = snapshot.topic_id.clone();
+        let log_path_for_db = snapshot.log_path.clone();
+        let prev_ws_id = current_ws_id?;
+
+        struct AutoFollowDbResult {
+            target_ws: Workspace,
+            previous_workspace_id: Option<String>,
+            previous_topic_id: Option<String>,
+            switched: bool,
+            final_topic: Option<Topic>,
+        }
+
+        let db_res = self
+            .with_store_blocking(move |store| {
+                // Reject stale pre-rebind / pre-distill-route snapshots whose binding
+                // disagrees with SQLite's current `sessions` row (while still permitting
+                // synthetic snapshots with no persisted DB row).
+                if snapshot_binding_is_stale_in_db(
+                    store,
+                    &log_path_for_db,
+                    &target_ws_id,
+                    target_tid.as_deref(),
+                ) {
+                    return Ok(None);
+                }
+
+                let target_ws = match store.get_workspace(&target_ws_id) {
+                    Ok(ws) => ws,
+                    Err(_) => return Ok(None),
+                };
+
+                // Record `(previous_workspace_id, previous_topic_id)` BEFORE any DB mutation.
+                let previous_topic_id = if prev_ws_id == target_ws.id {
+                    target_ws.active_topic_id.clone()
+                } else {
+                    store
+                        .get_workspace(&prev_ws_id)
+                        .ok()
+                        .and_then(|w| w.active_topic_id)
+                };
+
+                // Validate target topic exists, belongs to target workspace, and is NOT archived.
+                let validated_topic = target_tid
+                    .as_deref()
+                    .and_then(|tid| store.get_topic(tid).ok())
+                    .filter(|t| {
+                        t.workspace_id == target_ws.id && t.status != TopicStatus::Archived
+                    });
+
+                let ws_changed = prev_ws_id != target_ws.id;
+                let topic_needs_switch = validated_topic
+                    .as_ref()
+                    .is_some_and(|t| target_ws.active_topic_id.as_deref() != Some(t.id.as_str()));
+
+                if ws_changed {
+                    store
+                        .set_setting(KV_ACTIVE_WORKSPACE_KEY, &target_ws.id)
+                        .map_err(|e| e.to_string())?;
+                }
+                if topic_needs_switch {
+                    if let Some(ref t) = validated_topic {
                         store
-                            .set_setting(KV_ACTIVE_WORKSPACE_KEY, &ws_id)
-                            .map_err(|e| e.to_string())
-                    })
-                    .await;
+                            .set_active_topic(&target_ws.id, &t.id)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+
+                let final_topic = if let Some(t) = validated_topic {
+                    Some(t)
+                } else {
+                    target_ws
+                        .active_topic_id
+                        .as_deref()
+                        .and_then(|tid| store.get_topic(tid).ok())
+                        .filter(|t| {
+                            t.workspace_id == target_ws.id && t.status != TopicStatus::Archived
+                        })
+                };
+
+                Ok(Some(AutoFollowDbResult {
+                    target_ws,
+                    previous_workspace_id: Some(prev_ws_id),
+                    previous_topic_id,
+                    switched: ws_changed || topic_needs_switch,
+                    final_topic,
+                }))
+            })
+            .await
+            .ok()
+            .flatten()?;
+
+        {
+            let mut active = self
+                .active_workspace_id
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *active = Some(db_res.target_ws.id.clone());
+        }
+        self.sync_proxy_workspace_path(Some(db_res.target_ws.root_path.clone()));
+        self.sync_watcher_fallback_workspace(Some(PathBuf::from(&db_res.target_ws.root_path)));
+
+        let final_topic_id = db_res.final_topic.as_ref().map(|t| t.id.clone());
+        let final_topic_title = db_res.final_topic.as_ref().map(|t| t.title.clone());
+        let final_topic_rev = db_res.final_topic.as_ref().map(|t| t.revision);
+
+        {
+            let mut af = self.auto_follow.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(curr) = event_ts {
+                af.last_live_event_at =
+                    Some(af.last_live_event_at.map_or(curr, |prev| prev.max(curr)));
+            }
+            af.record_observed_session(snapshot, event_ts);
+            af.foreground_session = Some(ForegroundLiveSession {
+                raw_log_path: snapshot.log_path.clone(),
+                session_id: snapshot.session_id.clone(),
+                workspace_id: db_res.target_ws.id.clone(),
+                topic_id: final_topic_id.clone(),
+            });
+        }
+
+        if db_res.switched {
+            Some(GraphUpdatedEvent {
+                workspace_id: Some(db_res.target_ws.id),
+                topic_id: final_topic_id,
+                revision: final_topic_rev,
+                reason: "auto_follow_session".to_string(),
+                previous_workspace_id: db_res.previous_workspace_id,
+                previous_topic_id: db_res.previous_topic_id,
+                workspace_name: Some(db_res.target_ws.name),
+                topic_title: final_topic_title,
+                source_tool: Some(snapshot.tool),
+                session_id: Some(snapshot.session_id.clone()),
+                log_path: Some(snapshot.log_path.clone()),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Handle `WatcherEvent::DistillCompleted` topic-routing follow:
+    ///
+    /// When `auto_follow_active_session == true` AND this completion belongs to the current
+    /// foreground live session (not an unrelated background session and not superseded by a
+    /// manual workspace/topic switch), automatically switches `active_topic_id` if the
+    /// distiller's `topic_route` created/reused a different valid non-archived topic, returning
+    /// a structured `GraphUpdatedEvent` (`reason: "auto_follow_session"` when switched, or
+    /// `"distill_completed"` otherwise).
+    pub async fn handle_distill_completed_auto_follow_async(
+        &self,
+        ev: &DistillCompletedEvent,
+    ) -> GraphUpdatedEvent {
+        let _routing_guard = self.routing_lock.lock().await;
+
+        let auto_follow = self.settings().auto_follow_active_session;
+        let active_ws_id = self.active_workspace_id();
+        let fg_snapshot = {
+            let af = self.auto_follow.read().unwrap_or_else(|e| e.into_inner());
+            af.foreground_session.clone()
+        };
+
+        let ws_id_for_db = ev.workspace_id.clone();
+        let tid_for_db = ev.topic_id.clone();
+        let log_path_for_db = ev.log_path.clone();
+        let source_tool = ToolKind::from(ev.source);
+
+        // Candidate is foreground-eligible only when pin mode is off, active workspace matches,
+        // and we have a non-overridden foreground live session in this workspace.
+        let fg_candidate = if auto_follow
+            && active_ws_id.as_deref() == Some(ev.workspace_id.as_str())
+        {
+            fg_snapshot.filter(|fg| fg.workspace_id == ev.workspace_id)
+        } else {
+            None
+        };
+
+        let outcome = self
+            .with_store_blocking(move |store| {
+                let target_topic = store.get_topic(&tid_for_db).ok();
+                let topic_rev = target_topic.as_ref().map(|t| t.revision);
+
+                let Some(fg) = fg_candidate else {
+                    return Ok((
+                        false,
+                        GraphUpdatedEvent::basic(
+                            Some(ws_id_for_db),
+                            Some(tid_for_db),
+                            topic_rev,
+                            "distill_completed",
+                        ),
+                    ));
+                };
+
+                // Match foreground session path (fast exact compare, then canonical compare off-thread).
+                let path_matches = fg.raw_log_path == log_path_for_db
+                    || canonicalize_workspace_path(&fg.raw_log_path)
+                        == canonicalize_workspace_path(&log_path_for_db);
+                if !path_matches {
+                    return Ok((
+                        false,
+                        GraphUpdatedEvent::basic(
+                            Some(ws_id_for_db),
+                            Some(tid_for_db),
+                            topic_rev,
+                            "distill_completed",
+                        ),
+                    ));
+                }
+
+                // If the session row exists in SQLite, ensure it was not manually rebound away
+                // from `(ws_id_for_db, tid_for_db)` while distillation was finishing.
+                let db_session = lookup_session_by_path_flexible(store, &log_path_for_db);
+                if let Some(ref sess) = db_session {
+                    if sess.workspace_id.as_deref() != Some(ws_id_for_db.as_str())
+                        || sess.topic_id.as_deref() != Some(tid_for_db.as_str())
+                    {
+                        return Ok((
+                            false,
+                            GraphUpdatedEvent::basic(
+                                Some(ws_id_for_db),
+                                Some(tid_for_db),
+                                topic_rev,
+                                "distill_completed",
+                            ),
+                        ));
+                    }
+                }
+
+                let valid_topic = target_topic.filter(|t| {
+                    t.workspace_id == ws_id_for_db && t.status != TopicStatus::Archived
+                });
+                let ws = store.get_workspace(&ws_id_for_db).ok();
+
+                if let (Some(topic), Some(ws)) = (valid_topic, ws) {
+                    if ws.active_topic_id.as_deref() != Some(topic.id.as_str()) {
+                        let prev_topic_id = ws.active_topic_id.clone();
+                        store
+                            .set_active_topic(&ws.id, &topic.id)
+                            .map_err(|e| e.to_string())?;
+                        let session_id = db_session
+                            .map(|s| s.id)
+                            .unwrap_or_else(|| fg.session_id.clone());
+                        return Ok((
+                            true,
+                            GraphUpdatedEvent {
+                                workspace_id: Some(ws.id.clone()),
+                                topic_id: Some(topic.id),
+                                revision: Some(topic.revision),
+                                reason: "auto_follow_session".to_string(),
+                                previous_workspace_id: Some(ws.id),
+                                previous_topic_id: prev_topic_id,
+                                workspace_name: Some(ws.name),
+                                topic_title: Some(topic.title),
+                                source_tool: Some(source_tool),
+                                session_id: Some(session_id),
+                                log_path: Some(log_path_for_db),
+                            },
+                        ));
+                    }
+                }
+
+                Ok((
+                    false,
+                    GraphUpdatedEvent::basic(
+                        Some(ws_id_for_db),
+                        Some(tid_for_db),
+                        topic_rev,
+                        "distill_completed",
+                    ),
+                ))
+            })
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    false,
+                    GraphUpdatedEvent::basic(
+                        Some(ev.workspace_id.clone()),
+                        Some(ev.topic_id.clone()),
+                        None,
+                        "distill_completed",
+                    ),
+                )
+            });
+
+        let (switched, event) = outcome;
+        if switched {
+            let mut af = self.auto_follow.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut fg) = af.foreground_session {
+                if fg.workspace_id == ev.workspace_id {
+                    fg.topic_id = Some(ev.topic_id.clone());
+                }
             }
         }
+        event
     }
 
     fn sync_proxy_workspace_path(&self, root_path: Option<String>) {
@@ -1002,36 +1989,26 @@ impl AppState {
         let cli_fut = tokio::task::spawn_blocking(detect_local_cli_distillers);
         let (db_res, cli_res) = tokio::join!(db_fut, cli_fut);
 
-        let (
-            display_language,
-            (
-                workspaces,
-                active_workspace_id,
-                topics,
-                active_topic_id,
-                graph,
-                global_redlines,
-                sessions,
-                translations,
-            ),
-        ) = db_res.map_err(|e| format!("database worker join error: {e}"))??;
+        let (display_language, snap) =
+            db_res.map_err(|e| format!("database worker join error: {e}"))??;
         let cli_distillers = cli_res.unwrap_or_default();
 
         Ok(DashboardState {
-            workspaces,
-            active_workspace_id,
-            topics,
-            active_topic_id,
-            graph,
-            global_redlines,
-            sessions,
+            workspaces: snap.workspaces,
+            active_workspace_id: snap.active_workspace_id,
+            topics: snap.topics,
+            active_topic_id: snap.active_topic_id,
+            graph: snap.graph,
+            global_redlines: snap.global_redlines,
+            sessions: snap.sessions,
+            active_session_views: snap.active_session_views,
             proxy_telemetry,
             sawtooth_config,
             settings: redacted_settings,
             accessibility_granted,
             cli_distillers,
             display_language,
-            translations,
+            translations: snap.translations,
         })
     }
 
@@ -1895,18 +2872,25 @@ impl AppState {
         })
         .await?;
 
-        if settings_changed {
-            let mut guard = self.settings.write().unwrap_or_else(|e| e.into_inner());
-            *guard = cur_settings;
-        }
+        // Serialize settings & `ProxyTelemetryState` commit under `routing_lock` (order:
+        // `settings_update_lock` -> `routing_lock` -> leaf locks; zero `.await` while held)
+        // so concurrent `sync_proxy_workspace_path` calls never race RMW updates.
+        {
+            let _routing_guard = self.routing_lock.lock().await;
+            if settings_changed {
+                let mut guard = self.settings.write().unwrap_or_else(|e| e.into_inner());
+                *guard = cur_settings;
+            }
 
-        // Refresh live `active_workspace_path` right before publishing so any concurrent
-        // workspace switch or watcher sync that landed during `.await` is preserved.
-        if !caller_supplied_workspace {
-            sanitized.active_workspace_path = self.proxy_telemetry.config().active_workspace_path;
-        }
+            // Refresh live `active_workspace_path` right before publishing so any concurrent
+            // workspace switch or watcher sync that landed during `.await` is preserved.
+            if !caller_supplied_workspace {
+                sanitized.active_workspace_path =
+                    self.proxy_telemetry.config().active_workspace_path;
+            }
 
-        self.proxy_telemetry.update_config(sanitized.clone());
+            self.proxy_telemetry.update_config(sanitized.clone());
+        }
         Ok((sanitized, settings_changed))
     }
 
@@ -2136,26 +3120,36 @@ impl AppState {
             return Err(db_err);
         }
 
-        // Keep `proxy_guard` held while updating `self.settings` and `self.proxy_telemetry`
-        // so any concurrent `start_proxy()` parked on `proxy_handle` ALWAYS observes the new
-        // `proxy_port` and `SawtoothConfig` instead of binding a stale port.
-        if port_changed && !was_running {
-            self.proxy_telemetry
-                .set_running(false, Some(next_bind.to_string()));
-        }
-
+        // Keep `proxy_guard` and `routing_lock` held while committing `self.settings`,
+        // `self.proxy_telemetry`, and `af.foreground_session = None` (lock order:
+        // `settings_update_lock` -> `proxy_handle` -> `routing_lock` -> leaf locks; zero
+        // `.await` while holding `routing_lock`) so neither Pin Mode nor `SawtoothConfig`
+        // can race with concurrent workspace switches or watcher auto-follow.
         {
-            let mut guard = self.settings.write().unwrap_or_else(|e| e.into_inner());
-            *guard = clean.clone();
-        }
+            let _routing_guard = self.routing_lock.lock().await;
+            if port_changed && !was_running {
+                self.proxy_telemetry
+                    .set_running(false, Some(next_bind.to_string()));
+            }
 
-        if sawtooth_changed {
-            // Refresh live `active_workspace_path` so concurrent workspace switches/watcher
-            // syncs that ran during `.await` are never reverted.
-            let mut latest_sawtooth = next_sawtooth;
-            latest_sawtooth.active_workspace_path =
-                self.proxy_telemetry.config().active_workspace_path;
-            self.proxy_telemetry.update_config(latest_sawtooth);
+            {
+                let mut guard = self.settings.write().unwrap_or_else(|e| e.into_inner());
+                *guard = clean.clone();
+            }
+
+            if prev.auto_follow_active_session && !clean.auto_follow_active_session {
+                let mut af = self.auto_follow.write().unwrap_or_else(|e| e.into_inner());
+                af.foreground_session = None;
+            }
+
+            if sawtooth_changed {
+                // Refresh live `active_workspace_path` so concurrent workspace switches/watcher
+                // syncs that ran during `.await` are never reverted.
+                let mut latest_sawtooth = next_sawtooth;
+                latest_sawtooth.active_workspace_path =
+                    self.proxy_telemetry.config().active_workspace_path;
+                self.proxy_telemetry.update_config(latest_sawtooth);
+            }
         }
 
         drop(proxy_guard);
@@ -2165,6 +3159,7 @@ impl AppState {
             proxy_port = clean.proxy_port,
             proxy_auto_start = clean.proxy_auto_start,
             auto_send_enter = clean.auto_send_enter,
+            auto_follow_active_session = clean.auto_follow_active_session,
             bloat_threshold = clean.bloat_threshold,
             display_language = clean.display_language.as_deref(),
             distiller_enabled = clean.distiller.enabled,
@@ -2176,8 +3171,8 @@ impl AppState {
 
         // Live-update SessionWatcher distiller configuration without restarting the watcher.
         {
-            let watcher_guard = self.watcher.lock().await;
-            if let Some(ref watcher) = *watcher_guard {
+            let slot = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref watcher) = slot.watcher {
                 watcher.update_distiller_config(clean.distiller.clone());
             }
         }
@@ -2197,13 +3192,13 @@ impl AppState {
         revision: Option<i64>,
         reason: &str,
     ) {
-        let payload = GraphUpdatedEvent {
-            workspace_id,
-            topic_id,
-            revision,
-            reason: reason.to_string(),
-        };
-        if let Err(err) = app.emit(EVENT_GRAPH_UPDATED, &payload) {
+        let payload = GraphUpdatedEvent::basic(workspace_id, topic_id, revision, reason);
+        self.emit_graph_updated_event(app, &payload);
+    }
+
+    /// Emit a rich `GraphUpdatedEvent` payload over `graft://graph-updated`.
+    pub fn emit_graph_updated_event(&self, app: &AppHandle, payload: &GraphUpdatedEvent) {
+        if let Err(err) = app.emit(EVENT_GRAPH_UPDATED, payload) {
             warn!(error = %err, "failed to emit graft://graph-updated");
         }
     }
@@ -2266,7 +3261,11 @@ impl AppState {
             tasks.drain(..).collect()
         };
 
-        let watcher = { self.watcher.lock().await.take() };
+        let watcher = {
+            let mut slot = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            slot.pending_rebinds.clear();
+            slot.watcher.take()
+        };
         let proxy = { self.proxy_handle.lock().await.take() };
 
         let teardown = async {
@@ -2345,19 +3344,10 @@ pub fn start_background_services(app: AppHandle) {
 
         // 2. Auto-start SessionWatcher inside `spawn_blocking` (offloading directory scans &
         // notify registration from Tokio async workers) and attach event forwarder.
-        let fallback_ws_path = if let Some(ws_id) = state.active_workspace_id() {
-            state
-                .with_store_blocking(move |store| {
-                    store
-                        .get_workspace(&ws_id)
-                        .map(|ws| PathBuf::from(ws.root_path))
-                        .map_err(|e| e.to_string())
-                })
-                .await
-                .ok()
-        } else {
-            None
-        };
+        // Read the current fallback workspace directly from `WatcherSlot` (already initialized
+        // in `AppState::from_store_with_detectors` and kept current by any concurrent manual
+        // switches; `install_watcher` re-applies the latest value atomically under lock).
+        let fallback_ws_path = state.current_watcher_fallback_workspace();
 
         let watcher_cfg = WatcherConfig {
             roots: default_watch_roots(),
@@ -2380,16 +3370,9 @@ pub fn start_background_services(app: AppHandle) {
                     return;
                 }
                 let watcher_rx = watcher.subscribe();
-                {
-                    let mut watcher_guard = state.watcher.lock().await;
-                    if state.is_quitting() {
-                        drop(watcher_guard);
-                        watcher.shutdown().await;
-                        return;
-                    }
-                    // Synchronize with any `update_settings` that arrived during watcher startup.
-                    watcher.update_distiller_config(state.settings().distiller);
-                    *watcher_guard = Some(watcher);
+                if let Err(watcher) = state.install_watcher(watcher) {
+                    watcher.shutdown().await;
+                    return;
                 }
 
                 let app_for_watcher = app.clone();
@@ -2439,7 +3422,12 @@ async fn forward_watcher_events(app: AppHandle, mut rx: broadcast::Receiver<Watc
         match rx.recv().await {
             Ok(WatcherEvent::SessionUpdated(mut snapshot)) => {
                 let state = app.state::<AppState>();
-                state.sync_active_workspace_from_watcher_async(&snapshot).await;
+                if let Some(graph_ev) = state
+                    .sync_active_workspace_from_watcher_async(&snapshot)
+                    .await
+                {
+                    state.emit_graph_updated_event(&app, &graph_ev);
+                }
                 apply_bloat_threshold_to_snapshot(&mut snapshot, state.settings().bloat_threshold);
                 if let Err(err) = app.emit(EVENT_SESSION_UPDATED, &snapshot) {
                     warn!(error = %err, "failed to emit graft://session-updated");
@@ -2455,24 +3443,9 @@ async fn forward_watcher_events(app: AppHandle, mut rx: broadcast::Receiver<Watc
                     warn!(error = %err, "failed to emit graft://distill-completed");
                 }
                 let state = app.state::<AppState>();
-                let tid_for_lookup = ev.topic_id.clone();
-                let revision = state
-                    .with_store_blocking(move |store| {
-                        store
-                            .get_topic(&tid_for_lookup)
-                            .map(|t| t.revision)
-                            .map_err(|e| e.to_string())
-                    })
-                    .await
-                    .ok();
+                let graph_ev = state.handle_distill_completed_auto_follow_async(&ev).await;
                 let tid_for_bg = ev.topic_id.clone();
-                state.emit_graph_updated(
-                    &app,
-                    Some(ev.workspace_id),
-                    Some(ev.topic_id),
-                    revision,
-                    "distill_completed",
-                );
+                state.emit_graph_updated_event(&app, &graph_ev);
                 state.spawn_background_topic_translation(app.clone(), tid_for_bg);
             }
             Ok(WatcherEvent::DistillError(ev)) => {
@@ -2488,16 +3461,70 @@ async fn forward_watcher_events(app: AppHandle, mut rx: broadcast::Receiver<Watc
     }
 }
 
-type DashboardDbSnapshot = (
-    Vec<Workspace>,
-    Option<String>,
-    Vec<Topic>,
-    Option<String>,
-    Option<TopicGraph>,
-    Vec<Node>,
-    Vec<SessionView>,
-    HashMap<String, NodeTranslation>,
-);
+struct DashboardDbSnapshot {
+    workspaces: Vec<Workspace>,
+    active_workspace_id: Option<String>,
+    topics: Vec<Topic>,
+    active_topic_id: Option<String>,
+    graph: Option<TopicGraph>,
+    global_redlines: Vec<Node>,
+    sessions: Vec<SessionView>,
+    active_session_views: Vec<ActiveSessionView>,
+    translations: HashMap<String, NodeTranslation>,
+}
+
+fn lookup_session_by_path_flexible(store: &GraftStore, log_path: &str) -> Option<Session> {
+    store
+        .get_session_by_log_path(log_path)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            let canon = canonicalize_workspace_path(log_path)
+                .to_string_lossy()
+                .to_string();
+            if canon != log_path {
+                store.get_session_by_log_path(&canon).ok().flatten()
+            } else {
+                None
+            }
+        })
+}
+
+fn snapshot_binding_is_stale_in_db(
+    store: &GraftStore,
+    log_path: &str,
+    target_ws_id: &str,
+    target_tid: Option<&str>,
+) -> bool {
+    let Some(db_sess) = lookup_session_by_path_flexible(store, log_path) else {
+        return false;
+    };
+    if let Some(ref db_ws) = db_sess.workspace_id {
+        if db_ws != target_ws_id {
+            return true;
+        }
+    }
+    if let (Some(snap_tid), Some(ref db_tid)) = (target_tid, &db_sess.topic_id) {
+        if db_tid != snap_tid {
+            return true;
+        }
+    }
+    false
+}
+
+fn compare_sessions_by_recency_desc(a: &Session, b: &Session) -> CmpOrdering {
+    match (
+        parse_rfc3339_utc(&b.last_event_at),
+        parse_rfc3339_utc(&a.last_event_at),
+    ) {
+        (Some(tb), Some(ta)) => tb.cmp(&ta),
+        (Some(_), None) => CmpOrdering::Less,
+        (None, Some(_)) => CmpOrdering::Greater,
+        (None, None) => b.last_event_at.cmp(&a.last_event_at),
+    }
+    .then_with(|| b.updated_at.cmp(&a.updated_at))
+    .then_with(|| a.id.cmp(&b.id))
+}
 
 fn load_dashboard_from_store(
     store: &GraftStore,
@@ -2547,24 +3574,137 @@ fn load_dashboard_from_store(
             (Vec::new(), None, None, Vec::new(), HashMap::new())
         };
 
-    let raw_sessions = store
-        .list_sessions(None, false, 20)
+    // Fetch active sessions across ALL workspaces (over-fetching slightly before exact
+    // chronological sort & truncation so mixed RFC 3339 offsets or non-agent rows never
+    // crowd out genuine active coding-agent sessions at the 50-item boundary).
+    let mut active_raw = store
+        .list_sessions(None, true, MAX_DASHBOARD_SESSIONS * 2)
         .map_err(|e| e.to_string())?;
-    let sessions = raw_sessions
+    active_raw.retain(|s| s.tool != ToolKind::Human);
+    active_raw.sort_by(compare_sessions_by_recency_desc);
+    active_raw.truncate(MAX_DASHBOARD_SESSIONS);
+
+    // Enrich each active session ONCE and reuse across both `sessions` and `active_session_views`.
+    let enriched_active: Vec<SessionView> = active_raw
         .into_iter()
         .map(|sess| enrich_session(store, sess, bloat_threshold))
         .collect();
 
-    Ok((
+    // Build backward-compatible `sessions: Vec<SessionView>` (prioritizing active sessions
+    // and only enriching additional non-active rows from `recent_raw` when under the 50 cap).
+    let mut sessions: Vec<SessionView> = Vec::with_capacity(MAX_DASHBOARD_SESSIONS);
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(MAX_DASHBOARD_SESSIONS);
+    for view in &enriched_active {
+        if seen_ids.insert(view.session.id.clone()) {
+            sessions.push(view.clone());
+        }
+    }
+    if sessions.len() < MAX_DASHBOARD_SESSIONS {
+        let recent_raw = store
+            .list_sessions(None, false, MAX_DASHBOARD_SESSIONS * 2)
+            .map_err(|e| e.to_string())?;
+        for sess in recent_raw {
+            if sessions.len() >= MAX_DASHBOARD_SESSIONS {
+                break;
+            }
+            if seen_ids.insert(sess.id.clone()) {
+                sessions.push(enrich_session(store, sess, bloat_threshold));
+            }
+        }
+    }
+    sessions.sort_by(|a, b| compare_sessions_by_recency_desc(&a.session, &b.session));
+
+    // Build enriched `active_session_views` across all workspaces, only counting sessions
+    // whose workspace AND topic both resolve validly in `shared_topic_session_count`.
+    let workspace_names: HashMap<&str, &str> = workspaces
+        .iter()
+        .map(|w| (w.id.as_str(), w.name.as_str()))
+        .collect();
+    let mut topic_cache: HashMap<String, Option<Topic>> = HashMap::new();
+    for view in &enriched_active {
+        if let Some(ref tid) = view.session.topic_id {
+            topic_cache
+                .entry(tid.clone())
+                .or_insert_with(|| store.get_topic(tid).ok());
+        }
+    }
+
+    let mut shared_topic_counts: HashMap<(String, String), usize> = HashMap::new();
+    let resolved_meta: Vec<(Option<String>, Option<String>, bool, bool)> = enriched_active
+        .iter()
+        .map(|view| {
+            let sess = &view.session;
+            let workspace_name = sess
+                .workspace_id
+                .as_deref()
+                .and_then(|wid| workspace_names.get(wid).copied())
+                .map(String::from);
+            let resolved_topic = sess
+                .topic_id
+                .as_deref()
+                .and_then(|tid| topic_cache.get(tid).and_then(|t| t.as_ref()))
+                .filter(|t| {
+                    sess.workspace_id
+                        .as_deref()
+                        .is_none_or(|wid| wid == t.workspace_id)
+                });
+            let topic_title = resolved_topic.map(|t| t.title.clone());
+            let topic_archived =
+                resolved_topic.is_some_and(|t| t.status == TopicStatus::Archived);
+            let valid_shared_key = workspace_name.is_some() && resolved_topic.is_some();
+            if valid_shared_key {
+                if let (Some(ref ws_id), Some(ref tid)) = (&sess.workspace_id, &sess.topic_id) {
+                    *shared_topic_counts
+                        .entry((ws_id.clone(), tid.clone()))
+                        .or_insert(0) += 1;
+                }
+            }
+            (workspace_name, topic_title, topic_archived, valid_shared_key)
+        })
+        .collect();
+
+    let active_session_views = enriched_active
+        .into_iter()
+        .zip(resolved_meta)
+        .map(
+            |(enriched, (workspace_name, topic_title, topic_archived, valid_shared_key))| {
+                let shared_topic_session_count = if valid_shared_key {
+                    match (&enriched.session.workspace_id, &enriched.session.topic_id) {
+                        (Some(ws_id), Some(tid)) => *shared_topic_counts
+                            .get(&(ws_id.clone(), tid.clone()))
+                            .unwrap_or(&0),
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                ActiveSessionView {
+                    session: enriched.session,
+                    workspace_name,
+                    topic_title,
+                    topic_archived,
+                    shared_topic_session_count,
+                    context_limit: enriched.context_limit,
+                    usage_ratio: enriched.usage_ratio,
+                    status: enriched.status,
+                    model: enriched.model,
+                    uncached_input_tokens: enriched.uncached_input_tokens,
+                }
+            },
+        )
+        .collect();
+
+    Ok(DashboardDbSnapshot {
         workspaces,
-        resolved_ws_id,
+        active_workspace_id: resolved_ws_id,
         topics,
         active_topic_id,
         graph,
         global_redlines,
         sessions,
+        active_session_views,
         translations,
-    ))
+    })
 }
 
 struct ResolvedBackfillTarget {
@@ -3460,6 +4600,7 @@ mod tests {
             usage_ratio: 0.005,
             status: SessionHealthStatus::Active,
             last_event_at: "2020-01-01T00:00:00.000000Z".to_string(),
+            is_live_event: false,
         };
         state
             .sync_active_workspace_from_watcher_async(&old_snapshot)
@@ -3476,6 +4617,7 @@ mod tests {
         // Live newer session event syncs active_workspace_path to ws_b.
         let live_snapshot = SessionSnapshot {
             last_event_at: "2099-01-01T00:00:00.000000Z".to_string(),
+            is_live_event: true,
             ..old_snapshot
         };
         state
@@ -3579,6 +4721,8 @@ mod tests {
                 model: Some("claude-sonnet-4".to_string()),
                 uncached_input_tokens: 80_000,
                 cwd_provenance: None,
+                topic_routed: false,
+                manual_workspace_pinned: false,
             },
         )
         .unwrap();
@@ -3622,6 +4766,7 @@ mod tests {
             usage_ratio: 0.45,
             status: SessionHealthStatus::Active,
             last_event_at: "2026-12-29T20:00:00.000000Z".to_string(),
+            is_live_event: true,
         };
         apply_bloat_threshold_to_snapshot(&mut live, 0.40);
         assert_eq!(live.status, SessionHealthStatus::Bloated);
@@ -3890,6 +5035,7 @@ mod tests {
             usage_ratio: 0.005,
             status: SessionHealthStatus::Active,
             last_event_at: ts.to_string(),
+            is_live_event: true,
         };
 
         // Start at 10:00:00.500000Z (microseconds).
@@ -6893,5 +8039,2022 @@ echo '{"status":"SUCCESS","response":"{\"nodes_to_upsert\":[{\"kind\":\"premise\
             topic_after.revision, rev_archived,
             "archived topic revision must remain unchanged"
         );
+    }
+
+    // =========================================================================
+    // Feature 7C: Auto-Follow, Watcher Sync, Rebind IPC & Multi-Session Views
+    // =========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_test_snapshot(
+        session_id: &str,
+        ws_id: Option<&str>,
+        topic_id: Option<&str>,
+        source: AgentSource,
+        log_path: &str,
+        cwd: Option<&str>,
+        last_event_at: &str,
+        is_live_event: bool,
+    ) -> SessionSnapshot {
+        SessionSnapshot {
+            session_id: session_id.to_string(),
+            external_session_id: Some(format!("ext-{session_id}")),
+            workspace_id: ws_id.map(String::from),
+            topic_id: topic_id.map(String::from),
+            source,
+            tool: source.into(),
+            log_path: log_path.to_string(),
+            cwd: cwd.map(String::from),
+            model: Some("claude-sonnet-4".to_string()),
+            cursor_offset: 128,
+            line_cursor: 4,
+            last_input_tokens: 12_000,
+            uncached_input_tokens: 10_000,
+            cached_tokens: 2_000,
+            last_output_tokens: 600,
+            total_tokens: 12_600,
+            context_limit: 200_000,
+            usage_ratio: 0.06,
+            status: SessionHealthStatus::Active,
+            last_event_at: last_event_at.to_string(),
+            is_live_event,
+        }
+    }
+
+    #[tokio::test]
+    async fn app_settings_auto_follow_defaults_true_and_persists_with_redaction() {
+        // Legacy persisted JSON lacking `auto_follow_active_session` MUST default to `true`.
+        let legacy: AppSettings = serde_json::from_str(r#"{"proxy_port": 7788}"#).unwrap();
+        assert!(legacy.auto_follow_active_session);
+        assert!(AppSettings::default().auto_follow_active_session);
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let state = AppState::from_store(store);
+        assert!(state.settings_for_ipc().auto_follow_active_session);
+
+        // Save secret key + disable auto-follow -> secret stays redacted while bool persists.
+        let mut s = state.settings_for_ipc();
+        s.auto_follow_active_session = false;
+        s.distiller.api_key = Some("sk-follow-secret-123".to_string());
+        state.update_settings(s).await.unwrap();
+
+        let ipc = state.settings_for_ipc();
+        assert!(!ipc.auto_follow_active_session);
+        assert_eq!(
+            ipc.distiller.api_key.as_deref(),
+            Some(REDACTED_SECRET_SENTINEL)
+        );
+        let dbg_str = format!("{:?}", state.settings());
+        assert!(dbg_str.contains("auto_follow_active_session: false"));
+        assert!(!dbg_str.contains("sk-follow-secret-123"));
+
+        // Round-tripping redacted IPC settings back to `true` preserves real secret in SQLite.
+        let mut s2 = ipc;
+        s2.auto_follow_active_session = true;
+        state.update_settings(s2).await.unwrap();
+        assert!(state.settings().auto_follow_active_session);
+        assert_eq!(
+            state.settings().distiller.api_key.as_deref(),
+            Some("sk-follow-secret-123")
+        );
+    }
+
+    #[tokio::test]
+    async fn live_auto_follow_switches_workspace_and_topic_and_returns_previous_metadata() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_a = store
+            .get_or_create_workspace("/tmp/graft-af-a", Some("Alpha"))
+            .unwrap();
+        let t_a1 = store.create_topic(&ws_a.id, "Alpha Topic 1", "", true).unwrap();
+
+        let ws_b = store
+            .get_or_create_workspace("/tmp/graft-af-b", Some("Beta"))
+            .unwrap();
+        let t_b1 = store.create_topic(&ws_b.id, "Beta Topic 1", "", true).unwrap();
+        let t_b2 = store.create_topic(&ws_b.id, "Beta Topic 2", "", false).unwrap();
+        let t_b_arch = store.create_topic(&ws_b.id, "Beta Archived", "", false).unwrap();
+        store.archive_topic(&t_b_arch.id).unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_a.id.as_str()));
+
+        // 1. Live event on (ws_b, t_b2) switches active workspace AND active topic!
+        let snap_b2 = make_test_snapshot(
+            "sess-codex-b2",
+            Some(&ws_b.id),
+            Some(&t_b2.id),
+            AgentSource::Codex,
+            "/tmp/codex-b2.jsonl",
+            Some(&ws_b.root_path),
+            "2099-01-01T00:00:10.000000Z",
+            true,
+        );
+        let ev = state
+            .sync_active_workspace_from_watcher_async(&snap_b2)
+            .await
+            .expect("expected auto_follow_session GraphUpdatedEvent");
+
+        assert_eq!(ev.reason, "auto_follow_session");
+        assert_eq!(ev.workspace_id.as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(ev.topic_id.as_deref(), Some(t_b2.id.as_str()));
+        assert_eq!(ev.previous_workspace_id.as_deref(), Some(ws_a.id.as_str()));
+        assert_eq!(ev.previous_topic_id.as_deref(), Some(t_a1.id.as_str()));
+        assert_eq!(ev.workspace_name.as_deref(), Some("Beta"));
+        assert_eq!(ev.topic_title.as_deref(), Some("Beta Topic 2"));
+        assert_eq!(ev.source_tool, Some(ToolKind::Codex));
+        assert_eq!(ev.session_id.as_deref(), Some("sess-codex-b2"));
+        assert_eq!(ev.log_path.as_deref(), Some("/tmp/codex-b2.jsonl"));
+
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(
+            state.proxy_telemetry().config().active_workspace_path.as_deref(),
+            Some(ws_b.root_path.as_str())
+        );
+        let (persisted_ws, db_ws_b) = state
+            .with_store_blocking({
+                let bid = ws_b.id.clone();
+                move |s| {
+                    Ok((
+                        s.get_setting(KV_ACTIVE_WORKSPACE_KEY).map_err(|e| e.to_string())?,
+                        s.get_workspace(&bid).map_err(|e| e.to_string())?,
+                    ))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(persisted_ws.as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(db_ws_b.active_topic_id.as_deref(), Some(t_b2.id.as_str()));
+        assert_eq!(
+            state
+                .watcher
+                .lock()
+                .unwrap()
+                .fallback_workspace_path
+                .as_deref(),
+            Some(Path::new(&ws_b.root_path))
+        );
+
+        // 2. Same `(ws_b, t_b2)` live event with newer timestamp MUST NOT emit a duplicate switch toast.
+        let snap_b2_same = make_test_snapshot(
+            "sess-codex-b2",
+            Some(&ws_b.id),
+            Some(&t_b2.id),
+            AgentSource::Codex,
+            "/tmp/codex-b2.jsonl",
+            Some(&ws_b.root_path),
+            "2099-01-01T00:00:11.000000Z",
+            true,
+        );
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&snap_b2_same)
+                .await
+                .is_none(),
+            "same active (ws, topic) must not emit redundant auto_follow_session"
+        );
+
+        // 3. Same workspace, different topic `(ws_b, t_b1)` switches topic and records previous topic!
+        let snap_b1 = make_test_snapshot(
+            "sess-claude-b1",
+            Some(&ws_b.id),
+            Some(&t_b1.id),
+            AgentSource::ClaudeCode,
+            "/tmp/claude-b1.jsonl",
+            Some(&ws_b.root_path),
+            "2099-01-01T00:00:12.000000Z",
+            true,
+        );
+        let ev2 = state
+            .sync_active_workspace_from_watcher_async(&snap_b1)
+            .await
+            .expect("expected same-workspace topic switch event");
+        assert_eq!(ev2.reason, "auto_follow_session");
+        assert_eq!(ev2.workspace_id.as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(ev2.topic_id.as_deref(), Some(t_b1.id.as_str()));
+        assert_eq!(ev2.previous_workspace_id.as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(ev2.previous_topic_id.as_deref(), Some(t_b2.id.as_str()));
+        assert_eq!(ev2.source_tool, Some(ToolKind::Claude));
+
+        // 4. Archived topic or mismatched workspace topic MUST NOT switch active topic!
+        let snap_arch = make_test_snapshot(
+            "sess-arch",
+            Some(&ws_b.id),
+            Some(&t_b_arch.id),
+            AgentSource::Antigravity,
+            "/tmp/arch.jsonl",
+            Some(&ws_b.root_path),
+            "2099-01-01T00:00:13.000000Z",
+            true,
+        );
+        assert!(state
+            .sync_active_workspace_from_watcher_async(&snap_arch)
+            .await
+            .is_none());
+        let ws_b_after_arch = state
+            .with_store_blocking({
+                let bid = ws_b.id.clone();
+                move |s| s.get_workspace(&bid).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            ws_b_after_arch.active_topic_id.as_deref(),
+            Some(t_b1.id.as_str()),
+            "archived topic must never become active"
+        );
+
+        let snap_wrong_topic = make_test_snapshot(
+            "sess-mismatch",
+            Some(&ws_b.id),
+            Some(&t_a1.id),
+            AgentSource::Antigravity,
+            "/tmp/mismatch.jsonl",
+            Some(&ws_b.root_path),
+            "2099-01-01T00:00:14.000000Z",
+            true,
+        );
+        assert!(state
+            .sync_active_workspace_from_watcher_async(&snap_wrong_topic)
+            .await
+            .is_none());
+
+        // 5. Nonexistent workspace MUST be ignored cleanly.
+        let snap_missing_ws = make_test_snapshot(
+            "sess-missing",
+            Some("ws-does-not-exist"),
+            None,
+            AgentSource::Antigravity,
+            "/tmp/missing.jsonl",
+            None,
+            "2099-01-01T00:00:15.000000Z",
+            true,
+        );
+        assert!(state
+            .sync_active_workspace_from_watcher_async(&snap_missing_ws)
+            .await
+            .is_none());
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_b.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn startup_non_live_events_never_hijack_selected_workspace_while_bootstrap_works_when_empty() {
+        // Part A: Empty state bootstraps from first valid snapshot (even if `is_live_event == false`).
+        let empty_store = GraftStore::open_in_memory().unwrap();
+        let state = AppState::from_store(empty_store);
+        assert!(state.active_workspace_id().is_none());
+
+        let (ws_a, t_a1, ws_b, t_b1) = state
+            .with_store_blocking(|s| {
+                let wa = s
+                    .get_or_create_workspace("/tmp/graft-boot-a", Some("BootA"))
+                    .map_err(|e| e.to_string())?;
+                let ta = s
+                    .create_topic(&wa.id, "BootA Topic", "", true)
+                    .map_err(|e| e.to_string())?;
+                let wb = s
+                    .get_or_create_workspace("/tmp/graft-boot-b", Some("BootB"))
+                    .map_err(|e| e.to_string())?;
+                let tb = s
+                    .create_topic(&wb.id, "BootB Topic", "", true)
+                    .map_err(|e| e.to_string())?;
+                Ok((wa, ta, wb, tb))
+            })
+            .await
+            .unwrap();
+
+        let startup_snap_a = make_test_snapshot(
+            "sess-boot-a",
+            Some(&ws_a.id),
+            Some(&t_a1.id),
+            AgentSource::Antigravity,
+            "/tmp/boot-a.jsonl",
+            Some(&ws_a.root_path),
+            "2026-12-30T01:00:00.000000Z",
+            false,
+        );
+        let boot_ev = state
+            .sync_active_workspace_from_watcher_async(&startup_snap_a)
+            .await
+            .expect("bootstrap from None should emit workspace_bootstrapped");
+        assert_eq!(boot_ev.reason, "workspace_bootstrapped");
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_a.id.as_str()));
+        assert_eq!(
+            state.proxy_telemetry().config().active_workspace_path.as_deref(),
+            Some(ws_a.root_path.as_str())
+        );
+
+        // Part B: Once active workspace is selected, a startup catch-up event (`is_live_event == false`)
+        // with even a far-future timestamp MUST NOT hijack workspace or topic!
+        let startup_snap_b = make_test_snapshot(
+            "sess-boot-b",
+            Some(&ws_b.id),
+            Some(&t_b1.id),
+            AgentSource::Codex,
+            "/tmp/boot-b.jsonl",
+            Some(&ws_b.root_path),
+            "2099-12-31T23:59:59.000000Z",
+            false,
+        );
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&startup_snap_b)
+                .await
+                .is_none(),
+            "startup catch-up (is_live_event=false) must never hijack active workspace/topic"
+        );
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_a.id.as_str()));
+        assert_eq!(
+            state.proxy_telemetry().config().active_workspace_path.as_deref(),
+            Some(ws_a.root_path.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_switch_monotonicity_rejects_older_and_duplicate_events_and_follows_newer_turns() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_a = store
+            .get_or_create_workspace("/tmp/graft-mono-a", Some("MonoA"))
+            .unwrap();
+        let t_a1 = store.create_topic(&ws_a.id, "A1", "", true).unwrap();
+        let t_a2 = store.create_topic(&ws_a.id, "A2", "", false).unwrap();
+
+        let ws_b = store
+            .get_or_create_workspace("/tmp/graft-mono-b", Some("MonoB"))
+            .unwrap();
+        let t_b1 = store.create_topic(&ws_b.id, "B1", "", true).unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+
+        let now = Utc::now();
+        let before_manual = (now - chrono::Duration::seconds(10))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let after_manual_1 = (now + chrono::Duration::seconds(10))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let after_manual_2 = (now + chrono::Duration::seconds(20))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+
+        // 1. Live event written BEFORE the manual switch MUST be ignored!
+        let pre_click_snap = make_test_snapshot(
+            "sess-b",
+            Some(&ws_b.id),
+            Some(&t_b1.id),
+            AgentSource::Codex,
+            "/tmp/mono-b.jsonl",
+            Some(&ws_b.root_path),
+            &before_manual,
+            true,
+        );
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&pre_click_snap)
+                .await
+                .is_none(),
+            "event older than manual set_active_workspace must be ignored"
+        );
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_a.id.as_str()));
+
+        // 2. Genuinely newer live event AFTER manual switch MUST auto-follow!
+        let newer_snap = make_test_snapshot(
+            "sess-b",
+            Some(&ws_b.id),
+            Some(&t_b1.id),
+            AgentSource::Codex,
+            "/tmp/mono-b.jsonl",
+            Some(&ws_b.root_path),
+            &after_manual_1,
+            true,
+        );
+        let ev = state
+            .sync_active_workspace_from_watcher_async(&newer_snap)
+            .await
+            .expect("newer live event should auto-follow");
+        assert_eq!(ev.workspace_id.as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(ev.previous_workspace_id.as_deref(), Some(ws_a.id.as_str()));
+
+        // 3. Duplicate snapshot with the exact same timestamp (`after_manual_1`) after a manual
+        //    "切回" click back to `(ws_a, t_a2)` MUST NOT hijack back to ws_b!
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+        state
+            .set_active_topic_async(ws_a.id.clone(), t_a2.id.clone())
+            .await
+            .unwrap();
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&newer_snap)
+                .await
+                .is_none(),
+            "replayed pre-click timestamp must not override manual switch-back"
+        );
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_a.id.as_str()));
+        let active_tid_a = state
+            .with_store_blocking({
+                let aid = ws_a.id.clone();
+                move |s| Ok(s.get_workspace(&aid).unwrap().active_topic_id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(active_tid_a.as_deref(), Some(t_a2.id.as_str()));
+
+        // 4. Strictly newer live event (`after_manual_2`) on `t_a1` IS followed after manual switch!
+        let snap_a1_new = make_test_snapshot(
+            "sess-a1",
+            Some(&ws_a.id),
+            Some(&t_a1.id),
+            AgentSource::Antigravity,
+            "/tmp/mono-a1.jsonl",
+            Some(&ws_a.root_path),
+            &after_manual_2,
+            true,
+        );
+        let ev2 = state
+            .sync_active_workspace_from_watcher_async(&snap_a1_new)
+            .await
+            .expect("strictly newer live turn after manual switch should follow");
+        assert_eq!(ev2.topic_id.as_deref(), Some(t_a1.id.as_str()));
+        assert_eq!(ev2.previous_topic_id.as_deref(), Some(t_a2.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn pin_mode_prevents_auto_follow_on_live_events_and_distill_completed() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_a = store
+            .get_or_create_workspace("/tmp/graft-pin-a", Some("PinA"))
+            .unwrap();
+        let t_a1 = store.create_topic(&ws_a.id, "Pinned Topic", "", true).unwrap();
+        let t_a2 = store.create_topic(&ws_a.id, "Other Topic", "", false).unwrap();
+
+        let ws_b = store
+            .get_or_create_workspace("/tmp/graft-pin-b", Some("PinB"))
+            .unwrap();
+        let t_b1 = store.create_topic(&ws_b.id, "Beta Topic", "", true).unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+
+        // Turn OFF auto-follow (Pin mode).
+        let mut settings = state.settings_for_ipc();
+        settings.auto_follow_active_session = false;
+        state.update_settings(settings).await.unwrap();
+
+        let live_b = make_test_snapshot(
+            "sess-b",
+            Some(&ws_b.id),
+            Some(&t_b1.id),
+            AgentSource::Codex,
+            "/tmp/pin-b.jsonl",
+            Some(&ws_b.root_path),
+            "2099-01-01T00:00:01.000000Z",
+            true,
+        );
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&live_b)
+                .await
+                .is_none(),
+            "pin mode must not auto-switch workspace"
+        );
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_a.id.as_str()));
+        assert_eq!(
+            state.proxy_telemetry().config().active_workspace_path.as_deref(),
+            Some(ws_a.root_path.as_str())
+        );
+
+        let distill_ev = DistillCompletedEvent {
+            workspace_id: ws_a.id.clone(),
+            topic_id: t_a2.id.clone(),
+            source: AgentSource::Antigravity,
+            log_path: "/tmp/pin-a.jsonl".to_string(),
+            external_session_id: None,
+            stats: DistillApplyStats::default(),
+        };
+        let graph_ev = state
+            .handle_distill_completed_auto_follow_async(&distill_ev)
+            .await;
+        assert_eq!(graph_ev.reason, "distill_completed");
+        let ws_a_after = state
+            .with_store_blocking({
+                let aid = ws_a.id.clone();
+                move |s| s.get_workspace(&aid).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            ws_a_after.active_topic_id.as_deref(),
+            Some(t_a1.id.as_str()),
+            "pin mode must keep pinned active topic intact on DistillCompleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn distill_completed_follows_foreground_topic_route_but_never_hijacks_from_background_or_manual() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws = store
+            .get_or_create_workspace("/tmp/graft-dc-ws", Some("DistillFollow"))
+            .unwrap();
+        let t_placeholder = store
+            .create_topic(&ws.id, "Active Session", "", true)
+            .unwrap();
+        let t_routed = store
+            .create_topic(&ws.id, "Auth Refactor", "", false)
+            .unwrap();
+        let t_background = store
+            .create_topic(&ws.id, "Old Background Task", "", false)
+            .unwrap();
+        let t_archived = store.create_topic(&ws.id, "Archived", "", false).unwrap();
+        store.archive_topic(&t_archived.id).unwrap();
+        let t_later = store
+            .create_topic(&ws.id, "Later Split", "", false)
+            .unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws.id.clone()).await.unwrap();
+
+        // 1. Live turn arrives on foreground session (same `(ws, t_placeholder)` as active ->
+        //    no switch toast yet, but registers `/tmp/fg-session.jsonl` as foreground session).
+        let fg_snap = make_test_snapshot(
+            "sess-fg",
+            Some(&ws.id),
+            Some(&t_placeholder.id),
+            AgentSource::Antigravity,
+            "/tmp/fg-session.jsonl",
+            Some(&ws.root_path),
+            "2099-01-01T00:00:01.000000Z",
+            true,
+        );
+        assert!(state
+            .sync_active_workspace_from_watcher_async(&fg_snap)
+            .await
+            .is_none());
+
+        // 2. Unrelated background session finishes distilling -> MUST NOT hijack active topic!
+        let bg_distill = DistillCompletedEvent {
+            workspace_id: ws.id.clone(),
+            topic_id: t_background.id.clone(),
+            source: AgentSource::Codex,
+            log_path: "/tmp/old-background-session.jsonl".to_string(),
+            external_session_id: None,
+            stats: DistillApplyStats::default(),
+        };
+        let bg_graph_ev = state
+            .handle_distill_completed_auto_follow_async(&bg_distill)
+            .await;
+        assert_eq!(bg_graph_ev.reason, "distill_completed");
+        assert_eq!(
+            state
+                .with_store(|s| Ok(s.get_workspace(&ws.id).unwrap().active_topic_id))
+                .unwrap()
+                .as_deref(),
+            Some(t_placeholder.id.as_str())
+        );
+
+        // 3. Foreground session's distiller `topic_route` creates/switches to `t_routed` ->
+        //    MUST auto-follow active topic to `t_routed` and report `previous_topic_id`!
+        let fg_distill = DistillCompletedEvent {
+            workspace_id: ws.id.clone(),
+            topic_id: t_routed.id.clone(),
+            source: AgentSource::Antigravity,
+            log_path: "/tmp/fg-session.jsonl".to_string(),
+            external_session_id: Some("conv-fg".to_string()),
+            stats: DistillApplyStats {
+                nodes_created: 2,
+                ..Default::default()
+            },
+        };
+        let fg_graph_ev = state
+            .handle_distill_completed_auto_follow_async(&fg_distill)
+            .await;
+        assert_eq!(fg_graph_ev.reason, "auto_follow_session");
+        assert_eq!(fg_graph_ev.workspace_id.as_deref(), Some(ws.id.as_str()));
+        assert_eq!(fg_graph_ev.topic_id.as_deref(), Some(t_routed.id.as_str()));
+        assert_eq!(
+            fg_graph_ev.previous_workspace_id.as_deref(),
+            Some(ws.id.as_str())
+        );
+        assert_eq!(
+            fg_graph_ev.previous_topic_id.as_deref(),
+            Some(t_placeholder.id.as_str())
+        );
+        assert_eq!(fg_graph_ev.workspace_name.as_deref(), Some("DistillFollow"));
+        assert_eq!(fg_graph_ev.topic_title.as_deref(), Some("Auth Refactor"));
+        assert_eq!(fg_graph_ev.source_tool, Some(ToolKind::Antigravity));
+        assert_eq!(fg_graph_ev.session_id.as_deref(), Some("sess-fg"));
+        assert_eq!(
+            fg_graph_ev.log_path.as_deref(),
+            Some("/tmp/fg-session.jsonl")
+        );
+        assert_eq!(
+            state
+                .with_store(|s| Ok(s.get_workspace(&ws.id).unwrap().active_topic_id))
+                .unwrap()
+                .as_deref(),
+            Some(t_routed.id.as_str())
+        );
+
+        // 4. Archived topic in DistillCompleted MUST NOT become active.
+        let arch_distill = DistillCompletedEvent {
+            workspace_id: ws.id.clone(),
+            topic_id: t_archived.id.clone(),
+            source: AgentSource::Antigravity,
+            log_path: "/tmp/fg-session.jsonl".to_string(),
+            external_session_id: None,
+            stats: DistillApplyStats::default(),
+        };
+        let arch_ev = state
+            .handle_distill_completed_auto_follow_async(&arch_distill)
+            .await;
+        assert_eq!(arch_ev.reason, "distill_completed");
+        assert_eq!(
+            state
+                .with_store(|s| Ok(s.get_workspace(&ws.id).unwrap().active_topic_id))
+                .unwrap()
+                .as_deref(),
+            Some(t_routed.id.as_str())
+        );
+
+        // 5. Manual topic switch clears foreground session -> delayed DistillCompleted MUST NOT hijack!
+        state
+            .set_active_topic_async(ws.id.clone(), t_placeholder.id.clone())
+            .await
+            .unwrap();
+        let post_manual_distill = DistillCompletedEvent {
+            workspace_id: ws.id.clone(),
+            topic_id: t_later.id.clone(),
+            source: AgentSource::Antigravity,
+            log_path: "/tmp/fg-session.jsonl".to_string(),
+            external_session_id: None,
+            stats: DistillApplyStats::default(),
+        };
+        let post_ev = state
+            .handle_distill_completed_auto_follow_async(&post_manual_distill)
+            .await;
+        assert_eq!(post_ev.reason, "distill_completed");
+        assert_eq!(
+            state
+                .with_store(|s| Ok(s.get_workspace(&ws.id).unwrap().active_topic_id))
+                .unwrap()
+                .as_deref(),
+            Some(t_placeholder.id.as_str()),
+            "delayed DistillCompleted must not override a manual topic switch"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebind_session_topic_syncs_db_live_watcher_and_rejects_invalid_targets() {
+        let tmp = std::env::temp_dir().join(format!("graft-rebind-test-{}", uuid::Uuid::new_v4()));
+        let brain_root = tmp.join("brain");
+        let conv_dir = brain_root.join("conv-rebind-1").join(".system_generated").join("logs");
+        let ws_a_dir = tmp.join("repo-alpha");
+        let ws_b_dir = tmp.join("repo-beta");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&ws_a_dir).unwrap();
+        std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_a = store
+            .get_or_create_workspace(&ws_a_dir, Some("Alpha"))
+            .unwrap();
+        let t_a1 = store.create_topic(&ws_a.id, "Alpha Main", "", true).unwrap();
+        let ws_b = store
+            .get_or_create_workspace(&ws_b_dir, Some("Beta"))
+            .unwrap();
+        let t_b1 = store.create_topic(&ws_b.id, "Beta Main", "", true).unwrap();
+        let t_b_target = store
+            .create_topic(&ws_b.id, "Beta Rebound Target", "", false)
+            .unwrap();
+        let t_b_archived = store
+            .create_topic(&ws_b.id, "Beta Archived", "", false)
+            .unwrap();
+        store.archive_topic(&t_b_archived.id).unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+
+        let watcher_cfg = WatcherConfig {
+            roots: vec![graft_watcher::WatchRoot::new(
+                AgentSource::Antigravity,
+                brain_root.clone(),
+            )],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            fallback_workspace_path: Some(PathBuf::from(&ws_a.root_path)),
+            ..WatcherConfig::default()
+        };
+        let watcher = SessionWatcher::start_with_store(state.store_arc(), watcher_cfg).unwrap();
+        let mut rx = watcher.subscribe();
+        state.install_watcher(watcher).ok().unwrap();
+
+        // Switch active workspace to ws_b BEFORE writing an unmapped transcript ->
+        // proves `set_active_workspace_async` called `sync_watcher_fallback_workspace` live!
+        state.set_active_workspace_async(ws_b.id.clone()).await.unwrap();
+
+        let transcript = conv_dir.join("transcript.jsonl");
+        let turn1 = serde_json::json!({
+            "step_index": 0,
+            "role": "user",
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "Let's inspect the current module layout",
+            "created_at": "2099-01-01T00:00:01.000000Z"
+        });
+        std::fs::write(&transcript, format!("{turn1}\n")).unwrap();
+
+        // Wait for live SessionUpdated bound to fallback workspace ws_b / t_b1.
+        let snap1 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Ok(WatcherEvent::SessionUpdated(s)) => break s,
+                    Ok(_) => continue,
+                    Err(e) => panic!("watcher channel error: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for initial SessionUpdated");
+        assert!(snap1.is_live_event);
+        assert_eq!(snap1.workspace_id.as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(snap1.topic_id.as_deref(), Some(t_b1.id.as_str()));
+
+        // Error rejections: archived topic, mismatched workspace, nonexistent session, bad paths.
+        assert!(state
+            .rebind_session_topic_async(
+                snap1.log_path.clone(),
+                ws_b.id.clone(),
+                t_b_archived.id.clone(),
+            )
+            .await
+            .is_err());
+        assert!(state
+            .rebind_session_topic_async(
+                snap1.log_path.clone(),
+                ws_a.id.clone(),
+                t_b_target.id.clone(),
+            )
+            .await
+            .is_err());
+        assert!(state
+            .rebind_session_topic_async(
+                "/tmp/nonexistent-session-999.jsonl".to_string(),
+                ws_b.id.clone(),
+                t_b_target.id.clone(),
+            )
+            .await
+            .is_err());
+        assert!(state
+            .rebind_session_topic_async(
+                "relative/path.jsonl".to_string(),
+                ws_b.id.clone(),
+                t_b_target.id.clone(),
+            )
+            .await
+            .is_err());
+        assert!(state
+            .rebind_session_topic_async(
+                "/tmp/../etc/passwd".to_string(),
+                ws_b.id.clone(),
+                t_b_target.id.clone(),
+            )
+            .await
+            .is_err());
+
+        // Valid rebind to `(ws_b, t_b_target)` (and verify DB + sidecar metadata + live watcher).
+        let (rebound, rev) = state
+            .rebind_session_topic_async(
+                snap1.log_path.clone(),
+                ws_b.id.clone(),
+                t_b_target.id.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebound.workspace_id.as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(rebound.topic_id.as_deref(), Some(t_b_target.id.as_str()));
+        assert_eq!(rev, Some(t_b_target.revision));
+
+        let meta = state
+            .with_store(|s| {
+                load_session_meta(s, &rebound.id).map_err(|e| e.to_string())
+            })
+            .unwrap()
+            .expect("sidecar meta should be saved on rebind");
+        assert!(meta.topic_routed);
+        assert!(meta.manual_workspace_pinned);
+        assert_eq!(meta.cwd_provenance, Some(CwdProvenance::Mapped));
+
+        // Append Turn 2 -> live watcher MUST keep the rebound `(ws_b, t_b_target)` binding!
+        let turn2 = serde_json::json!({
+            "step_index": 1,
+            "role": "user",
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "Continue working on the rebound topic",
+            "created_at": "2099-01-01T00:00:05.000000Z"
+        });
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(f, "{turn2}").unwrap();
+        }
+
+        let snap2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Ok(WatcherEvent::SessionUpdated(s)) if s.line_cursor > snap1.line_cursor => {
+                        break s
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("watcher channel error: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for post-rebind SessionUpdated");
+        assert_eq!(
+            snap2.workspace_id.as_deref(),
+            Some(ws_b.id.as_str()),
+            "live watcher must keep rebound workspace"
+        );
+        assert_eq!(
+            snap2.topic_id.as_deref(),
+            Some(t_b_target.id.as_str()),
+            "live watcher must keep rebound topic after rebind_session_topic"
+        );
+
+        // Also rebind across workspaces back to `(ws_a, t_a1)` and verify DB updates cleanly.
+        let (rebound_a, _) = state
+            .rebind_session_topic_async(
+                snap1.log_path.clone(),
+                ws_a.id.clone(),
+                t_a1.id.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebound_a.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+        assert_eq!(rebound_a.topic_id.as_deref(), Some(t_a1.id.as_str()));
+
+        state.shutdown_services().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dashboard_active_session_views_resolves_multi_workspace_shared_counts_and_50_cap() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_1 = store
+            .get_or_create_workspace("/tmp/graft-views-1", Some("Workspace One"))
+            .unwrap();
+        let t_1_auth = store.create_topic(&ws_1.id, "Auth", "", true).unwrap();
+        let t_1_ui = store.create_topic(&ws_1.id, "UI Polish", "", false).unwrap();
+
+        let ws_2 = store
+            .get_or_create_workspace("/tmp/graft-views-2", Some("Workspace Two"))
+            .unwrap();
+        let t_2_arch = store.create_topic(&ws_2.id, "Legacy Arch", "", true).unwrap();
+        store.archive_topic(&t_2_arch.id).unwrap();
+
+        // Two active sessions sharing (ws_1, t_1_auth): Antigravity + Codex.
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_1.id.clone()),
+                topic_id: Some(t_1_auth.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("ag-1".to_string()),
+                log_path: "/tmp/views/ag-1.jsonl".to_string(),
+                cwd: Some(ws_1.root_path.clone()),
+                input_tokens: 15_000,
+                output_tokens: 500,
+                cached_tokens: 1_000,
+                total_tokens: 15_500,
+                byte_offset: 100,
+                line_cursor: 2,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some("2026-12-30T10:00:05.000000Z".to_string()),
+            })
+            .unwrap();
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_1.id.clone()),
+                topic_id: Some(t_1_auth.id.clone()),
+                tool: ToolKind::Codex,
+                external_session_id: Some("codex-1".to_string()),
+                log_path: "/tmp/views/codex-1.jsonl".to_string(),
+                cwd: Some(ws_1.root_path.clone()),
+                input_tokens: 20_000,
+                output_tokens: 800,
+                cached_tokens: 0,
+                total_tokens: 20_800,
+                byte_offset: 200,
+                line_cursor: 3,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some("2026-12-30T18:00:06+08:00".to_string()), // 10:00:06Z (newest!)
+            })
+            .unwrap();
+
+        // Inactive handed-off session on the SAME (ws_1, t_1_auth) MUST NOT appear in
+        // `active_session_views` and MUST NOT inflate `shared_topic_session_count`!
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_1.id.clone()),
+                topic_id: Some(t_1_auth.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("ag-old".to_string()),
+                log_path: "/tmp/views/ag-old.jsonl".to_string(),
+                cwd: Some(ws_1.root_path.clone()),
+                input_tokens: 100_000,
+                output_tokens: 2_000,
+                cached_tokens: 0,
+                total_tokens: 102_000,
+                byte_offset: 900,
+                line_cursor: 20,
+                epoch: 0,
+                is_active: false,
+                last_event_at: Some("2026-12-30T10:00:07.000000Z".to_string()),
+            })
+            .unwrap();
+
+        // Active second Antigravity window on (ws_1, t_1_ui).
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_1.id.clone()),
+                topic_id: Some(t_1_ui.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("ag-2".to_string()),
+                log_path: "/tmp/views/ag-2.jsonl".to_string(),
+                cwd: Some(ws_1.root_path.clone()),
+                input_tokens: 5_000,
+                output_tokens: 200,
+                cached_tokens: 0,
+                total_tokens: 5_200,
+                byte_offset: 50,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some("2026-12-30T10:00:04.000000Z".to_string()),
+            })
+            .unwrap();
+
+        // Active Claude Code session in ws_2 pointing at an archived topic.
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_2.id.clone()),
+                topic_id: Some(t_2_arch.id.clone()),
+                tool: ToolKind::Claude,
+                external_session_id: Some("claude-1".to_string()),
+                log_path: "/tmp/views/claude-1.jsonl".to_string(),
+                cwd: Some(ws_2.root_path.clone()),
+                input_tokens: 12_000,
+                output_tokens: 400,
+                cached_tokens: 0,
+                total_tokens: 12_400,
+                byte_offset: 80,
+                line_cursor: 2,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some("2026-12-30T10:00:03.000000Z".to_string()),
+            })
+            .unwrap();
+
+        // Active unmapped session (workspace_id = None, topic_id = None).
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: None,
+                topic_id: None,
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("ag-unmapped".to_string()),
+                log_path: "/tmp/views/ag-unmapped.jsonl".to_string(),
+                cwd: None,
+                input_tokens: 1_000,
+                output_tokens: 100,
+                cached_tokens: 0,
+                total_tokens: 1_100,
+                byte_offset: 20,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some("2026-12-30T10:00:02.000000Z".to_string()),
+            })
+            .unwrap();
+
+        let state = AppState::from_store(store);
+        let dash = state.build_dashboard_state_async().await.unwrap();
+
+        // Backward-compatible `sessions` still contains all 6 rows (5 active + 1 inactive).
+        assert_eq!(dash.sessions.len(), 6);
+        // `active_session_views` contains the 5 active sessions ordered chronologically DESC!
+        assert_eq!(dash.active_session_views.len(), 5);
+
+        let paths: Vec<&str> = dash
+            .active_session_views
+            .iter()
+            .map(|v| v.session.log_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/tmp/views/codex-1.jsonl",
+                "/tmp/views/ag-1.jsonl",
+                "/tmp/views/ag-2.jsonl",
+                "/tmp/views/claude-1.jsonl",
+                "/tmp/views/ag-unmapped.jsonl",
+            ]
+        );
+
+        let codex_v = &dash.active_session_views[0];
+        assert_eq!(codex_v.workspace_name.as_deref(), Some("Workspace One"));
+        assert_eq!(codex_v.topic_title.as_deref(), Some("Auth"));
+        assert!(!codex_v.topic_archived);
+        assert_eq!(codex_v.shared_topic_session_count, 2);
+
+        let ag1_v = &dash.active_session_views[1];
+        assert_eq!(ag1_v.workspace_name.as_deref(), Some("Workspace One"));
+        assert_eq!(ag1_v.topic_title.as_deref(), Some("Auth"));
+        assert!(!ag1_v.topic_archived);
+        assert_eq!(ag1_v.shared_topic_session_count, 2);
+
+        let ag2_v = &dash.active_session_views[2];
+        assert_eq!(ag2_v.topic_title.as_deref(), Some("UI Polish"));
+        assert_eq!(ag2_v.shared_topic_session_count, 1);
+
+        let claude_v = &dash.active_session_views[3];
+        assert_eq!(claude_v.workspace_name.as_deref(), Some("Workspace Two"));
+        assert_eq!(claude_v.topic_title.as_deref(), Some("Legacy Arch"));
+        assert!(claude_v.topic_archived);
+        assert_eq!(claude_v.shared_topic_session_count, 1);
+
+        let unmapped_v = &dash.active_session_views[4];
+        assert_eq!(unmapped_v.workspace_name, None);
+        assert_eq!(unmapped_v.topic_title, None);
+        assert!(!unmapped_v.topic_archived);
+        assert_eq!(unmapped_v.shared_topic_session_count, 0);
+
+        // Generous 50-session cap test: add 50 more active sessions -> total 55, capped cleanly at 50!
+        state
+            .with_store(|s| {
+                for i in 0..50 {
+                    s.upsert_session(UpsertSessionInput {
+                        workspace_id: Some(ws_1.id.clone()),
+                        topic_id: Some(t_1_ui.id.clone()),
+                        tool: ToolKind::Antigravity,
+                        external_session_id: Some(format!("bulk-{i}")),
+                        log_path: format!("/tmp/views/bulk-{i:02}.jsonl"),
+                        cwd: Some(ws_1.root_path.clone()),
+                        input_tokens: 1_000,
+                        output_tokens: 100,
+                        cached_tokens: 0,
+                        total_tokens: 1_100,
+                        byte_offset: 10,
+                        line_cursor: 1,
+                        epoch: 0,
+                        is_active: true,
+                        last_event_at: Some(format!("2026-12-30T11:00:{i:02}.000000Z")),
+                    })
+                    .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let dash_capped = state.build_dashboard_state_async().await.unwrap();
+        assert_eq!(dash_capped.active_session_views.len(), MAX_DASHBOARD_SESSIONS);
+        assert_eq!(dash_capped.sessions.len(), MAX_DASHBOARD_SESSIONS);
+        assert_eq!(
+            dash_capped.active_session_views[0].session.log_path,
+            "/tmp/views/bulk-49.jsonl"
+        );
+    }
+
+    #[tokio::test]
+    async fn r1_whole_second_antigravity_turns_same_second_upgrades_and_skewed_timestamp_recovery() {
+        assert!(is_whole_second_rfc3339("2026-12-30T04:05:22Z"));
+        assert!(is_whole_second_rfc3339("2026-12-30T12:05:22+08:00"));
+        assert!(!is_whole_second_rfc3339("2026-12-30T04:05:22.000000Z"));
+        assert!(!is_whole_second_rfc3339("2026-12-30T04:05:22.1Z"));
+        assert!(!is_whole_second_rfc3339("not-a-timestamp"));
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_a = store
+            .get_or_create_workspace("/tmp/graft-r1-sec-a", Some("SecA"))
+            .unwrap();
+        let t_a1 = store.create_topic(&ws_a.id, "A1", "", true).unwrap();
+
+        let ws_b = store
+            .get_or_create_workspace("/tmp/graft-r1-sec-b", Some("SecB"))
+            .unwrap();
+        let t_b1 = store.create_topic(&ws_b.id, "B1", "", true).unwrap();
+        let t_b2 = store.create_topic(&ws_b.id, "B2 Routed", "", false).unwrap();
+
+        let ws_c = store
+            .get_or_create_workspace("/tmp/graft-r1-sec-c", Some("SecC"))
+            .unwrap();
+        let t_c1 = store.create_topic(&ws_c.id, "C1", "", true).unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+
+        let manual_ts = state
+            .auto_follow
+            .read()
+            .unwrap()
+            .last_manual_switch_at
+            .expect("manual switch should stamp last_manual_switch_at");
+        let same_second_whole = manual_ts.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let older_whole = (manual_ts - chrono::Duration::seconds(2))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+
+        // (b-1) Older whole-second `(T - 2s)Z` after manual switch MUST be rejected!
+        let older_snap = make_test_snapshot(
+            "sess-old-sec",
+            Some(&ws_b.id),
+            Some(&t_b1.id),
+            AgentSource::Antigravity,
+            "/tmp/r1-old-sec.jsonl",
+            Some(&ws_b.root_path),
+            &older_whole,
+            true,
+        );
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&older_snap)
+                .await
+                .is_none(),
+            "whole-second event from 2s before manual switch must be rejected"
+        );
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_a.id.as_str()));
+
+        // (a) Unseen whole-second Antigravity turn within the EXACT same second as manual switch
+        //     MUST be accepted AND register `foreground_session` so DistillCompleted follows!
+        let mut ag_step0 = make_test_snapshot(
+            "sess-ag-same-sec",
+            Some(&ws_b.id),
+            Some(&t_b1.id),
+            AgentSource::Antigravity,
+            "/tmp/r1-ag-same-sec.jsonl",
+            Some(&ws_b.root_path),
+            &same_second_whole,
+            true,
+        );
+        ag_step0.cursor_offset = 100;
+        ag_step0.line_cursor = 1;
+        let ev_a = state
+            .sync_active_workspace_from_watcher_async(&ag_step0)
+            .await
+            .expect("unseen whole-second Antigravity turn in same second must auto-follow");
+        assert_eq!(ev_a.reason, "auto_follow_session");
+        assert_eq!(ev_a.workspace_id.as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(ev_a.topic_id.as_deref(), Some(t_b1.id.as_str()));
+
+        // Verify `foreground_session` was registered -> DistillCompleted topic_route follows!
+        let dc_ev = state
+            .handle_distill_completed_auto_follow_async(&DistillCompletedEvent {
+                workspace_id: ws_b.id.clone(),
+                topic_id: t_b2.id.clone(),
+                source: AgentSource::Antigravity,
+                log_path: "/tmp/r1-ag-same-sec.jsonl".to_string(),
+                external_session_id: None,
+                stats: DistillApplyStats::default(),
+            })
+            .await;
+        assert_eq!(dc_ev.reason, "auto_follow_session");
+        assert_eq!(dc_ev.topic_id.as_deref(), Some(t_b2.id.as_str()));
+
+        // (b-2) Exact replayed snapshot (same cursor & line) after a manual switch-back
+        //       MUST be rejected even within the exact same whole second!
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&ag_step0)
+                .await
+                .is_none(),
+            "replayed same-cursor whole-second snapshot must not override manual switch-back"
+        );
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_a.id.as_str()));
+
+        // (c-1) Same-session provenance upgrade within the EXACT same whole second (step 0 -> step 1
+        //       with advanced `cursor_offset`/`line_cursor`) MUST be accepted!
+        let manual_ts_2 = state
+            .auto_follow
+            .read()
+            .unwrap()
+            .last_manual_switch_at
+            .unwrap();
+        let same_second_2 = manual_ts_2.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut ag_step1_upgrade = SessionSnapshot {
+            workspace_id: Some(ws_b.id.clone()),
+            topic_id: Some(t_b1.id.clone()),
+            cwd: Some(ws_b.root_path.clone()),
+            cursor_offset: 320,
+            line_cursor: 2,
+            last_event_at: same_second_2.clone(),
+            ..ag_step0.clone()
+        };
+        let ev_upgrade = state
+            .sync_active_workspace_from_watcher_async(&ag_step1_upgrade)
+            .await
+            .expect("advanced cursor in same whole second must auto-follow");
+        assert_eq!(ev_upgrade.workspace_id.as_deref(), Some(ws_b.id.as_str()));
+
+        // Follow-up provenance upgrade of the SAME session in the SAME whole second (ws_b -> ws_c)!
+        ag_step1_upgrade.workspace_id = Some(ws_c.id.clone());
+        ag_step1_upgrade.topic_id = Some(t_c1.id.clone());
+        ag_step1_upgrade.cwd = Some(ws_c.root_path.clone());
+        ag_step1_upgrade.cursor_offset = 540;
+        ag_step1_upgrade.line_cursor = 3;
+        let ev_upgrade_c = state
+            .sync_active_workspace_from_watcher_async(&ag_step1_upgrade)
+            .await
+            .expect("same-session provenance upgrade in same whole second must switch to ws_c");
+        assert_eq!(ev_upgrade_c.workspace_id.as_deref(), Some(ws_c.id.as_str()));
+
+        // (c-2) A DIFFERENT Antigravity window emitting in the SAME whole second MUST also follow!
+        let win2_same_sec = make_test_snapshot(
+            "sess-ag-win2",
+            Some(&ws_a.id),
+            Some(&t_a1.id),
+            AgentSource::Antigravity,
+            "/tmp/r1-ag-win2.jsonl",
+            Some(&ws_a.root_path),
+            &same_second_2,
+            true,
+        );
+        let ev_win2 = state
+            .sync_active_workspace_from_watcher_async(&win2_same_sec)
+            .await
+            .expect("second Antigravity window in same whole second must auto-follow");
+        assert_eq!(ev_win2.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+
+        // (d) Future-skewed event (`now + 5s`) MUST NOT poison real-clock events after a manual switch!
+        let skewed_ts = (Utc::now() + chrono::Duration::seconds(5))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let skewed_snap = make_test_snapshot(
+            "sess-skewed",
+            Some(&ws_b.id),
+            Some(&t_b1.id),
+            AgentSource::Codex,
+            "/tmp/r1-skewed.jsonl",
+            Some(&ws_b.root_path),
+            &skewed_ts,
+            true,
+        );
+        assert!(state
+            .sync_active_workspace_from_watcher_async(&skewed_snap)
+            .await
+            .is_some());
+
+        // Manual switch resets `last_live_event_at`, while retaining `observed_sessions`.
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+        let post_manual_ts = state
+            .auto_follow
+            .read()
+            .unwrap()
+            .last_manual_switch_at
+            .unwrap();
+
+        // Replaying the pre-click skewed snapshot MUST still be rejected!
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&skewed_snap)
+                .await
+                .is_none(),
+            "replayed skewed snapshot must not override manual switch"
+        );
+
+        // A genuinely new real-clock event (`post_manual_ts + 50ms`, well BEFORE `now + 5s`!)
+        // MUST immediately follow without being blocked by the prior skewed event!
+        let real_clock_after = (post_manual_ts + chrono::Duration::milliseconds(50))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let real_snap = make_test_snapshot(
+            "sess-real-after",
+            Some(&ws_c.id),
+            Some(&t_c1.id),
+            AgentSource::ClaudeCode,
+            "/tmp/r1-real-after.jsonl",
+            Some(&ws_c.root_path),
+            &real_clock_after,
+            true,
+        );
+        let ev_real = state
+            .sync_active_workspace_from_watcher_async(&real_snap)
+            .await
+            .expect("real-clock turn after manual switch must not be poisoned by earlier skewed timestamp");
+        assert_eq!(ev_real.workspace_id.as_deref(), Some(ws_c.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn r1_cross_workspace_rebind_syncs_cwd_downgrades_brief_header_and_survives_restart() {
+        let tmp = std::env::temp_dir().join(format!(
+            "graft-r1-rebind-restart-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let brain_root = tmp.join("brain");
+        let conv_dir = brain_root
+            .join("conv-rebind-restart")
+            .join(".system_generated")
+            .join("logs");
+        let ws_a_dir = tmp.join("repo-alpha");
+        let ws_b_dir = tmp.join("repo-beta");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&ws_a_dir).unwrap();
+        std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_a = store
+            .get_or_create_workspace(&ws_a_dir, Some("Alpha"))
+            .unwrap();
+        let t_a1 = store.create_topic(&ws_a.id, "Alpha Target", "", true).unwrap();
+        let ws_b = store
+            .get_or_create_workspace(&ws_b_dir, Some("Beta"))
+            .unwrap();
+        let t_b1 = store.create_topic(&ws_b.id, "Beta Initial", "", true).unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws_b.id.clone()).await.unwrap();
+
+        let transcript = conv_dir.join("transcript.jsonl");
+        let turn1 = serde_json::json!({
+            "step_index": 0,
+            "role": "user",
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "cwd": ws_b.root_path,
+            "content": "Initial work inside Beta workspace",
+            "created_at": "2099-01-01T00:00:01Z"
+        });
+        std::fs::write(&transcript, format!("{turn1}\n")).unwrap();
+
+        let watcher_cfg_1 = WatcherConfig {
+            roots: vec![graft_watcher::WatchRoot::new(
+                AgentSource::Antigravity,
+                brain_root.clone(),
+            )],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            fallback_workspace_path: Some(PathBuf::from(&ws_b.root_path)),
+            ..WatcherConfig::default()
+        };
+        let watcher_1 = SessionWatcher::start_with_store(state.store_arc(), watcher_cfg_1).unwrap();
+        let mut rx_1 = watcher_1.subscribe();
+        state.install_watcher(watcher_1).ok().unwrap();
+
+        let snap1 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx_1.recv().await {
+                    Ok(WatcherEvent::SessionUpdated(s)) => break s,
+                    Ok(_) => continue,
+                    Err(e) => panic!("watcher_1 channel error: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for watcher_1 initial snapshot");
+        assert_eq!(snap1.workspace_id.as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(snap1.topic_id.as_deref(), Some(t_b1.id.as_str()));
+        assert_eq!(snap1.cwd.as_deref(), Some(ws_b.root_path.as_str()));
+
+        // Force `BriefHeader` provenance in PersistedSessionMeta to test cross-workspace downgrade!
+        state
+            .with_store(|s| {
+                let mut meta = load_session_meta(s, &snap1.session_id)
+                    .map_err(|e| e.to_string())?
+                    .expect("session meta exists");
+                meta.cwd_provenance = Some(CwdProvenance::BriefHeader);
+                save_session_meta(s, &snap1.session_id, &meta).map_err(|e| e.to_string())
+            })
+            .unwrap();
+
+        // Cross-workspace rebind from `ws_b -> (ws_a, t_a1)`.
+        let (rebound, _) = state
+            .rebind_session_topic_async(
+                snap1.log_path.clone(),
+                ws_a.id.clone(),
+                t_a1.id.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebound.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+        assert_eq!(rebound.topic_id.as_deref(), Some(t_a1.id.as_str()));
+        assert_eq!(
+            rebound.cwd.as_deref(),
+            Some(ws_a.root_path.as_str()),
+            "cross-workspace rebind must sync sessions.cwd to target workspace root_path"
+        );
+
+        let meta_after = state
+            .with_store(|s| {
+                load_session_meta(s, &rebound.id).map_err(|e| e.to_string())
+            })
+            .unwrap()
+            .expect("meta persisted");
+        assert_eq!(
+            meta_after.cwd_provenance,
+            Some(CwdProvenance::Mapped),
+            "cross-workspace rebind must downgrade stale BriefHeader provenance to Mapped"
+        );
+        assert!(meta_after.topic_routed);
+        assert!(meta_after.manual_workspace_pinned);
+
+        // Simulate full app restart BEFORE Turn 2: stop Watcher #1 and launch a fresh Watcher #2!
+        let old_watcher = { state.watcher.lock().unwrap().watcher.take() };
+        if let Some(w) = old_watcher {
+            w.shutdown().await;
+        }
+
+        let watcher_cfg_2 = WatcherConfig {
+            roots: vec![graft_watcher::WatchRoot::new(
+                AgentSource::Antigravity,
+                brain_root.clone(),
+            )],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            fallback_workspace_path: Some(PathBuf::from(&ws_b.root_path)),
+            ..WatcherConfig::default()
+        };
+        let watcher_2 = SessionWatcher::start_with_store(state.store_arc(), watcher_cfg_2).unwrap();
+        let mut rx_2 = watcher_2.subscribe();
+        state.install_watcher(watcher_2).ok().unwrap();
+
+        // Append Turn 2 (without a new explicit cwd) -> fresh Watcher #2 MUST keep `(ws_a, t_a1)`!
+        let turn2 = serde_json::json!({
+            "step_index": 1,
+            "role": "user",
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "Follow-up turn after restart",
+            "created_at": "2099-01-01T00:00:10Z"
+        });
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(f, "{turn2}").unwrap();
+        }
+
+        let snap2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx_2.recv().await {
+                    Ok(WatcherEvent::SessionUpdated(s)) if s.line_cursor > snap1.line_cursor => {
+                        break s
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("watcher_2 channel error: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for post-restart SessionUpdated");
+        assert_eq!(
+            snap2.workspace_id.as_deref(),
+            Some(ws_a.id.as_str()),
+            "cross-workspace manual rebind must survive restart without reverting to ws_b"
+        );
+        assert_eq!(
+            snap2.topic_id.as_deref(),
+            Some(t_a1.id.as_str()),
+            "rebound topic must survive restart"
+        );
+        assert_eq!(snap2.cwd.as_deref(), Some(ws_a.root_path.as_str()));
+
+        state.shutdown_services().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r1_dashboard_mismatched_workspace_or_topic_returns_zero_shared_topic_count() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_1 = store
+            .get_or_create_workspace("/tmp/graft-r1-mm-1", Some("Ws1"))
+            .unwrap();
+        let t_1 = store.create_topic(&ws_1.id, "Ws1 Topic", "", true).unwrap();
+
+        let ws_2 = store
+            .get_or_create_workspace("/tmp/graft-r1-mm-2", Some("Ws2"))
+            .unwrap();
+        let t_2 = store.create_topic(&ws_2.id, "Ws2 Topic", "", true).unwrap();
+
+        // Two active sessions referencing mismatched `(ws_1, t_2)` (`t_2` belongs to `ws_2`!).
+        for idx in 1..=2 {
+            store
+                .upsert_session(UpsertSessionInput {
+                    workspace_id: Some(ws_1.id.clone()),
+                    topic_id: Some(t_2.id.clone()),
+                    tool: ToolKind::Antigravity,
+                    external_session_id: Some(format!("mismatch-{idx}")),
+                    log_path: format!("/tmp/r1-mm/mismatch-{idx}.jsonl"),
+                    cwd: Some(ws_1.root_path.clone()),
+                    input_tokens: 1_000,
+                    output_tokens: 100,
+                    cached_tokens: 0,
+                    total_tokens: 1_100,
+                    byte_offset: 10,
+                    line_cursor: 1,
+                    epoch: 0,
+                    is_active: true,
+                    last_event_at: Some(format!("2026-12-30T10:00:0{idx}.000000Z")),
+                })
+                .unwrap();
+        }
+
+        // Two valid active sessions sharing `(ws_1, t_1)`.
+        for idx in 3..=4 {
+            store
+                .upsert_session(UpsertSessionInput {
+                    workspace_id: Some(ws_1.id.clone()),
+                    topic_id: Some(t_1.id.clone()),
+                    tool: ToolKind::Codex,
+                    external_session_id: Some(format!("valid-{idx}")),
+                    log_path: format!("/tmp/r1-mm/valid-{idx}.jsonl"),
+                    cwd: Some(ws_1.root_path.clone()),
+                    input_tokens: 2_000,
+                    output_tokens: 200,
+                    cached_tokens: 0,
+                    total_tokens: 2_200,
+                    byte_offset: 20,
+                    line_cursor: 2,
+                    epoch: 0,
+                    is_active: true,
+                    last_event_at: Some(format!("2026-12-30T10:00:0{idx}.000000Z")),
+                })
+                .unwrap();
+        }
+
+        let state = AppState::from_store(store);
+        let dash = state.build_dashboard_state_async().await.unwrap();
+        assert_eq!(dash.active_session_views.len(), 4);
+
+        for view in &dash.active_session_views {
+            if view.session.log_path.contains("mismatch-") {
+                assert_eq!(view.workspace_name.as_deref(), Some("Ws1"));
+                assert_eq!(view.topic_title, None);
+                assert!(!view.topic_archived);
+                assert_eq!(
+                    view.shared_topic_session_count, 0,
+                    "unresolved/mismatched topic must report shared_topic_session_count == 0"
+                );
+            } else {
+                assert_eq!(view.workspace_name.as_deref(), Some("Ws1"));
+                assert_eq!(view.topic_title.as_deref(), Some("Ws1 Topic"));
+                assert_eq!(view.shared_topic_session_count, 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_stale_pre_route_and_pre_rebind_session_updated_rejected_without_hijack() {
+        // Repro A: Concurrent `DistillCompleted` topic_route switches active topic to `t_a2`;
+        // a stale pre-route `SessionUpdated(S1, ws_a, t_a1)` arriving afterwards MUST be rejected!
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_a = store
+            .get_or_create_workspace("/tmp/graft-r2-stale-a", Some("StaleA"))
+            .unwrap();
+        let t_a1 = store.create_topic(&ws_a.id, "A1 Initial", "", true).unwrap();
+        let t_a2 = store.create_topic(&ws_a.id, "A2 Routed", "", false).unwrap();
+
+        let ws_b = store
+            .get_or_create_workspace("/tmp/graft-r2-stale-b", Some("StaleB"))
+            .unwrap();
+        let t_b1 = store.create_topic(&ws_b.id, "B1 Target", "", true).unwrap();
+
+        let log_s1 = "/tmp/r2-stale/s1.jsonl";
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_a.id.clone()),
+                topic_id: Some(t_a1.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("s1".to_string()),
+                log_path: log_s1.to_string(),
+                cwd: Some(ws_a.root_path.clone()),
+                input_tokens: 1_000,
+                output_tokens: 100,
+                cached_tokens: 0,
+                total_tokens: 1_100,
+                byte_offset: 100,
+                line_cursor: 2,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some("2099-01-01T00:00:01Z".to_string()),
+            })
+            .unwrap();
+
+        let state = AppState::from_store(store);
+        state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+
+        // Register S1 as foreground live session on `(ws_a, t_a1)`.
+        let mut snap_t1 = make_test_snapshot(
+            "s1",
+            Some(&ws_a.id),
+            Some(&t_a1.id),
+            AgentSource::Antigravity,
+            log_s1,
+            Some(&ws_a.root_path),
+            "2099-01-01T00:00:01Z",
+            true,
+        );
+        snap_t1.cursor_offset = 100;
+        snap_t1.line_cursor = 2;
+        assert!(state
+            .sync_active_workspace_from_watcher_async(&snap_t1)
+            .await
+            .is_none());
+
+        // Distiller routes S1 -> `t_a2` in SQLite and emits `DistillCompleted`.
+        state
+            .with_store(|s| {
+                s.rebind_session_topic(log_s1, &ws_a.id, &t_a2.id)
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        let dc_ev = state
+            .handle_distill_completed_auto_follow_async(&DistillCompletedEvent {
+                workspace_id: ws_a.id.clone(),
+                topic_id: t_a2.id.clone(),
+                source: AgentSource::Antigravity,
+                log_path: log_s1.to_string(),
+                external_session_id: Some("s1".to_string()),
+                stats: DistillApplyStats::default(),
+            })
+            .await;
+        assert_eq!(dc_ev.reason, "auto_follow_session");
+        assert_eq!(dc_ev.topic_id.as_deref(), Some(t_a2.id.as_str()));
+
+        // Now a stale pre-route `SessionUpdated(S1, ws_a, t_a1, cursor=250)` arrives -> MUST NOT revert!
+        let mut stale_pre_route = snap_t1.clone();
+        stale_pre_route.cursor_offset = 250;
+        stale_pre_route.line_cursor = 4;
+        stale_pre_route.last_event_at = "2099-01-01T00:00:02Z".to_string();
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&stale_pre_route)
+                .await
+                .is_none(),
+            "stale pre-route SessionUpdated must not revert active_topic_id from t_a2 back to t_a1"
+        );
+        assert_eq!(
+            state
+                .with_store(|s| Ok(s.get_workspace(&ws_a.id).unwrap().active_topic_id))
+                .unwrap()
+                .as_deref(),
+            Some(t_a2.id.as_str())
+        );
+        assert_eq!(
+            state
+                .auto_follow
+                .read()
+                .unwrap()
+                .foreground_session
+                .as_ref()
+                .and_then(|fg| fg.topic_id.as_deref()),
+            Some(t_a2.id.as_str())
+        );
+
+        // Repro B: Manual `rebind_session_topic` race + ABA pre-rebind replay.
+        // Switch user to ws_b and rebind S1 -> `(ws_b, t_b1)`.
+        state.set_active_workspace_async(ws_b.id.clone()).await.unwrap();
+        let manual_ts = state
+            .auto_follow
+            .read()
+            .unwrap()
+            .last_manual_switch_at
+            .unwrap();
+        let same_sec = manual_ts.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+        // Advance DB row of S1 to `(cursor=200, line=5, ts=same_sec)` on `(ws_a, t_a2)` before rebind.
+        state
+            .with_store(|s| {
+                let cur = s.get_session_by_log_path(log_s1).unwrap().unwrap();
+                s.upsert_session(UpsertSessionInput {
+                    workspace_id: cur.workspace_id,
+                    topic_id: cur.topic_id,
+                    tool: cur.tool,
+                    external_session_id: cur.external_session_id,
+                    log_path: cur.log_path,
+                    cwd: cur.cwd,
+                    input_tokens: cur.input_tokens,
+                    output_tokens: cur.output_tokens,
+                    cached_tokens: cur.cached_tokens,
+                    total_tokens: cur.total_tokens,
+                    byte_offset: 200,
+                    line_cursor: 5,
+                    epoch: cur.epoch,
+                    is_active: true,
+                    last_event_at: Some(same_sec.clone()),
+                })
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+
+        state
+            .rebind_session_topic_async(log_s1.to_string(), ws_b.id.clone(), t_b1.id.clone())
+            .await
+            .unwrap();
+
+        // Queued pre-rebind whole-second snapshot pointing to obsolete `(ws_a, t_a2)` MUST be rejected!
+        let mut stale_pre_rebind = make_test_snapshot(
+            "s1",
+            Some(&ws_a.id),
+            Some(&t_a2.id),
+            AgentSource::Antigravity,
+            log_s1,
+            Some(&ws_a.root_path),
+            &same_sec,
+            true,
+        );
+        stale_pre_rebind.cursor_offset = 200;
+        stale_pre_rebind.line_cursor = 5;
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&stale_pre_rebind)
+                .await
+                .is_none(),
+            "queued pre-rebind snapshot must not hijack back to obsolete ws_a/t_a2"
+        );
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(
+            state.proxy_telemetry().config().active_workspace_path.as_deref(),
+            Some(ws_b.root_path.as_str())
+        );
+        assert_eq!(
+            state.current_watcher_fallback_workspace().as_deref(),
+            Some(Path::new(&ws_b.root_path))
+        );
+
+        // ABA replay: rebind S1 back to `(ws_a, t_a2)` while active workspace stays `ws_b`;
+        // replaying the old `(cursor=200, line=5, ts=same_sec)` snapshot MUST still be rejected
+        // because `rebind_session_topic_async` advanced `observed_sessions` watermark!
+        state
+            .rebind_session_topic_async(log_s1.to_string(), ws_a.id.clone(), t_a2.id.clone())
+            .await
+            .unwrap();
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&stale_pre_rebind)
+                .await
+                .is_none(),
+            "ABA pre-rebind replay at already-seen cursor/timestamp must be rejected"
+        );
+        assert_eq!(state.active_workspace_id().as_deref(), Some(ws_b.id.as_str()));
+
+        // Bootstrap path also rejects stale snapshots disagreeing with DB `sessions` row!
+        {
+            *state.active_workspace_id.write().unwrap() = None;
+        }
+        let stale_bootstrap = make_test_snapshot(
+            "s1",
+            Some(&ws_b.id),
+            Some(&t_b1.id),
+            AgentSource::Antigravity,
+            log_s1,
+            Some(&ws_b.root_path),
+            &same_sec,
+            false,
+        );
+        assert!(
+            state
+                .sync_active_workspace_from_watcher_async(&stale_bootstrap)
+                .await
+                .is_none(),
+            "bootstrap path must reject stale snapshot disagreeing with DB sessions row"
+        );
+        assert!(state.active_workspace_id().is_none());
+    }
+
+    #[tokio::test]
+    async fn r2_pin_mode_toggle_and_sawtooth_update_serialize_with_routing_lock() {
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws_a = store
+            .get_or_create_workspace("/tmp/graft-r2-lock-a", Some("LockA"))
+            .unwrap();
+        let t_a1 = store.create_topic(&ws_a.id, "LA1", "", true).unwrap();
+        let ws_b = store
+            .get_or_create_workspace("/tmp/graft-r2-lock-b", Some("LockB"))
+            .unwrap();
+        let t_b1 = store.create_topic(&ws_b.id, "LB1", "", true).unwrap();
+
+        let state = Arc::new(AppState::from_store(store));
+
+        // Part A: Race `sync_active_workspace_from_watcher_async` against enabling Pin Mode.
+        // Regardless of which acquires `routing_lock` first, once Pin Mode returns `Ok`:
+        // - `auto_follow_active_session == false`
+        // - `foreground_session` MUST be `None` (no zombie foreground session!)
+        // - any subsequent live event is rejected.
+        for i in 0..16u64 {
+            let mut enable_af = state.settings_for_ipc();
+            enable_af.auto_follow_active_session = true;
+            state.update_settings(enable_af).await.unwrap();
+            state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+
+            let mut disable_af = state.settings_for_ipc();
+            disable_af.auto_follow_active_session = false;
+
+            let mut snap = make_test_snapshot(
+                &format!("race-s-{i}"),
+                Some(&ws_b.id),
+                Some(&t_b1.id),
+                AgentSource::Codex,
+                &format!("/tmp/r2-race/s-{i}.jsonl"),
+                Some(&ws_b.root_path),
+                &format!("2099-01-01T00:01:{i:02}.000000Z"),
+                true,
+            );
+            snap.cursor_offset = 100 + i;
+
+            let s1 = Arc::clone(&state);
+            let s2 = Arc::clone(&state);
+            let (ev_opt, pin_res) = tokio::join!(
+                async move { s1.sync_active_workspace_from_watcher_async(&snap).await },
+                async move { s2.update_settings(disable_af).await }
+            );
+            pin_res.unwrap();
+            assert!(!state.settings().auto_follow_active_session);
+            assert!(
+                state.auto_follow.read().unwrap().foreground_session.is_none(),
+                "Pin Mode must never leave a zombie foreground_session (round {i}, ev={ev_opt:?})"
+            );
+
+            // Follow-up live event after Pin Mode MUST be rejected.
+            let post_pin = make_test_snapshot(
+                &format!("post-pin-{i}"),
+                Some(&ws_a.id),
+                Some(&t_a1.id),
+                AgentSource::Antigravity,
+                &format!("/tmp/r2-race/post-{i}.jsonl"),
+                Some(&ws_a.root_path),
+                &format!("2099-01-01T00:02:{i:02}.000000Z"),
+                true,
+            );
+            assert!(state
+                .sync_active_workspace_from_watcher_async(&post_pin)
+                .await
+                .is_none());
+        }
+
+        // Part B: Race `set_active_workspace_async` against `update_sawtooth_config_async`
+        // (without explicit `active_workspace_path`) -> ZERO RMW clobber!
+        for i in 0..16u64 {
+            state.set_active_workspace_async(ws_a.id.clone()).await.unwrap();
+            let mut next_sc = state.proxy_telemetry().config();
+            next_sc.active_workspace_path = None;
+            let expected_url = format!("https://relay-{i}.example.com/v1");
+            next_sc.openai_upstream_base_url = expected_url.clone();
+
+            let s1 = Arc::clone(&state);
+            let s2 = Arc::clone(&state);
+            let ws_b_id = ws_b.id.clone();
+            let (ws_res, sc_res) = tokio::join!(
+                async move { s1.set_active_workspace_async(ws_b_id).await },
+                async move { s2.update_sawtooth_config_async(next_sc).await }
+            );
+            ws_res.unwrap();
+            sc_res.unwrap();
+
+            let live_cfg = state.proxy_telemetry().config();
+            assert_eq!(
+                live_cfg.active_workspace_path.as_deref(),
+                Some(ws_b.root_path.as_str()),
+                "workspace path must never be reverted by concurrent update_sawtooth_config (round {i})"
+            );
+            assert_eq!(
+                live_cfg.openai_upstream_base_url, expected_url,
+                "upstream URL must never be clobbered by concurrent set_active_workspace (round {i})"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r2_pre_startup_pending_rebinds_deduplicates_symlink_and_canonical_aliases_without_reverting_db() {
+        let tmp = std::env::temp_dir().join(format!(
+            "graft-r2-pending-alias-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let real_brain = tmp.join("real-brain");
+        let sym_brain = tmp.join("sym-brain");
+        let conv_rel = Path::new("conv-alias")
+            .join(".system_generated")
+            .join("logs");
+        let real_conv_dir = real_brain.join(&conv_rel);
+        let ws1_dir = tmp.join("ws-one");
+        let ws2_dir = tmp.join("ws-two");
+        std::fs::create_dir_all(&real_conv_dir).unwrap();
+        std::fs::create_dir_all(&ws1_dir).unwrap();
+        std::fs::create_dir_all(&ws2_dir).unwrap();
+        std::os::unix::fs::symlink(&real_brain, &sym_brain).unwrap();
+
+        let real_transcript = real_conv_dir.join("transcript.jsonl");
+        let sym_transcript = sym_brain.join(&conv_rel).join("transcript.jsonl");
+        let turn1 = serde_json::json!({
+            "step_index": 0,
+            "role": "user",
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "Alias pending rebind test",
+            "created_at": "2099-01-01T00:00:01Z"
+        });
+        std::fs::write(&real_transcript, format!("{turn1}\n")).unwrap();
+        let canon_transcript = std::fs::canonicalize(&real_transcript).unwrap();
+        let canon_str = canon_transcript.to_string_lossy().to_string();
+        let sym_str = sym_transcript.to_string_lossy().to_string();
+        assert_ne!(canon_str, sym_str);
+
+        let store = GraftStore::open_in_memory().unwrap();
+        let ws1 = store.get_or_create_workspace(&ws1_dir, Some("WS1")).unwrap();
+        let t1 = store.create_topic(&ws1.id, "T1", "", true).unwrap();
+        let ws2 = store.get_or_create_workspace(&ws2_dir, Some("WS2")).unwrap();
+        let t2 = store.create_topic(&ws2.id, "T2", "", true).unwrap();
+
+        store
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws1.id.clone()),
+                topic_id: Some(t1.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("conv-alias".to_string()),
+                log_path: canon_str.clone(),
+                cwd: Some(ws1.root_path.clone()),
+                input_tokens: 1_000,
+                output_tokens: 100,
+                cached_tokens: 0,
+                total_tokens: 1_100,
+                byte_offset: std::fs::metadata(&real_transcript).unwrap().len() as i64,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: Some("2099-01-01T00:00:01Z".to_string()),
+            })
+            .unwrap();
+
+        let state = AppState::from_store(store);
+        // Watcher is NOT installed yet (`slot.watcher` is `None`).
+        // 1. Rebind via symlink path to `(ws1, t1)`.
+        state
+            .rebind_session_topic_async(sym_str, ws1.id.clone(), t1.id.clone())
+            .await
+            .unwrap();
+        // 2. Rebind via canonical path to `(ws2, t2)` -> MUST collapse symlink alias cleanly!
+        state
+            .rebind_session_topic_async(canon_str.clone(), ws2.id.clone(), t2.id.clone())
+            .await
+            .unwrap();
+
+        {
+            let slot = state.watcher.lock().unwrap();
+            assert_eq!(
+                slot.pending_rebinds.len(),
+                1,
+                "symlink and canonical aliases must collapse to a single pending rebind"
+            );
+            assert_eq!(slot.pending_rebinds[0].workspace_id, ws2.id);
+            assert_eq!(slot.pending_rebinds[0].topic_id, t2.id);
+        }
+
+        // 3. Archive `t2` BEFORE `install_watcher`: if obsolete `(ws1, t1)` had remained queued,
+        //    draining FIFO would permanently revert SQLite backwards to `(ws1, t1)`!
+        state
+            .with_store(|s| s.archive_topic(&t2.id).map_err(|e| e.to_string()))
+            .unwrap();
+
+        let watcher_cfg = WatcherConfig {
+            roots: vec![graft_watcher::WatchRoot::new(
+                AgentSource::Antigravity,
+                real_brain.clone(),
+            )],
+            fallback_scan_ms: 100,
+            scan_on_start: true,
+            fallback_workspace_path: Some(PathBuf::from(&ws1.root_path)),
+            ..WatcherConfig::default()
+        };
+        let watcher = SessionWatcher::start_with_store(state.store_arc(), watcher_cfg).unwrap();
+        state.install_watcher(watcher).ok().unwrap();
+
+        // Give SessionWatcher time to hydrate and drain `rebind_rx`, then shut down cleanly
+        // (which flushes any remaining queued rebinds before exit).
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        state.shutdown_services().await;
+
+        let persisted = state
+            .with_store(|s| {
+                s.get_session_by_log_path(&canon_str)
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap()
+            .expect("session row exists");
+        assert_eq!(
+            persisted.workspace_id.as_deref(),
+            Some(ws2.id.as_str()),
+            "obsolete pre-startup symlink rebind must never revert SQLite back to ws1"
+        );
+        assert_eq!(
+            persisted.topic_id.as_deref(),
+            Some(t2.id.as_str()),
+            "obsolete pre-startup symlink rebind must never revert SQLite back to t1"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

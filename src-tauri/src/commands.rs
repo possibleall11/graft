@@ -11,7 +11,7 @@ use graft_core::config_bridge::ConfigWriteResult;
 use graft_core::{
     AcceptOutcome, CausalChain, ClearAutoNodesOutcome, CompiledBrief, CreateNodeInput, Edge,
     EdgeKind, ExportResult, Node, NodeKind, NodeStatus, NodeTranslation, RedlineMatch,
-    RejectionOutcome, ToolKind, Topic, TopicGraph, UpdateNodeInput, VerdictBy, Workspace,
+    RejectionOutcome, Session, ToolKind, Topic, TopicGraph, UpdateNodeInput, VerdictBy, Workspace,
 };
 use graft_proxy::SawtoothConfig;
 use graft_watcher::{CliDistillerStatus, TranslateStats};
@@ -24,7 +24,7 @@ use crate::handoff::{
 };
 use crate::integrations::{self, IntegrationsStatus};
 use crate::state::{
-    AppSettings, AppState, DashboardState, DistillBackfillResult, ProxyStatus,
+    AppSettings, AppState, DashboardState, DistillBackfillResult, GraphUpdatedEvent, ProxyStatus,
     EVENT_DISTILL_COMPLETED, EVENT_HANDOFF_RESULT, EVENT_SETTINGS_UPDATED,
 };
 use crate::window::{self, WindowGeometry};
@@ -256,11 +256,7 @@ pub async fn create_topic(
     summary: Option<String>,
 ) -> Result<Topic, String> {
     let topic = state
-        .with_store_blocking(move |store| {
-            store
-                .create_topic(&workspace_id, &title, summary.as_deref().unwrap_or(""), true)
-                .map_err(|e| e.to_string())
-        })
+        .create_topic_async(workspace_id, title, summary)
         .await?;
 
     state.emit_graph_updated(
@@ -280,13 +276,7 @@ pub async fn set_active_topic(
     workspace_id: String,
     topic_id: String,
 ) -> Result<Workspace, String> {
-    let ws = state
-        .with_store_blocking(move |store| {
-            store
-                .set_active_topic(&workspace_id, &topic_id)
-                .map_err(|e| e.to_string())
-        })
-        .await?;
+    let ws = state.set_active_topic_async(workspace_id, topic_id).await?;
 
     state.emit_graph_updated(
         &app,
@@ -296,6 +286,35 @@ pub async fn set_active_topic(
         "topic_switched",
     );
     Ok(ws)
+}
+
+#[tauri::command]
+pub async fn rebind_session_topic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    log_path: String,
+    workspace_id: String,
+    topic_id: String,
+) -> Result<Session, String> {
+    let (updated, revision) = state
+        .rebind_session_topic_async(log_path, workspace_id, topic_id)
+        .await?;
+
+    let payload = GraphUpdatedEvent {
+        workspace_id: updated.workspace_id.clone(),
+        topic_id: updated.topic_id.clone(),
+        revision,
+        reason: "session_rebound".to_string(),
+        previous_workspace_id: None,
+        previous_topic_id: None,
+        workspace_name: None,
+        topic_title: None,
+        source_tool: Some(updated.tool),
+        session_id: Some(updated.id.clone()),
+        log_path: Some(updated.log_path.clone()),
+    };
+    state.emit_graph_updated_event(&app, &payload);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1079,6 +1098,9 @@ mod tests {
         assert!(dash_json["display_language"].is_string());
         assert!(dash_json["translations"].is_object());
         assert!(dash_json["settings"]["display_language"].is_null());
+        assert_eq!(dash_json["settings"]["auto_follow_active_session"], true);
+        assert!(dash_json["active_session_views"].is_array());
+        assert!(dash_json["sessions"].is_array());
 
         // Verify TranslateStats and ClearAutoNodesOutcome IPC serialization matches snake_case.
         let sample_translate = TranslateStats {

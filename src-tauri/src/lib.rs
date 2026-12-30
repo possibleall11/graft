@@ -80,6 +80,7 @@ pub fn run() {
             commands::list_topics,
             commands::create_topic,
             commands::set_active_topic,
+            commands::rebind_session_topic,
             commands::archive_topic,
             commands::get_topic_graph,
             commands::create_node,
