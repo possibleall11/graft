@@ -28,10 +28,10 @@
       },
       {
         "label": "pill",
-        "title": "Graft Pill",
+        "title": "Graft Office Pet",
         "url": "pill.html",
-        "width": 188,
-        "height": 48,
+        "width": 280,
+        "height": 204,
         "resizable": false,
         "decorations": false,
         "transparent": true,

@@ -2,7 +2,7 @@
 //!
 //! Coordinates:
 //! - Dual windows: `"main"` (Reasoning Graph Side Panel with native macOS Liquid Glass /
-//!   HudWindow fallback) and `"pill"` (always-on-top transparent Dynamic Micro-Pill).
+//!   HudWindow fallback) and `"pill"` (always-on-top transparent Desktop Pet AI Office / Micro-Pill).
 //! - System Tray (`tray-icon`) with instant window toggles, lossless Antigravity handoff,
 //!   and clean background-service teardown on Quit.
 //! - Live `SessionWatcher` and `ProxyServer` orchestration with Tauri event forwarding.
@@ -155,7 +155,7 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle_pill = MenuItem::with_id(
         app,
         TRAY_TOGGLE_PILL_ID,
-        "显示/隐藏悬浮微件",
+        "显示/隐藏桌宠办公室",
         true,
         None::<&str>,
     )?;

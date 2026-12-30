@@ -1,6 +1,6 @@
 //! Dual-window management, native macOS vibrancy surface setup,
 //! and screen-clamped geometry helpers for Graft's `"main"` sidebar and `"pill"`
-//! floating Dynamic Micro-Pill.
+//! floating Desktop Pet AI Office / Micro-Pill window.
 
 use std::sync::OnceLock;
 
@@ -38,11 +38,11 @@ pub const PILL_MIN_WIDTH: f64 = 48.0;
 /// Minimum logical height allowed when dynamically resizing the Micro-Pill.
 pub const PILL_MIN_HEIGHT: f64 = 24.0;
 
-/// Default logical width of the Micro-Pill at startup (matches `tauri.conf.json`).
-pub const PILL_DEFAULT_WIDTH: f64 = 188.0;
+/// Default logical width of the Desktop Pet AI Office floating window at startup (matches `tauri.conf.json`).
+pub const PILL_DEFAULT_WIDTH: f64 = 280.0;
 
-/// Default logical height of the Micro-Pill at startup (matches `tauri.conf.json`).
-pub const PILL_DEFAULT_HEIGHT: f64 = 48.0;
+/// Default logical height of the Desktop Pet AI Office floating window at startup (matches `tauri.conf.json`).
+pub const PILL_DEFAULT_HEIGHT: f64 = 204.0;
 
 /// Right-edge margin (logical pixels) used when placing the Micro-Pill on startup.
 const PILL_STARTUP_MARGIN_RIGHT: f64 = 20.0;
@@ -75,6 +75,8 @@ impl WorkArea {
             && self.height.is_finite()
             && self.width > 0.0
             && self.height > 0.0
+            && self.right().is_finite()
+            && self.bottom().is_finite()
     }
 }
 
@@ -177,7 +179,8 @@ pub fn compute_main_panel_rect(
 }
 
 /// Compute the clamped logical target rectangle for `"pill"` during dynamic state transitions
-/// (e.g. `76×30` resting ↔ `268×164` expanded ↔ `224×38` handoff toast).
+/// (Desktop Pet `280×188..236` ↔ Full Office `352×300..396` ↔ Minimized Capsule `188×48` ↔
+/// Grafting Toast `256×52`).
 ///
 /// When `anchor_right == true`, preserves the current right edge (`current.x + current.width`)
 /// so expanding the pill grows leftward instead of clipping past the right screen edge.
@@ -316,7 +319,8 @@ pub fn apply_main_window_surface(window: &WebviewWindow) {
 /// Configure the `"pill"` window surface and initial desktop position.
 ///
 /// Intentionally does NOT attach `NSGlassEffectView` or `NSVisualEffectView` to `"pill"` so
-/// dynamic capsule resizing (`76×30` ↔ `268×164` ↔ `224×38`) renders purely via transparent
+/// dynamic resizing across Desktop Pet (`280×188..236`), Full Office (`352×300..396`),
+/// Minimized Capsule (`188×48`), and Grafting Toast (`256×52`) renders purely via transparent
 /// CSS rounding without AppKit square clipping artifacts.
 pub fn configure_pill_window(window: &WebviewWindow) {
     if let Err(err) = window.set_visible_on_all_workspaces(true) {
@@ -695,43 +699,95 @@ mod tests {
 
     #[test]
     fn initial_pill_position_sits_top_right_with_margin() {
-        assert_eq!(PILL_DEFAULT_WIDTH, 188.0);
-        assert_eq!(PILL_DEFAULT_HEIGHT, 48.0);
+        assert_eq!(PILL_DEFAULT_WIDTH, 280.0);
+        assert_eq!(PILL_DEFAULT_HEIGHT, 204.0);
         let (x, y) = compute_initial_pill_position(
             PILL_DEFAULT_WIDTH,
             PILL_DEFAULT_HEIGHT,
             STANDARD_WORK_AREA,
         );
-        assert_eq!(x, 1440.0 - 188.0 - 20.0);
+        assert_eq!(x, 1440.0 - 280.0 - 20.0);
         assert_eq!(y, 25.0 + 16.0);
+        assert_eq!(x + PILL_DEFAULT_WIDTH, 1420.0);
+        assert!(y + PILL_DEFAULT_HEIGHT <= STANDARD_WORK_AREA.bottom());
     }
 
     #[test]
-    fn floating_office_pill_expands_right_anchored_up_to_388px_and_clamps_cleanly() {
-        // Startup compact bar (188x48) anchored 20px from right edge of 1440px display (right = 1420).
-        let compact = WindowRect {
-            x: 1232.0,
-            y: 41.0,
+    fn tauri_conf_pill_window_matches_desktop_pet_defaults_and_flags() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let windows = conf["app"]["windows"]
+            .as_array()
+            .expect("app.windows array");
+        let pill = windows
+            .iter()
+            .find(|w| w["label"].as_str() == Some(PILL_WINDOW_LABEL))
+            .expect("pill window definition");
+
+        assert_eq!(pill["title"].as_str(), Some("Graft Office Pet"));
+        assert_eq!(pill["width"].as_f64(), Some(PILL_DEFAULT_WIDTH));
+        assert_eq!(pill["height"].as_f64(), Some(PILL_DEFAULT_HEIGHT));
+        assert_eq!(pill["resizable"].as_bool(), Some(false));
+        assert_eq!(pill["decorations"].as_bool(), Some(false));
+        assert_eq!(pill["transparent"].as_bool(), Some(true));
+        assert_eq!(pill["alwaysOnTop"].as_bool(), Some(true));
+        assert_eq!(pill["shadow"].as_bool(), Some(false));
+        assert_eq!(pill["skipTaskbar"].as_bool(), Some(true));
+        assert_eq!(pill["visible"].as_bool(), Some(true));
+        assert_eq!(pill["visibleOnAllWorkspaces"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn desktop_pet_all_four_modes_transition_right_anchored_and_clamp_bottom_cleanly() {
+        // Default Desktop Pet startup position (280x204) anchored 20px from right edge (right = 1420).
+        let (init_x, init_y) = compute_initial_pill_position(
+            PILL_DEFAULT_WIDTH,
+            PILL_DEFAULT_HEIGHT,
+            STANDARD_WORK_AREA,
+        );
+        let pet_default = WindowRect {
+            x: init_x,
+            y: init_y,
             width: PILL_DEFAULT_WIDTH,
             height: PILL_DEFAULT_HEIGHT,
         };
-        // Expand into Floating Office panel (352x388) preserving right edge at 1420.
-        let expanded =
-            compute_pill_resize_rect(compact, 352.0, 388.0, true, STANDARD_WORK_AREA).unwrap();
-        assert_eq!(expanded.width, 352.0);
-        assert_eq!(expanded.height, 388.0);
-        assert_eq!(expanded.x + expanded.width, 1420.0);
-        assert_eq!(expanded.x, 1068.0);
-        assert_eq!(expanded.y, 41.0);
+        assert_eq!(pet_default.x, 1140.0);
+        assert_eq!(pet_default.y, 41.0);
+        assert_eq!(pet_default.x + pet_default.width, 1420.0);
 
-        // Transition to Grafting toast (256x52) still right-anchored at 1420.
+        // 1. Desktop Pet height adjustments across 280 x 188..236 preserve right edge and origin.
+        let pet_standby =
+            compute_pill_resize_rect(pet_default, 280.0, 188.0, true, STANDARD_WORK_AREA).unwrap();
+        assert_eq!(pet_standby, WindowRect { x: 1140.0, y: 41.0, width: 280.0, height: 188.0 });
+
+        let pet_tall =
+            compute_pill_resize_rect(pet_standby, 280.0, 236.0, true, STANDARD_WORK_AREA).unwrap();
+        assert_eq!(pet_tall, WindowRect { x: 1140.0, y: 41.0, width: 280.0, height: 236.0 });
+
+        // 2. Desktop Pet -> Full Office (352 x 300..396) grows leftward preserving right edge 1420.
+        let office_min =
+            compute_pill_resize_rect(pet_tall, 352.0, 300.0, true, STANDARD_WORK_AREA).unwrap();
+        assert_eq!(office_min, WindowRect { x: 1068.0, y: 41.0, width: 352.0, height: 300.0 });
+        assert_eq!(office_min.x + office_min.width, 1420.0);
+
+        let office_max =
+            compute_pill_resize_rect(office_min, 352.0, 396.0, true, STANDARD_WORK_AREA).unwrap();
+        assert_eq!(office_max, WindowRect { x: 1068.0, y: 41.0, width: 352.0, height: 396.0 });
+        assert_eq!(office_max.x + office_max.width, 1420.0);
+
+        // 3. Full Office -> Minimized Capsule (188 x 48) shrinks right-anchored at 1420.
+        let capsule =
+            compute_pill_resize_rect(office_max, 188.0, 48.0, true, STANDARD_WORK_AREA).unwrap();
+        assert_eq!(capsule, WindowRect { x: 1232.0, y: 41.0, width: 188.0, height: 48.0 });
+        assert_eq!(capsule.x + capsule.width, 1420.0);
+
+        // 4. Capsule -> Grafting Toast (256 x 52) stays right-anchored at 1420.
         let toast =
-            compute_pill_resize_rect(expanded, 256.0, 52.0, true, STANDARD_WORK_AREA).unwrap();
+            compute_pill_resize_rect(capsule, 256.0, 52.0, true, STANDARD_WORK_AREA).unwrap();
+        assert_eq!(toast, WindowRect { x: 1164.0, y: 41.0, width: 256.0, height: 52.0 });
         assert_eq!(toast.x + toast.width, 1420.0);
-        assert_eq!(toast.width, 256.0);
-        assert_eq!(toast.height, 52.0);
 
-        // Collapse back to 188x48 returns to exact original coordinates.
+        // 5. Grafting Toast -> Desktop Pet (280 x 204) restores exact startup coordinates.
         let restored = compute_pill_resize_rect(
             toast,
             PILL_DEFAULT_WIDTH,
@@ -740,24 +796,54 @@ mod tests {
             STANDARD_WORK_AREA,
         )
         .unwrap();
-        assert_eq!(restored, compact);
+        assert_eq!(restored, pet_default);
 
-        // Near bottom of screen, expanding to 388px height clamps y cleanly inside work_area.
-        let near_bottom = WindowRect {
-            x: 1232.0,
-            y: 840.0,
-            width: PILL_DEFAULT_WIDTH,
-            height: PILL_DEFAULT_HEIGHT,
+        // 6. Bottom-edge clamping across all 4 modes when anchored near bottom of work_area (bottom = 900).
+        let pet_near_bottom = WindowRect {
+            x: 1140.0,
+            y: 696.0,
+            width: 280.0,
+            height: 204.0,
         };
-        let clamped_bottom =
-            compute_pill_resize_rect(near_bottom, 352.0, 388.0, true, STANDARD_WORK_AREA)
+        let pet_tall_clamped =
+            compute_pill_resize_rect(pet_near_bottom, 280.0, 236.0, true, STANDARD_WORK_AREA)
                 .unwrap();
-        assert_eq!(clamped_bottom.y, STANDARD_WORK_AREA.bottom() - 388.0);
-        assert_eq!(clamped_bottom.x + clamped_bottom.width, 1420.0);
+        assert_eq!(pet_tall_clamped.y, STANDARD_WORK_AREA.bottom() - 236.0);
+        assert_eq!(pet_tall_clamped.x + pet_tall_clamped.width, 1420.0);
+
+        let office_clamped =
+            compute_pill_resize_rect(pet_near_bottom, 352.0, 396.0, true, STANDARD_WORK_AREA)
+                .unwrap();
+        assert_eq!(office_clamped.y, STANDARD_WORK_AREA.bottom() - 396.0);
+        assert_eq!(office_clamped.x, 1068.0);
+        assert_eq!(office_clamped.x + office_clamped.width, 1420.0);
+
+        let capsule_near_bottom = WindowRect {
+            x: 1232.0,
+            y: 852.0,
+            width: 188.0,
+            height: 48.0,
+        };
+        let restored_from_bottom = compute_pill_resize_rect(
+            capsule_near_bottom,
+            PILL_DEFAULT_WIDTH,
+            PILL_DEFAULT_HEIGHT,
+            true,
+            STANDARD_WORK_AREA,
+        )
+        .unwrap();
+        assert_eq!(restored_from_bottom.y, STANDARD_WORK_AREA.bottom() - 204.0);
+        assert_eq!(restored_from_bottom.x, 1140.0);
+
+        let toast_from_bottom =
+            compute_pill_resize_rect(capsule_near_bottom, 256.0, 52.0, true, STANDARD_WORK_AREA)
+                .unwrap();
+        assert_eq!(toast_from_bottom.y, STANDARD_WORK_AREA.bottom() - 52.0);
+        assert_eq!(toast_from_bottom.x + toast_from_bottom.width, 1420.0);
     }
 
     #[test]
-    fn initial_pill_position_handles_tiny_subpixel_work_area_and_non_finite_dimensions() {
+    fn initial_pill_position_and_resize_handle_tiny_subpixel_and_non_finite_work_area() {
         // Sub-1.0 logical work_area (e.g. 1px virtual screen at 2x scale = 0.5) must NEVER panic.
         let subpixel = WorkArea {
             x: 0.0,
@@ -770,7 +856,27 @@ mod tests {
         assert!(sx.is_finite() && sy.is_finite());
         assert_eq!((sx, sy), (0.0, 0.0));
 
-        // Tiny monitor smaller than pill dimensions clamps cleanly inside bounds.
+        let pet_cur = WindowRect {
+            x: 1140.0,
+            y: 41.0,
+            width: PILL_DEFAULT_WIDTH,
+            height: PILL_DEFAULT_HEIGHT,
+        };
+        for (tw, th) in [
+            (280.0, 188.0),
+            (280.0, 236.0),
+            (352.0, 300.0),
+            (352.0, 396.0),
+            (188.0, 48.0),
+            (256.0, 52.0),
+        ] {
+            let r = compute_pill_resize_rect(pet_cur, tw, th, true, subpixel).unwrap();
+            assert!(r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite());
+            assert_eq!(r.x, 0.0);
+            assert_eq!(r.y, 0.0);
+        }
+
+        // Tiny monitor smaller than Desktop Pet (280x204) clamps both x and y cleanly inside bounds.
         let small = WorkArea {
             x: 10.0,
             y: 20.0,
@@ -780,12 +886,79 @@ mod tests {
         let (tx, ty) =
             compute_initial_pill_position(PILL_DEFAULT_WIDTH, PILL_DEFAULT_HEIGHT, small);
         assert_eq!(tx, 10.0);
-        assert_eq!(ty, 20.0 + 16.0);
+        assert_eq!(ty, 20.0);
+
+        // Tight vertical monitor just barely taller than Desktop Pet (210px) clamps y so bottom stays inside.
+        let tight_height = WorkArea {
+            x: 10.0,
+            y: 20.0,
+            width: 400.0,
+            height: 210.0,
+        };
+        let (hx, hy) =
+            compute_initial_pill_position(PILL_DEFAULT_WIDTH, PILL_DEFAULT_HEIGHT, tight_height);
+        assert_eq!(hx, 10.0 + 400.0 - 280.0 - 20.0);
+        assert_eq!(hy, 20.0 + 6.0);
+        assert_eq!(hy + PILL_DEFAULT_HEIGHT, tight_height.bottom());
+
+        // Medium-tiny monitor (220x160): Capsule (188x48) fits; Pet (280x204) and Full Office (352x396) clamp to work_area.
+        let medium_tiny = WorkArea {
+            x: 10.0,
+            y: 20.0,
+            width: 220.0,
+            height: 160.0,
+        };
+        let cap_tiny =
+            compute_pill_resize_rect(pet_cur, 188.0, 48.0, true, medium_tiny).unwrap();
+        assert_eq!(cap_tiny.width, 188.0);
+        assert_eq!(cap_tiny.height, 48.0);
+        assert!(cap_tiny.x >= medium_tiny.x && cap_tiny.x + cap_tiny.width <= medium_tiny.right());
+        assert!(cap_tiny.y >= medium_tiny.y && cap_tiny.y + cap_tiny.height <= medium_tiny.bottom());
+
+        let office_tiny =
+            compute_pill_resize_rect(cap_tiny, 352.0, 396.0, true, medium_tiny).unwrap();
+        assert_eq!(
+            office_tiny,
+            WindowRect {
+                x: 10.0,
+                y: 20.0,
+                width: 220.0,
+                height: 160.0,
+            }
+        );
+
+        // Invalid / non-finite WorkAreas never panic and always return safe finite values.
+        let invalid_work_areas = [
+            WorkArea { x: 0.0, y: 0.0, width: 0.0, height: 800.0 },
+            WorkArea { x: 0.0, y: 0.0, width: 1440.0, height: -10.0 },
+            WorkArea { x: f64::NAN, y: 25.0, width: 1440.0, height: 875.0 },
+            WorkArea { x: 0.0, y: f64::INFINITY, width: 1440.0, height: 875.0 },
+            WorkArea { x: 0.0, y: 0.0, width: f64::INFINITY, height: 875.0 },
+            WorkArea { x: 0.0, y: 0.0, width: 1440.0, height: f64::NEG_INFINITY },
+            WorkArea { x: f64::MAX, y: 0.0, width: f64::MAX, height: 875.0 },
+        ];
+        for bad_wa in invalid_work_areas {
+            let (ix, iy) =
+                compute_initial_pill_position(PILL_DEFAULT_WIDTH, PILL_DEFAULT_HEIGHT, bad_wa);
+            assert_eq!((ix, iy), (20.0, 40.0));
+
+            let resized =
+                compute_pill_resize_rect(pet_cur, 352.0, 396.0, true, bad_wa).unwrap();
+            assert!(
+                resized.x.is_finite()
+                    && resized.y.is_finite()
+                    && resized.width.is_finite()
+                    && resized.height.is_finite()
+            );
+            assert_eq!(resized.width, 352.0);
+            assert_eq!(resized.height, 396.0);
+            assert_eq!(resized.x + resized.width, pet_cur.x + pet_cur.width);
+        }
 
         // Non-finite or non-positive pill dimensions sanitize to defaults without emitting NaN.
         for (w, h) in [
-            (f64::NAN, 48.0),
-            (188.0, f64::INFINITY),
+            (f64::NAN, 204.0),
+            (280.0, f64::INFINITY),
             (-10.0, 0.0),
             (f64::NEG_INFINITY, f64::NAN),
         ] {
@@ -926,5 +1099,41 @@ mod tests {
         let final_rect = win.lock().unwrap().rect;
         assert_eq!(final_rect.x + final_rect.width, 1420.0);
         assert_eq!(final_rect.y, 41.0);
+    }
+
+    #[test]
+    fn macos_set_content_size_preserves_right_anchor_and_top_y_across_all_desktop_pet_modes() {
+        let (init_x, init_y) = compute_initial_pill_position(
+            PILL_DEFAULT_WIDTH,
+            PILL_DEFAULT_HEIGHT,
+            STANDARD_WORK_AREA,
+        );
+        let startup = WindowRect {
+            x: init_x,
+            y: init_y,
+            width: PILL_DEFAULT_WIDTH,
+            height: PILL_DEFAULT_HEIGHT,
+        };
+        let mut pet_win = MockMacOsWindow { rect: startup };
+
+        // Cycle through Desktop Pet (280x188..236), Full Office (352x300..396),
+        // Minimized Capsule (188x48), Grafting Toast (256x52), and back to Desktop Pet (280x204).
+        for (w, h) in [
+            (280.0, 236.0),
+            (352.0, 300.0),
+            (352.0, 396.0),
+            (188.0, 48.0),
+            (256.0, 52.0),
+            (280.0, 188.0),
+            (PILL_DEFAULT_WIDTH, PILL_DEFAULT_HEIGHT),
+        ] {
+            let next =
+                compute_pill_resize_rect(pet_win.rect, w, h, true, STANDARD_WORK_AREA).unwrap();
+            apply_logical_rect_with_ops(&mut pet_win, next).unwrap();
+            assert_eq!(pet_win.rect, next);
+            assert_eq!(pet_win.rect.x + pet_win.rect.width, 1420.0);
+            assert_eq!(pet_win.rect.y, 41.0);
+        }
+        assert_eq!(pet_win.rect, startup);
     }
 }
