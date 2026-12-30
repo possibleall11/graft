@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use graft_core::{
-    normalize_lang_code, AutoNodeInput, AutoUpsertResult, EdgeKind, GraftError, GraftStore, Node,
-    NodeKind, NodeStatus, TopicStatus, VerdictBy,
+    canonicalize_workspace_path, normalize_lang_code, AutoNodeInput, AutoUpsertResult, EdgeKind,
+    GraftError, GraftStore, Node, NodeKind, NodeStatus, Session, TopicStatus, VerdictBy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,7 +37,10 @@ use tracing::{debug, info, warn};
 use crate::error::{Result, WatcherError};
 pub use crate::parsers::INTERNAL_DISTILL_SENTINEL;
 use crate::parsers::{parse_transcript_incremental, IncrementalCursor, TurnRecord, TurnRole};
-use crate::watcher::{DistillCompletedEvent, DistillErrorEvent, WatcherEvent};
+use crate::watcher::{
+    load_session_meta, save_session_meta, DistillCompletedEvent, DistillErrorEvent,
+    SessionRebindCommand, WatcherEvent,
+};
 use crate::AgentSource;
 
 /// Default trailing-edge debounce interval per session (milliseconds).
@@ -66,8 +69,15 @@ const MAX_BACKFILL_TURNS: usize = 60;
 const MIN_BACKFILL_DELTA_CHARS: usize = 24_000;
 const MAX_BACKFILL_DELTA_CHARS: usize = 48_000;
 const MAX_DIRECTORY_NODES: usize = 64;
+const MAX_ROUTING_ACTIVE_TOPICS: usize = 24;
 const MAX_CONCURRENT_DISTILLS: usize = 4;
-const DELTA_SCHEMA_KEYS: &[&str] = &["nodes_to_upsert", "rejections", "acceptances", "edges"];
+const DELTA_SCHEMA_KEYS: &[&str] = &[
+    "topic_route",
+    "nodes_to_upsert",
+    "rejections",
+    "acceptances",
+    "edges",
+];
 const GEMINI_CLI_INSTALL_HINT: &str = "npm i -g @google/gemini-cli";
 const AGY_CLI_INSTALL_HINT: &str = "Install Antigravity CLI (~/.gemini/bin/agy)";
 const GEMINI_CLI_INSTRUCTION: &str = "Read the system instructions and input payload from stdin and return ONLY strict JSON matching the exact schema requested on stdin (no commentary, no markdown wrapper, no tool execution).";
@@ -332,13 +342,45 @@ pub(crate) fn describe_display_language(normalized_lang: &str) -> String {
 /// Build the crisp English distiller system prompt with an explicit
 /// **Language & Single-Root Hierarchy Contract** for `target_lang`.
 pub fn build_system_prompt(target_lang: &str) -> String {
+    build_system_prompt_with_routing(target_lang, false)
+}
+
+/// Build the distiller system prompt, optionally including zero-extra-call
+/// multi-session `topic_route` instructions when `include_topic_routing` is `true`.
+pub fn build_system_prompt_with_routing(
+    target_lang: &str,
+    include_topic_routing: bool,
+) -> String {
     let resolved = resolve_display_language(Some(target_lang));
     let lang_label = describe_display_language(&resolved);
+    let route_schema = if include_topic_routing {
+        r#"  "topic_route": {
+    "action": "reuse" | "create" | "rename_current",
+    "topic_id": "existing_topic_id_for_reuse_only",
+    "title": "concise_title_for_create_or_rename_current"
+  },
+"#
+    } else {
+        ""
+    };
+    let route_contract = if include_topic_routing {
+        format!(
+            r#"
+6. Topic Routing (when `[Active Topics in Workspace]` is provided):
+   - Reuse: If this conversation clearly continues or shares an existing active topic (e.g., Codex and Antigravity collaborating on the same task), emit `"topic_route": {{"action": "reuse", "topic_id": "<existing_id>"}}`.
+   - Create: If this conversation is a distinct, unrelated task from existing non-empty topics (e.g., a second window working on a different feature/bug), emit `"topic_route": {{"action": "create", "title": "<concise title in {lang_label}>"}}` and emit fresh nodes (`"id": null`) for the new topic rather than reusing IDs from the unrelated current topic.
+   - Rename Current: If the currently assigned topic is still an empty/default placeholder (`"Default Topic"` or `"Active Session"`) and matches this task, emit `"topic_route": {{"action": "rename_current", "title": "<concise title in {lang_label}>"}}`.
+   - Omit `"topic_route"` (or set `null`) if the turn is too trivial to classify or already matches the current non-placeholder topic."#
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         r#"You are Graft's incremental reasoning graph distiller.
 Given a compact directory of existing reasoning nodes and a tiny recent 1-2 turn conversation delta, emit ONLY strict JSON matching this exact schema (no commentary outside JSON):
 {{
-  "nodes_to_upsert": [
+{route_schema}  "nodes_to_upsert": [
     {{
       "id": null,
       "temp_id": "optional_local_alias",
@@ -362,11 +404,11 @@ Given a compact directory of existing reasoning nodes and a tiny recent 1-2 turn
 }}
 
 Language & Single-Root Hierarchy Contract:
-1. Output Language: Keep ALL JSON keys and ALL enum values (`kind`, `status`, edge `kind`) strictly in the exact English schema above. Write all human-facing strings (`title`, `detail`, `reason`) in natural {lang_label}, while preserving technical identifiers, code symbols, API/crate/module names, CLI flags, and file paths verbatim.
-2. Single Primary Goal Root: Maintain AT MOST ONE primary `goal` root per topic. If a `goal` node already exists in the Existing Node Directory, DO NOT create another top-level `goal`; attach new `proposal` nodes to the existing primary `goal` (or a parent `proposal`) via `part_of` edges.
+1. Output Language: Keep ALL JSON keys and ALL enum values (`kind`, `status`, edge `kind`, `topic_route.action`) strictly in the exact English schema above. Write all human-facing strings (`title`, `detail`, `reason`) in natural {lang_label}, while preserving technical identifiers, code symbols, API/crate/module names, CLI flags, and file paths verbatim.
+2. Single Primary Goal Root: Maintain AT MOST ONE primary `goal` root per topic. If a `goal` node already exists in the Existing Node Directory (and you are not creating a new topic), DO NOT create another top-level `goal`; attach new `proposal` nodes to the existing primary `goal` (or a parent `proposal`) via `part_of` edges.
 3. Anchored Premises: Every `premise` must be linked via a `based_on` edge from a `proposal` or `goal` (no floating orphan premises).
 4. High Signal Only: Extract ONLY high-signal architectural goals, concrete design proposals, key verified premises, explicit user rejections/red-lines, acceptances, and unresolved gaps. Skip trivial test/build/lint/formatting chatter; return empty arrays when nothing high-signal occurred. Cap output to at most ~6 nodes per batch.
-5. Reuse Existing IDs & Conciseness: Reuse existing node IDs from the directory when updating, accepting, rejecting, or linking edges. Keep titles under 90 characters and details concise."#
+5. Reuse Existing IDs & Conciseness: Reuse existing node IDs from the directory when updating, accepting, rejecting, or linking edges. Keep titles under 90 characters and details concise.{route_contract}"#
     )
 }
 
@@ -710,9 +752,44 @@ impl DistillerConfig {
     }
 }
 
+/// Piggybacked zero-extra-call topic routing action emitted by the distiller
+/// when `DistillBatch::allow_topic_routing` is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicRouteAction {
+    Reuse,
+    Create,
+    RenameCurrent,
+}
+
+/// Topic routing decision piggybacked onto [`DistillDelta`] so concurrent sessions
+/// automatically share a Topic when working on the same task and split into separate
+/// Topics when working on unrelated tasks with zero extra LLM calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicRouteDecision {
+    pub action: TopicRouteAction,
+    #[serde(default)]
+    pub topic_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// Compact summary of an active workspace topic injected into the distiller prompt
+/// when `DistillBatch::allow_topic_routing` is `true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTopicSummary {
+    pub id: String,
+    pub title: String,
+    pub node_count: usize,
+    pub primary_goal_title: Option<String>,
+    pub is_current: bool,
+}
+
 /// Structured delta returned by the fast distillation model.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DistillDelta {
+    #[serde(default)]
+    pub topic_route: Option<TopicRouteDecision>,
     #[serde(default)]
     pub nodes_to_upsert: Vec<DistillNodeOp>,
     #[serde(default)]
@@ -725,10 +802,18 @@ pub struct DistillDelta {
 
 impl DistillDelta {
     pub fn is_empty(&self) -> bool {
-        self.nodes_to_upsert.is_empty()
+        self.topic_route.is_none()
+            && self.nodes_to_upsert.is_empty()
             && self.rejections.is_empty()
             && self.acceptances.is_empty()
             && self.edges.is_empty()
+    }
+
+    fn has_graph_mutations(&self) -> bool {
+        !self.nodes_to_upsert.is_empty()
+            || !self.rejections.is_empty()
+            || !self.acceptances.is_empty()
+            || !self.edges.is_empty()
     }
 }
 
@@ -793,7 +878,7 @@ pub struct DistillApplyStats {
 }
 
 /// Input batch describing newly observed turns for a session ready for distillation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DistillBatch {
     pub session_key: String,
     pub workspace_id: String,
@@ -802,6 +887,20 @@ pub struct DistillBatch {
     pub log_path: PathBuf,
     pub external_session_id: Option<String>,
     pub turns: Vec<TurnRecord>,
+    /// When `true`, injects `[Active Topics in Workspace]` into the prompt and honors
+    /// a piggybacked `DistillDelta::topic_route` (`reuse` | `create` | `rename_current`)
+    /// before applying node/edge mutations.
+    #[serde(default)]
+    pub allow_topic_routing: bool,
+}
+
+/// Complete outcome of executing a [`DistillBatch`], including the final resolved
+/// `effective_topic_id` after any piggybacked `topic_route` decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistillBatchOutcome {
+    pub effective_topic_id: String,
+    pub topic_routed: bool,
+    pub stats: DistillApplyStats,
 }
 
 /// Stateless HTTP + `GraftStore` distiller executor (can be called directly via
@@ -851,7 +950,21 @@ impl Distiller {
         store: Arc<Mutex<GraftStore>>,
         batch: &DistillBatch,
     ) -> Result<Option<DistillApplyStats>> {
-        self.distill_batch_with_limits(store, batch, None, None)
+        Ok(self
+            .distill_batch_with_limits(store, batch, None, None, true)
+            .await?
+            .map(|outcome| outcome.stats))
+    }
+
+    /// Execute a single incremental distillation round for `batch`, returning both the
+    /// applied [`DistillApplyStats`] and the final resolved `effective_topic_id` after any
+    /// piggybacked `topic_route` decision.
+    pub async fn distill_batch_with_outcome(
+        &self,
+        store: Arc<Mutex<GraftStore>>,
+        batch: &DistillBatch,
+    ) -> Result<Option<DistillBatchOutcome>> {
+        self.distill_batch_with_limits(store, batch, None, None, true)
             .await
     }
 
@@ -861,7 +974,8 @@ impl Distiller {
         batch: &DistillBatch,
         max_turns_override: Option<usize>,
         max_delta_chars_override: Option<usize>,
-    ) -> Result<Option<DistillApplyStats>> {
+        enforce_session_binding: bool,
+    ) -> Result<Option<DistillBatchOutcome>> {
         let cfg = self.config();
         if !cfg.is_active() || batch.turns.is_empty() {
             return Ok(None);
@@ -869,9 +983,13 @@ impl Distiller {
 
         // 1. Resolve display language (off the Tokio worker thread and BEFORE acquiring
         // the SQLite mutex so any one-time OS locale probe never blocks async workers or DB
-        // locks), then validate target topic and read the compact existing node directory.
+        // locks), verify the session has not already been rebound to another workspace/topic,
+        // validate target topic, and read the compact existing node directory (plus active
+        // workspace topics when `effective_allow_topic_routing == true`).
         let ws_id = batch.workspace_id.clone();
         let topic_id = batch.topic_id.clone();
+        let initial_allow_topic_routing = batch.allow_topic_routing;
+        let log_path_for_read = batch.log_path.to_string_lossy().to_string();
         let configured_lang = cfg.display_language.clone();
         let store_for_read = Arc::clone(&store);
         let maybe_context = tokio::task::spawn_blocking(move || {
@@ -879,6 +997,35 @@ impl Distiller {
             let guard = store_for_read
                 .lock()
                 .map_err(|e| WatcherError::Sync(format!("store mutex poisoned: {e}")))?;
+
+            let mut effective_allow_topic_routing = initial_allow_topic_routing;
+            if enforce_session_binding {
+                if let Some(sess) = lookup_session_by_log_path_flexible(&guard, &log_path_for_read)?
+                {
+                    if sess.workspace_id.as_deref() != Some(ws_id.as_str())
+                        || sess.topic_id.as_deref() != Some(topic_id.as_str())
+                    {
+                        debug!(
+                            log_path = %log_path_for_read,
+                            batch_workspace = %ws_id,
+                            batch_topic = %topic_id,
+                            current_workspace = ?sess.workspace_id,
+                            current_topic = ?sess.topic_id,
+                            "aborting stale distill batch before LLM call: session was rebound"
+                        );
+                        return Ok(None);
+                    }
+                    if effective_allow_topic_routing
+                        && load_session_meta(&guard, &sess.id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|m| m.topic_routed)
+                    {
+                        effective_allow_topic_routing = false;
+                    }
+                }
+            }
+
             match guard.get_topic(&topic_id) {
                 Ok(topic)
                     if topic.workspace_id == ws_id && topic.status != TopicStatus::Archived => {}
@@ -887,28 +1034,83 @@ impl Distiller {
             }
             let nodes = guard.list_nodes(&topic_id)?;
             let globals = guard.list_global_redlines(&ws_id)?;
-            Ok::<_, WatcherError>(Some((nodes, globals, target_lang)))
+            let active_topics = if effective_allow_topic_routing {
+                let mut summaries = Vec::new();
+                let mut all_active: Vec<_> = guard
+                    .list_topics(&ws_id, false)?
+                    .into_iter()
+                    .filter(|t| t.status == TopicStatus::Active)
+                    .collect();
+                // Ensure current topic is always included within the cap if active.
+                if let Some(cur_idx) = all_active.iter().position(|t| t.id == topic_id) {
+                    if cur_idx >= MAX_ROUTING_ACTIVE_TOPICS {
+                        let cur = all_active.remove(cur_idx);
+                        all_active.insert(0, cur);
+                    }
+                }
+                for topic in all_active.into_iter().take(MAX_ROUTING_ACTIVE_TOPICS) {
+                    let is_current = topic.id == topic_id;
+                    let (node_count, primary_goal_title) = if is_current {
+                        (
+                            nodes.len(),
+                            select_primary_goal(&nodes).map(|g| g.title.clone()),
+                        )
+                    } else {
+                        let t_nodes = guard.list_nodes(&topic.id)?;
+                        (
+                            t_nodes.len(),
+                            select_primary_goal(&t_nodes).map(|g| g.title.clone()),
+                        )
+                    };
+                    summaries.push(ActiveTopicSummary {
+                        id: topic.id,
+                        title: topic.title,
+                        node_count,
+                        primary_goal_title,
+                        is_current,
+                    });
+                }
+                Some(summaries)
+            } else {
+                None
+            };
+            Ok::<_, WatcherError>(Some((
+                nodes,
+                globals,
+                target_lang,
+                active_topics,
+                effective_allow_topic_routing,
+            )))
         })
         .await
         .map_err(|e| WatcherError::Sync(format!("blocking store read join error: {e}")))??;
 
-        let Some((topic_nodes, global_redlines, target_lang)) = maybe_context else {
+        let Some((
+            topic_nodes,
+            global_redlines,
+            target_lang,
+            active_topics,
+            allow_topic_routing,
+        )) = maybe_context
+        else {
             return Ok(None);
         };
 
-        // 2. Build compact system & user prompts with resolved target language & single-root contract.
+        // 2. Build compact system & user prompts with resolved target language, single-root
+        // contract, and optional piggybacked topic routing context.
         let effective_max_turns = max_turns_override.unwrap_or(cfg.max_turns_per_batch).max(1);
         let effective_max_chars = max_delta_chars_override
             .unwrap_or(cfg.max_delta_chars)
             .max(256);
-        let system_prompt = build_system_prompt(&target_lang);
-        let user_prompt = build_user_prompt_with_language(
+        let system_prompt = build_system_prompt_with_routing(&target_lang, allow_topic_routing);
+        let user_prompt = build_user_prompt_with_routing(
             &topic_nodes,
             &global_redlines,
             &batch.turns,
             effective_max_turns,
             effective_max_chars,
             &target_lang,
+            active_topics.as_deref(),
         );
 
         // 3. Call configured provider (HTTP or local headless CLI) with bounded timeout & I/O.
@@ -919,41 +1121,245 @@ impl Distiller {
         // 4. Extract strict JSON `DistillDelta` (handling markdown fences & prose).
         let delta = parse_distill_delta_json(&raw_content)?;
 
-        // 5. Re-verify topic is still active (not archived/deleted while HTTP was in flight),
+        // 5. Re-verify BOTH session binding (preventing stale in-flight batches from clobbering
+        // manual rebinds or Turn-N `BriefHeader` rebinds) AND topic active status, safely apply
+        // any piggybacked `topic_route` BEFORE node/edge mutations, persist sticky binding,
         // then apply delta to SQLite with strict topic isolation & Human Authority Lock.
         let workspace_id = batch.workspace_id.clone();
         let topic_id = batch.topic_id.clone();
         let source = batch.source;
         let ext_sid = batch.external_session_id.clone();
+        let log_path_str = batch.log_path.to_string_lossy().to_string();
         let store_for_write = Arc::clone(&store);
 
-        let maybe_stats = tokio::task::spawn_blocking(move || {
+        let maybe_outcome = tokio::task::spawn_blocking(move || {
             let guard = store_for_write
                 .lock()
                 .map_err(|e| WatcherError::Sync(format!("store mutex poisoned: {e}")))?;
-            match guard.get_topic(&topic_id) {
+
+            let mut effective_allow_topic_routing = allow_topic_routing;
+            if enforce_session_binding {
+                if let Some(sess) = lookup_session_by_log_path_flexible(&guard, &log_path_str)? {
+                    if sess.workspace_id.as_deref() != Some(workspace_id.as_str())
+                        || sess.topic_id.as_deref() != Some(topic_id.as_str())
+                    {
+                        debug!(
+                            log_path = %log_path_str,
+                            batch_workspace = %workspace_id,
+                            batch_topic = %topic_id,
+                            current_workspace = ?sess.workspace_id,
+                            current_topic = ?sess.topic_id,
+                            "aborting stale in-flight distill batch after LLM call: session was rebound"
+                        );
+                        return Ok(None);
+                    }
+                    if effective_allow_topic_routing
+                        && load_session_meta(&guard, &sess.id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|m| m.topic_routed)
+                    {
+                        effective_allow_topic_routing = false;
+                    }
+                }
+            }
+
+            let current_topic = match guard.get_topic(&topic_id) {
                 Ok(topic)
                     if topic.workspace_id == workspace_id
-                        && topic.status != TopicStatus::Archived => {}
+                        && topic.status != TopicStatus::Archived =>
+                {
+                    topic
+                }
                 Ok(_) | Err(GraftError::NotFound { .. }) => return Ok(None),
                 Err(err) => return Err(WatcherError::Core(err)),
+            };
+
+            if delta.is_empty() || (!effective_allow_topic_routing && !delta.has_graph_mutations())
+            {
+                return Ok(Some(DistillBatchOutcome {
+                    effective_topic_id: current_topic.id,
+                    topic_routed: false,
+                    stats: DistillApplyStats::default(),
+                }));
             }
-            if delta.is_empty() {
-                return Ok(Some(DistillApplyStats::default()));
+
+            let mut effective_topic_id = current_topic.id.clone();
+            let mut route_applied = false;
+
+            if effective_allow_topic_routing {
+                if let Some(ref route) = delta.topic_route {
+                    match route.action {
+                        TopicRouteAction::Reuse => {
+                            if let Some(target_tid) =
+                                route.topic_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                match guard.get_topic(target_tid) {
+                                    Ok(target)
+                                        if target.workspace_id == workspace_id
+                                            && target.status == TopicStatus::Active =>
+                                    {
+                                        effective_topic_id = target.id;
+                                        route_applied = true;
+                                    }
+                                    Ok(target) => {
+                                        warn!(
+                                            target_topic_id = %target.id,
+                                            target_workspace = %target.workspace_id,
+                                            expected_workspace = %workspace_id,
+                                            target_status = %target.status,
+                                            "distiller ignored invalid topic_route reuse target"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            target_topic_id = %target_tid,
+                                            error = %err,
+                                            "distiller ignored topic_route reuse for missing topic"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        TopicRouteAction::Create => {
+                            if let Some(clean_title) = route
+                                .title
+                                .as_deref()
+                                .and_then(sanitize_topic_route_title)
+                            {
+                                match guard.create_topic(&workspace_id, &clean_title, "", false) {
+                                    Ok(created) => {
+                                        info!(
+                                            workspace_id = %workspace_id,
+                                            topic_id = %created.id,
+                                            title = %created.title,
+                                            "distiller created new topic via piggybacked topic_route"
+                                        );
+                                        effective_topic_id = created.id;
+                                        route_applied = true;
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            workspace_id = %workspace_id,
+                                            title = %clean_title,
+                                            error = %err,
+                                            "distiller failed to create topic via topic_route; falling back to current topic"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        TopicRouteAction::RenameCurrent => {
+                            let is_active_topic = current_topic.status == TopicStatus::Active;
+                            let is_placeholder = is_placeholder_topic_title(&current_topic.title);
+                            let is_empty_topic = guard.list_nodes(&current_topic.id)?.is_empty();
+                            let self_canon = canonicalize_workspace_path(&log_path_str)
+                                .to_string_lossy()
+                                .to_string();
+                            let shared_with_other_session = guard
+                                .list_sessions(Some(&workspace_id), true, usize::MAX)?
+                                .into_iter()
+                                .any(|sess| {
+                                    if sess.topic_id.as_deref() != Some(current_topic.id.as_str()) {
+                                        return false;
+                                    }
+                                    let is_self = sess.log_path == log_path_str
+                                        || canonicalize_workspace_path(&sess.log_path)
+                                            .to_string_lossy()
+                                            == self_canon.as_str();
+                                    !is_self
+                                });
+
+                            if is_active_topic
+                                && is_placeholder
+                                && is_empty_topic
+                                && !shared_with_other_session
+                            {
+                                if let Some(clean_title) = route
+                                    .title
+                                    .as_deref()
+                                    .and_then(sanitize_topic_route_title)
+                                {
+                                    match guard.rename_topic(&current_topic.id, &clean_title) {
+                                        Ok(renamed) => {
+                                            info!(
+                                                workspace_id = %workspace_id,
+                                                topic_id = %renamed.id,
+                                                title = %renamed.title,
+                                                "distiller renamed placeholder topic via piggybacked topic_route"
+                                            );
+                                            route_applied = true;
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                topic_id = %current_topic.id,
+                                                title = %clean_title,
+                                                error = %err,
+                                                "distiller failed to rename placeholder topic"
+                                            );
+                                        }
+                                    }
+                                }
+                            } else {
+                                debug!(
+                                    topic_id = %current_topic.id,
+                                    current_title = %current_topic.title,
+                                    is_placeholder,
+                                    is_empty_topic,
+                                    shared_with_other_session,
+                                    "distiller ignored topic_route rename_current on non-placeholder, populated, or shared topic"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Persist sticky session-topic binding BEFORE applying nodes/edges when
+                // `topic_route` resolved cleanly.
+                if route_applied {
+                    persist_session_topic_rebind(
+                        &guard,
+                        &log_path_str,
+                        &workspace_id,
+                        &effective_topic_id,
+                    );
+                }
             }
-            Ok::<_, WatcherError>(Some(apply_distill_delta(
-                &guard,
-                &workspace_id,
-                &topic_id,
-                source,
-                ext_sid.as_deref(),
-                &delta,
-            )))
+
+            let stats = if delta.has_graph_mutations() {
+                apply_distill_delta(
+                    &guard,
+                    &workspace_id,
+                    &effective_topic_id,
+                    source,
+                    ext_sid.as_deref(),
+                    &delta,
+                )
+            } else {
+                DistillApplyStats::default()
+            };
+
+            let topic_routed = effective_allow_topic_routing
+                && (route_applied || stats.nodes_created > 0 || stats.nodes_updated > 0);
+            if topic_routed && !route_applied {
+                persist_session_topic_rebind(
+                    &guard,
+                    &log_path_str,
+                    &workspace_id,
+                    &effective_topic_id,
+                );
+            }
+
+            Ok::<_, WatcherError>(Some(DistillBatchOutcome {
+                effective_topic_id,
+                topic_routed,
+                stats,
+            }))
         })
         .await
         .map_err(|e| WatcherError::Sync(format!("blocking store write join error: {e}")))??;
 
-        Ok(maybe_stats)
+        Ok(maybe_outcome)
     }
 
     /// Shared prompt invocation helper reusing ALL configured HTTP (`OpenAiCompatible`,
@@ -1370,15 +1776,23 @@ pub async fn distill_session_backfill(
         log_path: log_path.to_path_buf(),
         external_session_id: delta.external_session_id,
         turns: selected_turns,
+        allow_topic_routing: false,
     };
 
     let backfill_max_chars = cfg
         .max_delta_chars
         .clamp(MIN_BACKFILL_DELTA_CHARS, MAX_BACKFILL_DELTA_CHARS);
 
-    distiller
-        .distill_batch_with_limits(store, &batch, Some(clamped_turns), Some(backfill_max_chars))
-        .await
+    Ok(distiller
+        .distill_batch_with_limits(
+            store,
+            &batch,
+            Some(clamped_turns),
+            Some(backfill_max_chars),
+            false,
+        )
+        .await?
+        .map(|outcome| outcome.stats))
 }
 
 fn validate_cli_model(raw: &str) -> Result<Option<&str>> {
@@ -2441,6 +2855,89 @@ fn record_aliases(
     }
 }
 
+fn lookup_session_by_log_path_flexible(
+    store: &GraftStore,
+    log_path: &str,
+) -> Result<Option<Session>> {
+    let trimmed = log_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some(sess) = store.get_session_by_log_path(trimmed)? {
+        return Ok(Some(sess));
+    }
+    let canon = canonicalize_workspace_path(trimmed)
+        .to_string_lossy()
+        .to_string();
+    if canon != trimmed {
+        return Ok(store.get_session_by_log_path(&canon)?);
+    }
+    Ok(None)
+}
+
+fn is_placeholder_topic_title(title: &str) -> bool {
+    matches!(title.trim(), "Default Topic" | "Active Session")
+}
+
+fn sanitize_topic_route_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let collapsed = single_line(&cleaned);
+    if collapsed.is_empty() {
+        return None;
+    }
+    let max_chars = 100usize;
+    let truncated = if collapsed.chars().count() > max_chars {
+        collapsed.chars().take(max_chars).collect::<String>()
+    } else {
+        collapsed
+    };
+    let final_title = truncated.trim().to_string();
+    (!final_title.is_empty()).then_some(final_title)
+}
+
+fn persist_session_topic_rebind(
+    store: &GraftStore,
+    log_path: &str,
+    workspace_id: &str,
+    topic_id: &str,
+) {
+    match store.rebind_session_topic(log_path, workspace_id, topic_id) {
+        Ok(sess) => {
+            if let Ok(Some(mut meta)) = load_session_meta(store, &sess.id) {
+                if !meta.topic_routed {
+                    meta.topic_routed = true;
+                    let _ = save_session_meta(store, &sess.id, &meta);
+                }
+            }
+        }
+        Err(GraftError::NotFound { .. }) => {
+            debug!(
+                log_path = %log_path,
+                topic_id = %topic_id,
+                "no persisted session row to rebind after topic routing"
+            );
+        }
+        Err(err) => {
+            warn!(
+                log_path = %log_path,
+                workspace_id = %workspace_id,
+                topic_id = %topic_id,
+                error = %err,
+                "failed to persist session-topic rebind after topic routing"
+            );
+        }
+    }
+}
+
 // =============================================================================
 // Per-(Session, Topic) Debounced Async Distiller Worker (Anti-Starvation)
 // =============================================================================
@@ -2455,6 +2952,12 @@ struct PendingEntry {
     batch: DistillBatch,
     first_enqueued_at: Instant,
     deadline: Instant,
+}
+
+struct DoneEvent {
+    key: PendingKey,
+    effective_topic_id: Option<String>,
+    routed: bool,
 }
 
 /// Asynchronous per-`(session, topic)` debounced distiller actor.
@@ -2479,6 +2982,15 @@ impl DebouncedDistiller {
         store: Arc<Mutex<GraftStore>>,
         events_tx: broadcast::Sender<WatcherEvent>,
     ) -> Result<Self> {
+        Self::spawn_with_rebind_tx(config, store, events_tx, None)
+    }
+
+    pub(crate) fn spawn_with_rebind_tx(
+        config: DistillerConfig,
+        store: Arc<Mutex<GraftStore>>,
+        events_tx: broadcast::Sender<WatcherEvent>,
+        rebind_tx: Option<mpsc::UnboundedSender<SessionRebindCommand>>,
+    ) -> Result<Self> {
         let distiller = Distiller::new(config)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2488,6 +3000,7 @@ impl DebouncedDistiller {
             worker_distiller,
             store,
             events_tx,
+            rebind_tx,
             rx,
             shutdown_rx,
         ));
@@ -2540,12 +3053,13 @@ async fn run_debounced_loop(
     distiller: Distiller,
     store: Arc<Mutex<GraftStore>>,
     events_tx: broadcast::Sender<WatcherEvent>,
+    rebind_tx: Option<mpsc::UnboundedSender<SessionRebindCommand>>,
     mut rx: mpsc::UnboundedReceiver<DistillBatch>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut pending: HashMap<PendingKey, PendingEntry> = HashMap::new();
     let mut in_flight: HashSet<PendingKey> = HashSet::new();
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<PendingKey>();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<DoneEvent>();
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DISTILLS));
     let mut active_tasks: Vec<JoinHandle<()>> = Vec::new();
 
@@ -2573,8 +3087,45 @@ async fn run_debounced_loop(
             }
 
             maybe_done = done_rx.recv() => {
-                if let Some(finished_key) = maybe_done {
-                    in_flight.remove(&finished_key);
+                if let Some(done) = maybe_done {
+                    in_flight.remove(&done.key);
+                    // If Turn 1 routed this session to a new/reused topic while Turn 2 was
+                    // already queued under the old tentative key, migrate Turn 2 immediately
+                    // to the routed topic with `allow_topic_routing = false`.
+                    if done.routed {
+                        if let Some(mut queued) = pending.remove(&done.key) {
+                            queued.batch.allow_topic_routing = false;
+                            let target_tid = done
+                                .effective_topic_id
+                                .unwrap_or_else(|| done.key.topic_id.clone());
+                            queued.batch.topic_id = target_tid.clone();
+                            let new_key = PendingKey {
+                                session_key: done.key.session_key,
+                                topic_id: target_tid,
+                            };
+                            match pending.get_mut(&new_key) {
+                                Some(existing) => {
+                                    let max_turns =
+                                        distiller.config().max_turns_per_batch.max(1) * 2;
+                                    existing.batch.allow_topic_routing = false;
+                                    // Preserve strict chronological order: older `queued` turns
+                                    // precede newer `existing` turns so any overflow drains oldest first.
+                                    queued.batch.turns.append(&mut existing.batch.turns);
+                                    existing.batch.turns = queued.batch.turns;
+                                    if existing.batch.turns.len() > max_turns {
+                                        let drop_count = existing.batch.turns.len() - max_turns;
+                                        existing.batch.turns.drain(0..drop_count);
+                                    }
+                                    existing.first_enqueued_at =
+                                        existing.first_enqueued_at.min(queued.first_enqueued_at);
+                                    existing.deadline = existing.deadline.min(queued.deadline);
+                                }
+                                None => {
+                                    pending.insert(new_key, queued);
+                                }
+                            }
+                        }
+                    }
                     active_tasks.retain(|h| !h.is_finished());
                 }
             }
@@ -2599,6 +3150,7 @@ async fn run_debounced_loop(
                 match pending.get_mut(&key) {
                     Some(existing) => {
                         existing.batch.workspace_id = batch.workspace_id;
+                        existing.batch.allow_topic_routing |= batch.allow_topic_routing;
                         if batch.external_session_id.is_some() {
                             existing.batch.external_session_id = batch.external_session_id;
                         }
@@ -2649,6 +3201,7 @@ async fn run_debounced_loop(
                     let distiller_clone = distiller.clone();
                     let store_clone = Arc::clone(&store);
                     let events_clone = events_tx.clone();
+                    let rebind_clone = rebind_tx.clone();
                     let done_clone = done_tx.clone();
                     let sem_clone = Arc::clone(&semaphore);
                     let mut child_shutdown = shutdown_rx.clone();
@@ -2657,7 +3210,11 @@ async fn run_debounced_loop(
                         let _permit = match sem_clone.acquire_owned().await {
                             Ok(p) => p,
                             Err(_) => {
-                                let _ = done_clone.send(key);
+                                let _ = done_clone.send(DoneEvent {
+                                    key,
+                                    effective_topic_id: None,
+                                    routed: false,
+                                });
                                 return;
                             }
                         };
@@ -2666,17 +3223,43 @@ async fn run_debounced_loop(
                         let result = tokio::select! {
                             biased;
                             _ = child_shutdown.wait_for(|&stopped| stopped) => {
-                                let _ = done_clone.send(key);
+                                let _ = done_clone.send(DoneEvent {
+                                    key,
+                                    effective_topic_id: None,
+                                    routed: false,
+                                });
                                 return;
                             }
-                            res = distiller_clone.distill_batch(store_clone, &batch) => res,
+                            res = distiller_clone.distill_batch_with_outcome(store_clone, &batch) => res,
                         };
 
+                        let mut done_effective_topic: Option<String> = None;
+                        let mut done_routed = false;
+
                         match result {
-                            Ok(Some(stats)) => {
+                            Ok(Some(outcome)) => {
+                                let effective_topic_id = outcome.effective_topic_id;
+                                let stats = outcome.stats;
+                                done_effective_topic = Some(effective_topic_id.clone());
+                                done_routed = outcome.topic_routed;
+
+                                if outcome.topic_routed {
+                                    if let Some(ref tx) = rebind_clone {
+                                        let _ = tx.send(SessionRebindCommand {
+                                            log_path: batch.log_path.clone(),
+                                            workspace_id: batch.workspace_id.clone(),
+                                            topic_id: effective_topic_id.clone(),
+                                            manual_override: false,
+                                            expected_workspace_id: Some(batch.workspace_id.clone()),
+                                            expected_topic_id: Some(batch.topic_id.clone()),
+                                        });
+                                    }
+                                }
+
                                 debug!(
                                     session = %batch.session_key,
-                                    topic = %batch.topic_id,
+                                    topic = %effective_topic_id,
+                                    routed = outcome.topic_routed,
                                     created = stats.nodes_created,
                                     updated = stats.nodes_updated,
                                     rejected = stats.nodes_rejected,
@@ -2688,7 +3271,7 @@ async fn run_debounced_loop(
                                 let _ = events_clone.send(WatcherEvent::DistillCompleted(
                                     DistillCompletedEvent {
                                         workspace_id: batch.workspace_id,
-                                        topic_id: batch.topic_id,
+                                        topic_id: effective_topic_id,
                                         source: batch.source,
                                         log_path: batch.log_path.to_string_lossy().to_string(),
                                         external_session_id: batch.external_session_id,
@@ -2716,7 +3299,11 @@ async fn run_debounced_loop(
                             }
                         }
 
-                        let _ = done_clone.send(key);
+                        let _ = done_clone.send(DoneEvent {
+                            key,
+                            effective_topic_id: done_effective_topic,
+                            routed: done_routed,
+                        });
                     });
 
                     active_tasks.push(handle);
@@ -2765,6 +3352,28 @@ pub fn build_user_prompt_with_language(
     max_delta_chars: usize,
     target_lang: &str,
 ) -> String {
+    build_user_prompt_with_routing(
+        topic_nodes,
+        global_redlines,
+        turns,
+        max_turns,
+        max_delta_chars,
+        target_lang,
+        None,
+    )
+}
+
+/// Build the compact user prompt with optional `[Active Topics in Workspace]` context
+/// for piggybacked zero-extra-call topic routing.
+pub fn build_user_prompt_with_routing(
+    topic_nodes: &[Node],
+    global_redlines: &[Node],
+    turns: &[TurnRecord],
+    max_turns: usize,
+    max_delta_chars: usize,
+    target_lang: &str,
+    active_topics: Option<&[ActiveTopicSummary]>,
+) -> String {
     let resolved_lang = resolve_display_language(Some(target_lang));
     let lang_label = describe_display_language(&resolved_lang);
 
@@ -2788,6 +3397,32 @@ pub fn build_user_prompt_with_language(
     prompt.push_str(
         "- Anchor every `premise` via `based_on` from a `proposal` or `goal` (no orphan premises). Skip trivial build/test/lint chatter (cap ~6 high-signal nodes per batch).\n\n",
     );
+
+    if let Some(topics) = active_topics {
+        if !topics.is_empty() {
+            prompt.push_str("[Active Topics in Workspace]\n");
+            for topic in topics {
+                let current_tag = if topic.is_current { "current, " } else { "" };
+                let clean_title = truncate_chars(&single_line(&topic.title), 80);
+                match topic.primary_goal_title.as_deref() {
+                    Some(goal_title) if !goal_title.trim().is_empty() => {
+                        let clean_goal = truncate_chars(&single_line(goal_title), 80);
+                        prompt.push_str(&format!(
+                            "- [{}] \"{}\" ({}nodes: {}, goal: \"{}\")\n",
+                            topic.id, clean_title, current_tag, topic.node_count, clean_goal
+                        ));
+                    }
+                    _ => {
+                        prompt.push_str(&format!(
+                            "- [{}] \"{}\" ({}nodes: {})\n",
+                            topic.id, clean_title, current_tag, topic.node_count
+                        ));
+                    }
+                }
+            }
+            prompt.push('\n');
+        }
+    }
 
     prompt.push_str("## Existing Node Directory\n");
 

@@ -16,16 +16,18 @@ use graft_core::{
 };
 use graft_watcher::{
     apply_distill_delta, build_gemini_url, build_ollama_url, build_openai_url, build_system_prompt,
-    build_user_prompt_with_language, compute_session_status, detect_cli_binary,
+    build_system_prompt_with_routing, build_user_prompt_with_language,
+    build_user_prompt_with_routing, compute_session_status, detect_cli_binary,
     detect_local_cli_distillers, detect_system_language, distill_session_backfill,
-    is_text_already_in_language, is_transcript_file, load_session_meta, parse_distill_delta_json,
-    parse_transcript_incremental, parse_transcript_incremental_with_limit, resolve_display_language,
-    strip_user_request_tags, translate_topic_nodes, AgentSource, DebouncedDistiller,
-    DistillAcceptanceOp, DistillApplyStats, DistillBatch, DistillDelta, DistillEdgeOp,
-    DistillNodeOp, DistillRejectionOp, Distiller, DistillerConfig, DistillerProvider,
-    IncrementalCursor, SessionHealthStatus, SessionWatcher, TurnRecord, TurnRole, WatchRoot,
-    WatcherConfig, WatcherEvent, DEFAULT_CLI_DISTILL_TIMEOUT_MS, INTERNAL_DISTILL_SENTINEL,
-    MAX_CLI_DISTILL_TIMEOUT_MS, MAX_HTTP_RESPONSE_BYTES,
+    is_ephemeral_codex_cwd, is_text_already_in_language, is_transcript_file, load_session_meta,
+    parse_distill_delta_json, parse_transcript_incremental,
+    parse_transcript_incremental_with_limit, resolve_display_language, strip_user_request_tags,
+    translate_topic_nodes, AgentSource, CwdProvenance, DebouncedDistiller, DistillAcceptanceOp,
+    DistillApplyStats, DistillBatch, DistillDelta, DistillEdgeOp, DistillNodeOp,
+    DistillRejectionOp, Distiller, DistillerConfig, DistillerProvider, IncrementalCursor,
+    SessionHealthStatus, SessionWatcher, TopicRouteAction, TopicRouteDecision, TurnRecord,
+    TurnRole, WatchRoot, WatcherConfig, WatcherEvent, DEFAULT_CLI_DISTILL_TIMEOUT_MS,
+    INTERNAL_DISTILL_SENTINEL, MAX_CLI_DISTILL_TIMEOUT_MS, MAX_HTTP_RESPONSE_BYTES,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -1047,6 +1049,7 @@ async fn distiller_supports_openai_gemini_and_ollama_providers() {
     let base = spawn_mock_llm_server(mock_state.clone()).await;
 
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-providers".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: topic_id.clone(),
@@ -1150,6 +1153,7 @@ async fn distiller_degrades_gracefully_when_disabled_or_missing_cloud_key() {
     let base = spawn_mock_llm_server(mock_state.clone()).await;
 
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-disabled".to_string(),
         workspace_id: ws_id,
         topic_id,
@@ -1246,6 +1250,7 @@ async fn distiller_debounce_coalescing_and_nonfatal_error_recovery() {
     // Fire 5 rapid turns for the same session within ~80ms (< 160ms debounce window).
     for i in 1..=5_u64 {
         debounced.enqueue(DistillBatch {
+            allow_topic_routing: false,
             session_key: "sess-burst".to_string(),
             workspace_id: ws_id.clone(),
             topic_id: topic_id.clone(),
@@ -1292,6 +1297,7 @@ async fn distiller_debounce_coalescing_and_nonfatal_error_recovery() {
     // Force an HTTP 500 error and verify DistillError is emitted without crashing the worker.
     *mock_state.force_status.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
     debounced.enqueue(DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-burst".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: topic_id.clone(),
@@ -1325,6 +1331,7 @@ async fn distiller_debounce_coalescing_and_nonfatal_error_recovery() {
     .to_string();
 
     debounced.enqueue(DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-burst".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: topic_id.clone(),
@@ -1469,6 +1476,7 @@ async fn distiller_strictly_enforces_human_authority_lock() {
     .unwrap();
 
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-lock".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: topic_id.clone(),
@@ -1893,6 +1901,7 @@ fn distiller_blocks_cross_topic_cross_workspace_mutations_global_redline_and_inv
         .unwrap();
 
     let hostile_delta = DistillDelta {
+        topic_route: None,
         nodes_to_upsert: vec![
             // Cross-topic upsert attempt targeting Topic B node by ID -> MUST be blocked.
             DistillNodeOp {
@@ -2198,6 +2207,7 @@ async fn bounded_jsonl_line_and_bounded_http_response_limits() {
     })
     .unwrap();
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-bound".to_string(),
         workspace_id: ws_id,
         topic_id,
@@ -2258,6 +2268,7 @@ async fn distiller_anti_starvation_max_wait_and_topic_switch_isolation() {
     // Anti-starvation cap MUST force at least 1 flush BEFORE the stream ends!
     for i in 1..=7_u64 {
         debounced.enqueue(DistillBatch {
+            allow_topic_routing: false,
             session_key: "sess-stream".to_string(),
             workspace_id: ws_id.clone(),
             topic_id: topic_a_id.clone(),
@@ -2280,6 +2291,7 @@ async fn distiller_anti_starvation_max_wait_and_topic_switch_isolation() {
 
     // 2. Rapid topic switch on the SAME `session_key`: Topic A and Topic B MUST stay isolated!
     debounced.enqueue(DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-switch".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: topic_a_id.clone(),
@@ -2289,6 +2301,7 @@ async fn distiller_anti_starvation_max_wait_and_topic_switch_isolation() {
         turns: vec![sample_turn(TurnRole::User, "TURN_FOR_TOPIC_ALPHA", 10)],
     });
     debounced.enqueue(DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-switch".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: topic_b_id.clone(),
@@ -2397,6 +2410,7 @@ async fn parse_distill_delta_json_edge_cases_and_gemini_thought_parts() {
     })
     .unwrap();
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-gem".to_string(),
         workspace_id: ws_id,
         topic_id: topic_id.clone(),
@@ -3034,6 +3048,7 @@ async fn gemini_thought_only_response_fails_cleanly_without_mutating_graph() {
     })
     .unwrap();
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-thought-only".to_string(),
         workspace_id: ws_id,
         topic_id: topic_id.clone(),
@@ -3076,6 +3091,7 @@ async fn apply_distill_delta_rejects_mismatched_workspace_topic_and_watcher_hand
             .unwrap();
 
         let delta = DistillDelta {
+            topic_route: None,
             nodes_to_upsert: vec![],
             rejections: vec![],
             acceptances: vec![],
@@ -3521,6 +3537,7 @@ async fn distiller_skips_archived_and_deleted_topics_with_zero_llm_calls_and_zer
     {
         let g = store.lock().unwrap();
         let delta = DistillDelta {
+            topic_route: None,
             nodes_to_upsert: vec![DistillNodeOp {
                 id: None,
                 temp_id: None,
@@ -3573,6 +3590,7 @@ async fn distiller_skips_archived_and_deleted_topics_with_zero_llm_calls_and_zer
     .unwrap();
 
     let archived_batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-arch".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: archived_topic_id.clone(),
@@ -3588,6 +3606,7 @@ async fn distiller_skips_archived_and_deleted_topics_with_zero_llm_calls_and_zer
         .is_none());
 
     let deleted_batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-del".to_string(),
         workspace_id: deleted_ws_id,
         topic_id: deleted_topic_id,
@@ -3655,6 +3674,7 @@ async fn distiller_skips_archived_and_deleted_topics_with_zero_llm_calls_and_zer
     })
     .unwrap();
     let inflight_batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-inflight".to_string(),
         workspace_id: ws_id,
         topic_id: active_topic_id.clone(),
@@ -3973,6 +3993,7 @@ cat "{envelope}"
     assert!(distiller.is_active());
 
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-gemini-cli".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: topic_id.clone(),
@@ -4143,6 +4164,7 @@ cat "{envelope}"
     let mock_agy = write_executable_script(tmp.path(), "mock-agy", &script_body);
 
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-agy-cli".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: topic_id.clone(),
@@ -4265,6 +4287,7 @@ async fn cli_distiller_error_paths_exit_code_timeout_kill_oversized_stdout_and_f
         (ws.id, topic.id)
     };
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-cli-errors".to_string(),
         workspace_id: ws_id,
         topic_id,
@@ -5374,6 +5397,7 @@ async fn cli_json_envelope_multiline_chatter_ansi_is_error_and_non_utf8_failure(
         (ws.id, topic.id)
     };
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-env".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: topic_id.clone(),
@@ -5788,6 +5812,7 @@ async fn cli_envelope_r2_nested_status_ring_buffer_trailing_braces_and_adversari
         (ws.id, topic.id)
     };
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-r2-env".to_string(),
         workspace_id: ws_id.clone(),
         topic_id: topic_id.clone(),
@@ -6595,6 +6620,7 @@ async fn display_language_resolution_prompt_contract_and_single_root_auto_anchor
     // - `p_nested`: Proposal with explicit `p_nested --part_of--> parent_proposal` -> MUST NOT get a second `part_of` to `g_locked`!
     // - `p_cycle`: Proposal where model linked `g_locked --based_on--> p_cycle` -> auto-anchor cycle MUST be safely ignored (0 errors)!
     let delta = DistillDelta {
+        topic_route: None,
         nodes_to_upsert: vec![
             DistillNodeOp {
                 id: None,
@@ -6739,6 +6765,7 @@ echo '{{"status":"SUCCESS","response":"{{\"nodes_to_upsert\":[{{\"kind\":\"propo
     .unwrap();
     let store_arc = Arc::new(Mutex::new(store));
     let batch = DistillBatch {
+        allow_topic_routing: false,
         session_key: "sess-lang".to_string(),
         workspace_id: ws.id.clone(),
         topic_id: topic.id.clone(),
@@ -7186,6 +7213,7 @@ async fn feature6b_r1_audit_regressions_goal_lifecycle_tier_and_subagent_partial
     //     Proposal MUST auto-anchor to the new active Goal (tier 0), NOT `completed_locked` (tier 1)
     //     or `stale_locked` (tier 2)!
     let same_batch_delta = DistillDelta {
+        topic_route: None,
         nodes_to_upsert: vec![
             DistillNodeOp {
                 id: None,
@@ -7716,4 +7744,3741 @@ print(json.dumps({{"status": "SUCCESS", "response": json.dumps({{"translations":
         err_c.to_string().contains("all chunks offline"),
         "expected failure message, got: {err_c}"
     );
+}
+
+// =============================================================================
+// 11. Feature 7B: Concurrent Multi-Session Workspace & Topic Auto-Routing Tests
+// =============================================================================
+
+async fn wait_for_distill_completed<F>(
+    rx: &mut broadcast::Receiver<WatcherEvent>,
+    timeout: Duration,
+    predicate: F,
+) -> Option<graft_watcher::DistillCompletedEvent>
+where
+    F: Fn(&graft_watcher::DistillCompletedEvent) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let rem = deadline - now;
+        match tokio::time::timeout(rem, rx.recv()).await {
+            Ok(Ok(WatcherEvent::DistillCompleted(ev))) if predicate(&ev) => return Some(ev),
+            Ok(Ok(_)) => continue,
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) => return None,
+            Err(_) => return None,
+        }
+    }
+}
+
+fn codex_escape_markdown_brief(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 64);
+    for (idx, line) in raw.lines().enumerate() {
+        if idx > 0 {
+            out.push_str("\\\n");
+        }
+        for ch in line.chars() {
+            if matches!(ch, '#' | '-' | '/' | ':' | '|' | '*' | '_') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn ephemeral_codex_cwd_detection_and_codex_escaped_brief_routes_without_fake_workspace() {
+    let tmp = TempDir::new("feature7b-ephemeral-brief");
+
+    // 1. Unit assertions for `is_ephemeral_codex_cwd` and `CwdProvenance` ranking.
+    assert!(CwdProvenance::BriefHeader > CwdProvenance::Mapped);
+    assert!(CwdProvenance::Mapped > CwdProvenance::Explicit);
+    assert!(CwdProvenance::Explicit > CwdProvenance::ToolCall);
+    assert!(CwdProvenance::ToolCall > CwdProvenance::Prose);
+    assert!(CwdProvenance::Prose > CwdProvenance::EphemeralCwd);
+    assert!(CwdProvenance::EphemeralCwd > CwdProvenance::Fallback);
+
+    let ephemeral_dir = tmp
+        .path()
+        .join("Documents/Codex/2026-12-30/graft-brief-routing-abc");
+    let dated_root = tmp.path().join("Documents/Codex/2026-12-30");
+    let git_under_codex = tmp
+        .path()
+        .join("Documents/Codex/2026-12-30/real-git-under-codex");
+    fs::create_dir_all(&ephemeral_dir).unwrap();
+    fs::create_dir_all(git_under_codex.join(".git")).unwrap();
+
+    assert!(is_ephemeral_codex_cwd(&ephemeral_dir.to_string_lossy()));
+    assert!(is_ephemeral_codex_cwd(&dated_root.to_string_lossy()));
+    assert!(is_ephemeral_codex_cwd(
+        "/Users/demo/Codex/2026-12-30/some-thread"
+    ));
+    assert!(
+        !is_ephemeral_codex_cwd(&git_under_codex.to_string_lossy()),
+        "dated folder with .git must NOT be classified as ephemeral"
+    );
+    assert!(!is_ephemeral_codex_cwd("/Users/demo/Documents/Codex/permanent"));
+    assert!(!is_ephemeral_codex_cwd("/Users/demo/Documents/Codex/2026-13-45/slug"));
+    assert!(!is_ephemeral_codex_cwd("/Users/demo/projects/graft"));
+
+    // 2. End-to-end: Ephemeral Codex Desktop dir + Codex-escaped Graft Brief routes straight
+    //    to original `(ws_orig, topic_a)` even when `active_topic_id` is `topic_b` and
+    //    `fallback_workspace_path` points to a DIFFERENT workspace, with ZERO fake workspace!
+    let codex_root = tmp.path().join("codex-sessions");
+    let orig_repo = tmp.path().join("orig-graft-repo");
+    let other_repo = tmp.path().join("other-fallback-repo");
+    fs::create_dir_all(&codex_root).unwrap();
+    fs::create_dir_all(orig_repo.join(".git")).unwrap();
+    fs::create_dir_all(other_repo.join(".git")).unwrap();
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_orig, topic_a, topic_b, compiled_brief_md) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace(&orig_repo, Some("orig-graft-repo"))
+            .unwrap();
+        let _other = g
+            .get_or_create_workspace(&other_repo, Some("other-fallback-repo"))
+            .unwrap();
+        let ta = g
+            .create_topic(&ws.id, "Original Brief Topic", "", true)
+            .unwrap();
+        let _ = g
+            .create_node(CreateNodeInput {
+                id: None,
+                workspace_id: ws.id.clone(),
+                topic_id: ta.id.clone(),
+                kind: NodeKind::Goal,
+                title: "Preserve exact routing across Codex handoff".to_string(),
+                detail: String::new(),
+                status: NodeStatus::Accepted,
+                verdict_reason: None,
+                verdict_by: Some(VerdictBy::Human),
+                is_global_redline: false,
+                human_locked: true,
+                source_tool: None,
+                source_session_id: None,
+                file_anchors: vec![],
+                confidence: None,
+            })
+            .unwrap();
+        // Switch workspace active_topic_id to Topic B to prove BriefHeader pins to Topic A!
+        let tb = g.create_topic(&ws.id, "Other Active Topic", "", true).unwrap();
+        let brief = g.compile_brief(&ws.id, &ta.id, None, 1_800).unwrap();
+        (ws, ta, tb, brief.rendered_markdown)
+    };
+
+    let escaped_brief = codex_escape_markdown_brief(&compiled_brief_md);
+    assert!(escaped_brief.contains("graft\\-ref\\:"));
+
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Codex, &codex_root)],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            auto_create_workspace: true,
+            fallback_workspace_path: Some(other_repo.clone()),
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let dated_logs = codex_root.join("2026/12/30");
+    fs::create_dir_all(&dated_logs).unwrap();
+    let brief_log = dated_logs.join("rollout-codex-brief.jsonl");
+    let turn1 = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-30T10:00:00Z",
+            "payload": { "session_id": "codex-brief-1", "cwd": ephemeral_dir.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-30T10:00:01Z",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": escaped_brief }]
+            }
+        }),
+        json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-30T10:00:02Z",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": { "input_tokens": 4200, "cached_input_tokens": 0, "output_tokens": 120, "total_tokens": 4320 },
+                    "model_context_window": 258_400
+                }
+            }
+        })
+    );
+    fs::write(&brief_log, turn1.as_bytes()).unwrap();
+
+    // Direct parser verification on the same rollout file.
+    let parsed =
+        parse_transcript_incremental(AgentSource::Codex, &brief_log, IncrementalCursor::default())
+            .unwrap();
+    assert_eq!(parsed.cwd_provenance, Some(CwdProvenance::EphemeralCwd));
+    let brief_ref = parsed
+        .brief_routing
+        .expect("Codex-escaped brief must parse brief_routing");
+    assert_eq!(brief_ref.workspace_id.as_deref(), Some(ws_orig.id.as_str()));
+    assert_eq!(brief_ref.topic_id.as_deref(), Some(topic_a.id.as_str()));
+
+    let snap = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-brief-1")
+    })
+    .await
+    .expect("brief-routed Codex session snapshot");
+    assert!(snap.is_live_event);
+    assert_eq!(snap.workspace_id.as_deref(), Some(ws_orig.id.as_str()));
+    assert_eq!(snap.topic_id.as_deref(), Some(topic_a.id.as_str()));
+    assert_ne!(snap.topic_id.as_deref(), Some(topic_b.id.as_str()));
+
+    {
+        let g = store.lock().unwrap();
+        let all_ws = g.list_workspaces().unwrap();
+        assert_eq!(
+            all_ws.len(),
+            2,
+            "ZERO fake Codex scratch workspaces may be created: {:?}",
+            all_ws.iter().map(|w| &w.root_path).collect::<Vec<_>>()
+        );
+        let meta = load_session_meta(&g, &snap.session_id).unwrap().unwrap();
+        assert_eq!(meta.cwd_provenance, Some(CwdProvenance::BriefHeader));
+        assert!(meta.topic_routed, "BriefHeader with exact topic_id must mark topic_routed=true");
+    }
+
+    // Turn 2 repeating ephemeral cwd & touching another topic must remain sticky on Topic A!
+    let turn2 = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "turn_context",
+            "timestamp": "2026-12-30T10:01:00Z",
+            "payload": { "cwd": ephemeral_dir.to_string_lossy() }
+        }),
+        json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-30T10:01:01Z",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": { "input_tokens": 6200, "cached_input_tokens": 0, "output_tokens": 180, "total_tokens": 6380 },
+                    "model_context_window": 258_400
+                }
+            }
+        })
+    );
+    append_bytes(&brief_log, turn2.as_bytes());
+    let snap2 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-brief-1") && s.last_input_tokens == 6200
+    })
+    .await
+    .expect("turn 2 snapshot");
+    assert_eq!(snap2.workspace_id.as_deref(), Some(ws_orig.id.as_str()));
+    assert_eq!(snap2.topic_id.as_deref(), Some(topic_a.id.as_str()));
+
+    // 3. Legacy brief (`Workspace: orig-graft-repo` without `graft-ref:`) also routes to ws_orig!
+    let legacy_log = dated_logs.join("rollout-legacy-brief.jsonl");
+    let legacy_body = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-30T10:02:00Z",
+            "payload": { "session_id": "codex-legacy-brief", "cwd": ephemeral_dir.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-30T10:02:01Z",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "# Graft Brief — Legacy Handoff\nWorkspace: ORIG-GRAFT-REPO | Topic Revision: r3\n\nContinue work." }]
+            }
+        })
+    );
+    fs::write(&legacy_log, legacy_body.as_bytes()).unwrap();
+    let legacy_snap = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-legacy-brief")
+    })
+    .await
+    .expect("legacy brief session snapshot");
+    assert_eq!(
+        legacy_snap.workspace_id.as_deref(),
+        Some(ws_orig.id.as_str())
+    );
+    assert_eq!(
+        store.lock().unwrap().list_workspaces().unwrap().len(),
+        2,
+        "legacy brief must route to existing workspace without creating a fake Codex workspace"
+    );
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn ephemeral_codex_dir_upgrades_to_real_repo_via_tool_calls_and_blocks_disallowed_paths() {
+    let tmp = TempDir::new("feature7b-ephemeral-tool-upgrade");
+    let codex_root = tmp.path().join("codex-sessions");
+    let ephemeral_dir = tmp.path().join("Documents/Codex/2026-12-30/scratch-debug");
+    let real_repo = tmp.path().join("real-target-repo");
+    fs::create_dir_all(&codex_root).unwrap();
+    fs::create_dir_all(&ephemeral_dir).unwrap();
+    fs::create_dir_all(real_repo.join(".git")).unwrap();
+    fs::create_dir_all(real_repo.join("crates/demo/src")).unwrap();
+    let repo_file = real_repo.join("crates/demo/src/lib.rs");
+    fs::write(&repo_file, "pub fn ok() {}\n").unwrap();
+
+    // Direct parser checks for `custom_tool_call` (apply_patch) & `function_call` (file_path).
+    let patch_log = tmp.path().join("rollout-custom-patch.jsonl");
+    let patch_body = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "payload": { "session_id": "codex-patch", "cwd": ephemeral_dir.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "apply_patch",
+                "input": format!("*** Begin Patch\n*** Update File: {}\n@@\n+pub fn hi() {{}}\n*** End Patch", repo_file.display())
+            }
+        })
+    );
+    fs::write(&patch_log, patch_body.as_bytes()).unwrap();
+    let patch_delta =
+        parse_transcript_incremental(AgentSource::Codex, &patch_log, IncrementalCursor::default())
+            .unwrap();
+    assert_eq!(patch_delta.cwd_provenance, Some(CwdProvenance::ToolCall));
+    assert_eq!(
+        patch_delta.cwd.as_deref(),
+        Some(real_repo.to_string_lossy().as_ref())
+    );
+
+    // End-to-end watcher: Flush 1 ephemeral only -> no workspace; Flush 2 disallowed tool path ->
+    // still no workspace; Flush 3 shell command into real repo -> upgrades to real_repo!
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Codex, &codex_root)],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            auto_create_workspace: true,
+            fallback_workspace_path: None,
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let dated = codex_root.join("2026/12/30");
+    fs::create_dir_all(&dated).unwrap();
+    let log_path = dated.join("rollout-upgrade.jsonl");
+
+    // Flush 1: ephemeral cwd + generic user prompt -> must NOT auto-create fake workspace!
+    let flush1 = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-30T11:00:00Z",
+            "payload": { "session_id": "codex-upgrade", "cwd": ephemeral_dir.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-30T11:00:01Z",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Let us inspect the build issue." }]
+            }
+        })
+    );
+    fs::write(&log_path, flush1.as_bytes()).unwrap();
+    let s1 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-upgrade")
+    })
+    .await
+    .expect("flush 1 snapshot");
+    assert!(s1.is_live_event);
+    assert_eq!(s1.workspace_id, None);
+    assert_eq!(s1.topic_id, None);
+    assert!(
+        store.lock().unwrap().list_workspaces().unwrap().is_empty(),
+        "ephemeral Codex cwd must never auto-create a workspace"
+    );
+
+    // Flush 2: tool call touching ONLY ephemeral workdir + disallowed `/etc/hosts` & `/tmp` -> still None!
+    let flush2 = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-30T11:00:05Z",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "arguments": json!({
+                    "workdir": ephemeral_dir.to_string_lossy(),
+                    "cmd": "cat /etc/hosts && ls /tmp"
+                }).to_string()
+            }
+        }),
+        json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-30T11:00:06Z",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": { "input_tokens": 2500, "cached_input_tokens": 0, "output_tokens": 50, "total_tokens": 2550 },
+                    "model_context_window": 258_400
+                }
+            }
+        })
+    );
+    append_bytes(&log_path, flush2.as_bytes());
+    let s2 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-upgrade") && s.last_input_tokens == 2500
+    })
+    .await
+    .expect("flush 2 snapshot");
+    assert_eq!(s2.workspace_id, None);
+    assert!(store.lock().unwrap().list_workspaces().unwrap().is_empty());
+
+    // Flush 3: shell command touching real_repo inside ephemeral workdir -> upgrades via ToolCall!
+    let flush3 = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-30T11:00:10Z",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "arguments": json!({
+                    "workdir": ephemeral_dir.to_string_lossy(),
+                    "cmd": format!("cd {}/crates/demo && cargo test", real_repo.display())
+                }).to_string()
+            }
+        }),
+        json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-30T11:00:11Z",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": { "input_tokens": 5000, "cached_input_tokens": 0, "output_tokens": 100, "total_tokens": 5100 },
+                    "model_context_window": 258_400
+                }
+            }
+        })
+    );
+    append_bytes(&log_path, flush3.as_bytes());
+    let s3 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-upgrade") && s.last_input_tokens == 5000
+    })
+    .await
+    .expect("flush 3 snapshot");
+    assert!(s3.is_live_event);
+    assert!(s3.workspace_id.is_some());
+    assert!(s3.topic_id.is_some());
+
+    {
+        let g = store.lock().unwrap();
+        let all_ws = g.list_workspaces().unwrap();
+        assert_eq!(all_ws.len(), 1, "only the real repo workspace should exist");
+        assert_eq!(
+            all_ws[0].root_path,
+            graft_core::canonicalize_workspace_path(&real_repo)
+                .to_string_lossy()
+                .to_string()
+        );
+        let meta = load_session_meta(&g, &s3.session_id).unwrap().unwrap();
+        assert_eq!(meta.cwd_provenance, Some(CwdProvenance::ToolCall));
+    }
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn turn1_new_antigravity_window_is_live_distills_immediately_routes_by_name_and_live_fallback()
+{
+    let tmp = TempDir::new("feature7b-ag-turn1-live");
+    let ag_root = tmp.path().join("ag-brain");
+    let ws_payments_dir = tmp.path().join("payments-engine");
+    let ws_analytics_dir = tmp.path().join("analytics-core");
+    let ws_generic_dir = tmp.path().join("app");
+    let ws_fb1_dir = tmp.path().join("fallback-one");
+    let ws_fb2_dir = tmp.path().join("fallback-two");
+    for d in [
+        &ag_root,
+        &ws_payments_dir,
+        &ws_analytics_dir,
+        &ws_generic_dir,
+        &ws_fb1_dir,
+        &ws_fb2_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // Create a pre-existing Antigravity transcript BEFORE starting the watcher.
+    let pre_logs = ag_root.join("conv-preexisting/.system_generated/logs");
+    fs::create_dir_all(&pre_logs).unwrap();
+    let pre_transcript = pre_logs.join("transcript.jsonl");
+    fs::write(
+        &pre_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T09:00:00Z",
+                "content": "<USER_REQUEST>Historical startup message</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_payments, ws_generic, ws_fb1, ws_fb2) = {
+        let g = store.lock().unwrap();
+        let wp = g
+            .get_or_create_workspace(&ws_payments_dir, Some("payments-engine"))
+            .unwrap();
+        let _wa = g
+            .get_or_create_workspace(&ws_analytics_dir, Some("analytics-core"))
+            .unwrap();
+        let wg = g
+            .get_or_create_workspace(&ws_generic_dir, Some("app"))
+            .unwrap();
+        let fb1 = g
+            .get_or_create_workspace(&ws_fb1_dir, Some("fallback-one"))
+            .unwrap();
+        let fb2 = g
+            .get_or_create_workspace(&ws_fb2_dir, Some("fallback-two"))
+            .unwrap();
+        (wp, wg, fb1, fb2)
+    };
+
+    let mock_state = MockServerState::new(
+        json!({
+            "nodes_to_upsert": [
+                {
+                    "kind": "goal",
+                    "title": "Fix payment idempotency keys",
+                    "detail": "Ensure retry requests deduplicate cleanly"
+                }
+            ],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    let base_url = spawn_mock_llm_server(mock_state.clone()).await;
+
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Antigravity, &ag_root)],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            auto_create_workspace: true,
+            fallback_workspace_path: Some(ws_fb1_dir.clone()),
+            distiller: DistillerConfig {
+                enabled: true,
+                provider: DistillerProvider::OpenAiCompatible,
+                base_url: format!("{base_url}/v1"),
+                api_key: Some("test-key".to_string()),
+                model: "gpt-4o-mini".to_string(),
+                debounce_ms: 60,
+                max_wait_ms: Some(150),
+                ..DistillerConfig::default()
+            },
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+
+    // Wait for initial startup scan of pre-existing file: MUST have `is_live_event == false`
+    // and trigger ZERO distiller calls!
+    let pre_snap = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-preexisting")
+    })
+    .await
+    .expect("preexisting startup snapshot");
+    assert!(
+        !pre_snap.is_live_event,
+        "startup catch-up of pre-existing bytes must emit is_live_event == false"
+    );
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        mock_state.hits.load(Ordering::SeqCst),
+        0,
+        "pre-existing bytes must not be distilled when distill_on_initial_scan == false"
+    );
+
+    // (a) Brand-new Antigravity window created AFTER startup mentioning registered workspace
+    //     `payments-engine` -> routes to `ws_payments` on Turn 1, emits `is_live_event == true`,
+    //     and distills Turn 1 immediately!
+    let pay_logs = ag_root.join("conv-pay-turn1/.system_generated/logs");
+    fs::create_dir_all(&pay_logs).unwrap();
+    fs::write(
+        pay_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T12:00:00Z",
+                "content": "<USER_REQUEST>帮我修复 payments-engine 的幂等键重试问题</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+
+    let pay_snap = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-pay-turn1")
+    })
+    .await
+    .expect("turn 1 payments snapshot");
+    assert!(
+        pay_snap.is_live_event,
+        "brand-new post-startup window must emit is_live_event == true"
+    );
+    assert_eq!(
+        pay_snap.workspace_id.as_deref(),
+        Some(ws_payments.id.as_str()),
+        "Turn 1 registered workspace name match must route to payments-engine over fallback"
+    );
+
+    let pay_distill = wait_for_distill_completed(&mut rx, Duration::from_secs(4), |ev| {
+        ev.external_session_id.as_deref() == Some("conv-pay-turn1")
+    })
+    .await
+    .expect("Turn 1 must distill immediately");
+    assert_eq!(pay_distill.workspace_id, ws_payments.id);
+    assert_eq!(pay_distill.stats.nodes_created, 1);
+
+    // (b) Generic ambiguous name ("app") and multi-workspace mention must NOT falsely match;
+    //     dynamic `set_fallback_workspace_path` switches live fallback to `ws_fb2`!
+    let gen_logs = ag_root.join("conv-generic-app/.system_generated/logs");
+    fs::create_dir_all(&gen_logs).unwrap();
+    fs::write(
+        gen_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T12:01:00Z",
+                "content": "<USER_REQUEST>Let us improve the app startup speed</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    let gen_snap = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-generic-app")
+    })
+    .await
+    .expect("generic app snapshot");
+    assert_eq!(
+        gen_snap.workspace_id.as_deref(),
+        Some(ws_fb1.id.as_str()),
+        "generic word `app` must be ignored and use live fallback"
+    );
+
+    let ambig_logs = ag_root.join("conv-ambig/.system_generated/logs");
+    fs::create_dir_all(&ambig_logs).unwrap();
+    fs::write(
+        ambig_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T12:01:30Z",
+                "content": "<USER_REQUEST>Compare payments-engine and analytics-core schemas</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    let ambig_snap = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-ambig")
+    })
+    .await
+    .expect("ambiguous snapshot");
+    assert_eq!(
+        ambig_snap.workspace_id.as_deref(),
+        Some(ws_fb1.id.as_str()),
+        "ambiguous 2-workspace mention must not pick arbitrarily"
+    );
+
+    // Dynamically switch live fallback to `ws_fb2` without restarting watcher!
+    watcher.set_fallback_workspace_path(Some(ws_fb2_dir.clone()));
+
+    let dyn_logs = ag_root.join("conv-dyn-fb/.system_generated/logs");
+    fs::create_dir_all(&dyn_logs).unwrap();
+    fs::write(
+        dyn_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T12:02:00Z",
+                "content": "<USER_REQUEST>General brainstorming note</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    let dyn_snap = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-dyn-fb")
+    })
+    .await
+    .expect("dynamic fallback snapshot");
+    assert!(dyn_snap.is_live_event);
+    assert_eq!(
+        dyn_snap.workspace_id.as_deref(),
+        Some(ws_fb2.id.as_str()),
+        "live set_fallback_workspace_path must take effect immediately"
+    );
+
+    // Full path match works even for generic name `"app"`!
+    let fullpath_logs = ag_root.join("conv-full-app-path/.system_generated/logs");
+    fs::create_dir_all(&fullpath_logs).unwrap();
+    fs::write(
+        fullpath_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T12:02:30Z",
+                "content": format!("<USER_REQUEST>Review {}/src/main.rs</USER_REQUEST>", ws_generic.root_path)
+            })
+        ),
+    )
+    .unwrap();
+    let fp_snap = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-full-app-path")
+    })
+    .await
+    .expect("full path generic workspace snapshot");
+    assert_eq!(
+        fp_snap.workspace_id.as_deref(),
+        Some(ws_generic.id.as_str()),
+        "full root_path mention must match even when workspace name is generic"
+    );
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_multi_session_topic_sharing_splitting_sticky_binding_and_rebind() {
+    #[derive(Clone)]
+    struct RoutingMockState {
+        topic_a_id: Arc<Mutex<Option<String>>>,
+        prompts_seen: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    async fn handle_routing_openai(
+        State(state): State<RoutingMockState>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let sys = body["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let usr = body["messages"][1]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        state
+            .prompts_seen
+            .lock()
+            .unwrap()
+            .push((sys.clone(), usr.clone()));
+
+        let delta = if usr.contains("WINDOW1_TURN1_WAL") {
+            json!({
+                "topic_route": { "action": "rename_current", "title": "WAL Crash Recovery" },
+                "nodes_to_upsert": [
+                    { "kind": "goal", "title": "Implement WAL crash recovery", "detail": "Atomic journal replay" }
+                ],
+                "rejections": [],
+                "acceptances": [],
+                "edges": []
+            })
+        } else if usr.contains("WINDOW2_TURN1_SIDEBAR") {
+            json!({
+                "topic_route": { "action": "create", "title": "Sidebar CSS Theme" },
+                "nodes_to_upsert": [
+                    { "kind": "goal", "title": "Redesign sidebar CSS theme", "detail": "Glassmorphism layout" }
+                ],
+                "rejections": [],
+                "acceptances": [],
+                "edges": []
+            })
+        } else if usr.contains("WINDOW3_CODEX_WAL_SHARE") {
+            let tid_a = state
+                .topic_a_id
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("topic_a_id must be recorded before Window 3");
+            json!({
+                "topic_route": { "action": "reuse", "topic_id": tid_a },
+                "nodes_to_upsert": [
+                    { "kind": "proposal", "title": "Verify WAL frame CRC32 checksums", "detail": "Codex verification pass" }
+                ],
+                "rejections": [],
+                "acceptances": [],
+                "edges": []
+            })
+        } else if usr.contains("WINDOW1_TURN2_WAL") {
+            json!({
+                "nodes_to_upsert": [
+                    { "kind": "proposal", "title": "Add fsync commit barrier", "detail": "Window 1 Turn 2" }
+                ],
+                "rejections": [],
+                "acceptances": [],
+                "edges": []
+            })
+        } else if usr.contains("WINDOW2_TURN2_SIDEBAR") {
+            json!({
+                "nodes_to_upsert": [
+                    { "kind": "proposal", "title": "Add dark mode CSS tokens", "detail": "Window 2 Turn 2" }
+                ],
+                "rejections": [],
+                "acceptances": [],
+                "edges": []
+            })
+        } else if usr.contains("WINDOW3_TURN2_WAL") {
+            json!({
+                "nodes_to_upsert": [
+                    { "kind": "proposal", "title": "Benchmark WAL recovery latency", "detail": "Window 3 Turn 2" }
+                ],
+                "rejections": [],
+                "acceptances": [],
+                "edges": []
+            })
+        } else if usr.contains("WINDOW2_TURN3_AFTER_REBIND") {
+            json!({
+                "nodes_to_upsert": [
+                    { "kind": "proposal", "title": "Rebound Window 2 note on Topic A", "detail": "After manual rebind" }
+                ],
+                "rejections": [],
+                "acceptances": [],
+                "edges": []
+            })
+        } else {
+            json!({ "nodes_to_upsert": [], "rejections": [], "acceptances": [], "edges": [] })
+        };
+
+        (
+            StatusCode::OK,
+            Json(json!({
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": delta.to_string() }
+                }]
+            })),
+        )
+    }
+
+    let routing_state = RoutingMockState {
+        topic_a_id: Arc::new(Mutex::new(None)),
+        prompts_seen: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handle_routing_openai))
+        .with_state(routing_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base_url = format!("http://{addr}/v1");
+
+    let tmp = TempDir::new("feature7b-concurrent-multi");
+    let ag_root = tmp.path().join("ag-brain");
+    let codex_root = tmp.path().join("codex-sessions");
+    let shared_repo = tmp.path().join("shared-product-repo");
+    fs::create_dir_all(&ag_root).unwrap();
+    fs::create_dir_all(&codex_root).unwrap();
+    fs::create_dir_all(shared_repo.join(".git")).unwrap();
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws, topic_a_initial) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace(&shared_repo, Some("shared-product-repo"))
+            .unwrap();
+        let t = g.ensure_active_topic(&ws.id, "Active Session").unwrap();
+        (ws, t)
+    };
+    *routing_state.topic_a_id.lock().unwrap() = Some(topic_a_initial.id.clone());
+
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![
+                WatchRoot::new(AgentSource::Antigravity, &ag_root),
+                WatchRoot::new(AgentSource::Codex, &codex_root),
+            ],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            auto_create_workspace: true,
+            fallback_workspace_path: Some(shared_repo.clone()),
+            distiller: DistillerConfig {
+                enabled: true,
+                provider: DistillerProvider::OpenAiCompatible,
+                base_url,
+                api_key: Some("test-key".to_string()),
+                model: "gpt-4o-mini".to_string(),
+                debounce_ms: 60,
+                max_wait_ms: Some(150),
+                ..DistillerConfig::default()
+            },
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1. Window 1 (Antigravity, Topic A): renames placeholder "Active Session" -> "WAL Crash Recovery".
+    let win1_dir = ag_root.join("win-1-wal/.system_generated/logs");
+    fs::create_dir_all(&win1_dir).unwrap();
+    let win1_log = win1_dir.join("transcript.jsonl");
+    fs::write(
+        &win1_log,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T13:00:00Z",
+                "content": "<USER_REQUEST>WINDOW1_TURN1_WAL: Design WAL crash recovery</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    let d1 = wait_for_distill_completed(&mut rx, Duration::from_secs(5), |ev| {
+        ev.external_session_id.as_deref() == Some("win-1-wal")
+    })
+    .await
+    .expect("Window 1 Turn 1 distill");
+    assert_eq!(d1.topic_id, topic_a_initial.id);
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get_topic(&topic_a_initial.id)
+            .unwrap()
+            .title,
+        "WAL Crash Recovery"
+    );
+
+    // 2. Window 2 (Antigravity, distinct task): emits `topic_route: create` -> separate Topic B!
+    let win2_dir = ag_root.join("win-2-sidebar/.system_generated/logs");
+    fs::create_dir_all(&win2_dir).unwrap();
+    let win2_log = win2_dir.join("transcript.jsonl");
+    fs::write(
+        &win2_log,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T13:01:00Z",
+                "content": "<USER_REQUEST>WINDOW2_TURN1_SIDEBAR: Redesign sidebar CSS theme</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    let d2 = wait_for_distill_completed(&mut rx, Duration::from_secs(5), |ev| {
+        ev.external_session_id.as_deref() == Some("win-2-sidebar")
+    })
+    .await
+    .expect("Window 2 Turn 1 distill");
+    let topic_b_id = d2.topic_id.clone();
+    assert_ne!(
+        topic_b_id, topic_a_initial.id,
+        "Window 2 must split into a brand-new Topic B"
+    );
+    assert_eq!(
+        store.lock().unwrap().get_topic(&topic_b_id).unwrap().title,
+        "Sidebar CSS Theme"
+    );
+
+    // Switch workspace.active_topic_id to Topic B so Window 3 starts tentatively on Topic B
+    // and proves BOTH (a) Window 3's `topic_route: reuse` routes it back to Topic A and
+    // (b) Window 1's sticky binding is NEVER overwritten by workspace.active_topic_id!
+    store
+        .lock()
+        .unwrap()
+        .set_active_topic(&ws.id, &topic_b_id)
+        .unwrap();
+
+    // 3. Window 3 (Codex, same WAL task): emits `topic_route: reuse` -> shares Topic A with Window 1!
+    let codex_dated = codex_root.join("2026/12/30");
+    fs::create_dir_all(&codex_dated).unwrap();
+    let win3_log = codex_dated.join("rollout-win3-codex.jsonl");
+    let win3_t1 = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-30T13:02:00Z",
+            "payload": { "session_id": "win-3-codex", "cwd": shared_repo.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-30T13:02:01Z",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "WINDOW3_CODEX_WAL_SHARE: Verify WAL checksums" }]
+            }
+        })
+    );
+    fs::write(&win3_log, win3_t1.as_bytes()).unwrap();
+    let d3 = wait_for_distill_completed(&mut rx, Duration::from_secs(5), |ev| {
+        ev.external_session_id.as_deref() == Some("win-3-codex")
+    })
+    .await
+    .expect("Window 3 Turn 1 distill");
+    assert_eq!(
+        d3.topic_id, topic_a_initial.id,
+        "Window 3 (Codex) must reuse and share Topic A with Window 1"
+    );
+
+    // Give rebind callback a brief beat before Turn 2 bursts across all 3 windows concurrently.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 4. Turn 2 concurrently on ALL 3 windows (while `workspace.active_topic_id == Topic B`):
+    //    - Window 1 MUST stay sticky on Topic A
+    //    - Window 2 MUST stay sticky on Topic B
+    //    - Window 3 MUST stay sticky on Topic A
+    append_bytes(
+        &win1_log,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T13:03:00Z",
+                "content": "<USER_REQUEST>WINDOW1_TURN2_WAL: Add fsync commit barrier</USER_REQUEST>"
+            })
+        )
+        .as_bytes(),
+    );
+    append_bytes(
+        &win2_log,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T13:03:01Z",
+                "content": "<USER_REQUEST>WINDOW2_TURN2_SIDEBAR: Add dark mode CSS tokens</USER_REQUEST>"
+            })
+        )
+        .as_bytes(),
+    );
+    append_bytes(
+        &win3_log,
+        format!(
+            "{}\n",
+            json!({
+                "type": "response_item",
+                "timestamp": "2026-12-30T13:03:02Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "WINDOW3_TURN2_WAL: Benchmark WAL latency" }]
+                }
+            })
+        )
+        .as_bytes(),
+    );
+
+    let mut seen_t2 = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while seen_t2.len() < 3 && tokio::time::Instant::now() < deadline {
+        if let Some(ev) = wait_for_distill_completed(&mut rx, Duration::from_secs(2), |e| {
+            matches!(
+                e.external_session_id.as_deref(),
+                Some("win-1-wal" | "win-2-sidebar" | "win-3-codex")
+            )
+        })
+        .await
+        {
+            if let Some(sid) = ev.external_session_id {
+                seen_t2.insert(sid, ev.topic_id);
+            }
+        }
+    }
+    assert_eq!(
+        seen_t2.get("win-1-wal").map(String::as_str),
+        Some(topic_a_initial.id.as_str()),
+        "Window 1 Turn 2 must remain sticky on Topic A"
+    );
+    assert_eq!(
+        seen_t2.get("win-2-sidebar").map(String::as_str),
+        Some(topic_b_id.as_str()),
+        "Window 2 Turn 2 must remain sticky on Topic B"
+    );
+    assert_eq!(
+        seen_t2.get("win-3-codex").map(String::as_str),
+        Some(topic_a_initial.id.as_str()),
+        "Window 3 Turn 2 must remain sticky on Topic A"
+    );
+
+    // Verify zero cross-contamination between Topic A and Topic B!
+    {
+        let g = store.lock().unwrap();
+        let a_titles: Vec<String> = g
+            .list_nodes(&topic_a_initial.id)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.title)
+            .collect();
+        let b_titles: Vec<String> = g
+            .list_nodes(&topic_b_id)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.title)
+            .collect();
+
+        assert_eq!(a_titles.len(), 4, "Topic A nodes: {a_titles:?}");
+        assert!(a_titles.iter().any(|t| t.contains("WAL crash recovery")));
+        assert!(a_titles.iter().any(|t| t.contains("CRC32")));
+        assert!(a_titles.iter().any(|t| t.contains("fsync")));
+        assert!(a_titles.iter().any(|t| t.contains("Benchmark WAL")));
+        assert!(
+            !a_titles.iter().any(|t| t.contains("sidebar") || t.contains("dark mode")),
+            "Topic A must contain ZERO Topic B nodes: {a_titles:?}"
+        );
+
+        assert_eq!(b_titles.len(), 2, "Topic B nodes: {b_titles:?}");
+        assert!(b_titles.iter().any(|t| t.contains("sidebar CSS theme")));
+        assert!(b_titles.iter().any(|t| t.contains("dark mode CSS tokens")));
+        assert!(
+            !b_titles.iter().any(|t| t.contains("WAL") || t.contains("fsync")),
+            "Topic B must contain ZERO Topic A nodes: {b_titles:?}"
+        );
+    }
+
+    // Verify prompt routing flag: Turn 1 prompts included `[Active Topics in Workspace]`,
+    // while Turn 2 prompts omitted it (`allow_topic_routing == false`)!
+    {
+        let prompts = routing_state.prompts_seen.lock().unwrap();
+        let w2_t1_prompt = prompts
+            .iter()
+            .find(|(_, u)| u.contains("WINDOW2_TURN1_SIDEBAR"))
+            .expect("Window 2 Turn 1 prompt");
+        assert!(w2_t1_prompt.1.contains("[Active Topics in Workspace]"));
+        assert!(w2_t1_prompt.1.contains("WAL Crash Recovery"));
+        assert!(w2_t1_prompt.0.contains("topic_route"));
+
+        let w3_t1_prompt = prompts
+            .iter()
+            .find(|(_, u)| u.contains("WINDOW3_CODEX_WAL_SHARE"))
+            .expect("Window 3 Turn 1 prompt");
+        assert!(w3_t1_prompt.1.contains("[Active Topics in Workspace]"));
+        assert!(w3_t1_prompt.1.contains("WAL Crash Recovery"));
+        assert!(w3_t1_prompt.1.contains("Sidebar CSS Theme"));
+
+        for turn2_marker in ["WINDOW1_TURN2_WAL", "WINDOW2_TURN2_SIDEBAR", "WINDOW3_TURN2_WAL"] {
+            let p = prompts
+                .iter()
+                .find(|(_, u)| u.contains(turn2_marker))
+                .unwrap_or_else(|| panic!("missing prompt for {turn2_marker}"));
+            assert!(
+                !p.1.contains("[Active Topics in Workspace]"),
+                "{turn2_marker} must not re-enable topic routing once session is topic_routed"
+            );
+        }
+    }
+
+    // 5. Manual `rebind_session_binding` switches Window 2 to Topic A cleanly on Turn 3!
+    store
+        .lock()
+        .unwrap()
+        .rebind_session_topic(&win2_log.to_string_lossy(), &ws.id, &topic_a_initial.id)
+        .unwrap();
+    watcher.rebind_session_binding(&win2_log, ws.id.clone(), topic_a_initial.id.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    append_bytes(
+        &win2_log,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T13:04:00Z",
+                "content": "<USER_REQUEST>WINDOW2_TURN3_AFTER_REBIND: Merge note into WAL topic</USER_REQUEST>"
+            })
+        )
+        .as_bytes(),
+    );
+    let d_rebind = wait_for_distill_completed(&mut rx, Duration::from_secs(5), |ev| {
+        ev.external_session_id.as_deref() == Some("win-2-sidebar")
+            && ev.topic_id == topic_a_initial.id
+    })
+    .await
+    .expect("Window 2 Turn 3 after manual rebind must distill into Topic A");
+    assert_eq!(d_rebind.topic_id, topic_a_initial.id);
+    assert!(store
+        .lock()
+        .unwrap()
+        .list_nodes(&topic_a_initial.id)
+        .unwrap()
+        .iter()
+        .any(|n| n.title.contains("Rebound Window 2 note")));
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn topic_route_safety_guards_invalid_reuse_non_placeholder_rename_and_disabled_routing() {
+    // 1. `parse_distill_delta_json` accepts standalone `topic_route` JSON objects.
+    let parsed_route_only = parse_distill_delta_json(
+        r#"{"topic_route": {"action": "reuse", "topic_id": "t-existing"}}"#,
+    )
+    .expect("standalone topic_route must satisfy DELTA_SCHEMA_KEYS");
+    assert_eq!(
+        parsed_route_only.topic_route,
+        Some(TopicRouteDecision {
+            action: TopicRouteAction::Reuse,
+            topic_id: Some("t-existing".to_string()),
+            title: None,
+        })
+    );
+    assert!(!parsed_route_only.is_empty());
+
+    // Prompt builders toggle topic_route schema cleanly.
+    assert!(!build_system_prompt("en").contains("\"topic_route\""));
+    assert!(build_system_prompt_with_routing("en", true).contains("\"topic_route\""));
+    let prompt_no_topics = build_user_prompt_with_routing(&[], &[], &[], 4, 2000, "en", None);
+    assert!(!prompt_no_topics.contains("[Active Topics in Workspace]"));
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws1, custom_topic, archived_topic, completed_topic, foreign_topic) = {
+        let g = store.lock().unwrap();
+        let w1 = g
+            .get_or_create_workspace("/tmp/graft-route-guard-ws1", Some("ws1"))
+            .unwrap();
+        let w2 = g
+            .get_or_create_workspace("/tmp/graft-route-guard-ws2", Some("ws2"))
+            .unwrap();
+        let custom = g
+            .create_topic(&w1.id, "Custom Named Topic", "", true)
+            .unwrap();
+        let arch = g.create_topic(&w1.id, "Archived Topic", "", false).unwrap();
+        g.archive_topic(&arch.id).unwrap();
+        let comp = g
+            .create_topic(&w1.id, "Completed Topic", "", false)
+            .unwrap();
+        g.set_topic_status(&comp.id, graft_core::TopicStatus::Completed)
+            .unwrap();
+        let foreign = g.create_topic(&w2.id, "Foreign Topic", "", true).unwrap();
+        (w1, custom, arch, comp, foreign)
+    };
+
+    let mock_state = MockServerState::new("{}".to_string());
+    let base_url = spawn_mock_llm_server(mock_state.clone()).await;
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::OpenAiCompatible,
+        base_url: format!("{base_url}/v1"),
+        api_key: Some("test-key".to_string()),
+        model: "gpt-4o-mini".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    let mk_turn = |txt: &str| {
+        vec![TurnRecord {
+            role: TurnRole::User,
+            text: txt.to_string(),
+            thinking: None,
+            timestamp: None,
+            model: None,
+            line_number: 1,
+        }]
+    };
+
+    // (a) `reuse` targeting foreign workspace, archived topic, or completed topic MUST be ignored!
+    for bad_target in [&foreign_topic.id, &archived_topic.id, &completed_topic.id] {
+        *mock_state.openai_reply.lock().unwrap() = json!({
+            "topic_route": { "action": "reuse", "topic_id": bad_target },
+            "nodes_to_upsert": [
+                { "kind": "proposal", "title": format!("Safe fallback for {bad_target}"), "detail": "kept in current topic" }
+            ],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string();
+
+        let outcome = distiller
+            .distill_batch_with_outcome(
+                Arc::clone(&store),
+                &DistillBatch {
+                    session_key: "s-guard".to_string(),
+                    workspace_id: ws1.id.clone(),
+                    topic_id: custom_topic.id.clone(),
+                    source: AgentSource::Codex,
+                    log_path: PathBuf::from("/tmp/s-guard.jsonl"),
+                    external_session_id: Some("s-guard".to_string()),
+                    turns: mk_turn("test reuse guard"),
+                    allow_topic_routing: true,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome.effective_topic_id, custom_topic.id,
+            "invalid reuse target `{bad_target}` must fall back safely to current topic"
+        );
+        assert!(
+            store.lock().unwrap().list_nodes(bad_target).unwrap().is_empty(),
+            "zero nodes may leak into invalid reuse target `{bad_target}`"
+        );
+    }
+
+    // (b) `rename_current` on a NON-placeholder topic ("Custom Named Topic") MUST NOT rename it!
+    *mock_state.openai_reply.lock().unwrap() = json!({
+        "topic_route": { "action": "rename_current", "title": "Attempted Overwrite" },
+        "nodes_to_upsert": [],
+        "rejections": [],
+        "acceptances": [],
+        "edges": []
+    })
+    .to_string();
+    let _ = distiller
+        .distill_batch_with_outcome(
+            Arc::clone(&store),
+            &DistillBatch {
+                session_key: "s-guard".to_string(),
+                workspace_id: ws1.id.clone(),
+                topic_id: custom_topic.id.clone(),
+                source: AgentSource::Antigravity,
+                log_path: PathBuf::from("/tmp/s-guard.jsonl"),
+                external_session_id: Some("s-guard".to_string()),
+                turns: mk_turn("test rename guard"),
+                allow_topic_routing: true,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get_topic(&custom_topic.id)
+            .unwrap()
+            .title,
+        "Custom Named Topic",
+        "rename_current must NEVER overwrite a non-placeholder topic title"
+    );
+
+    // (c) When `allow_topic_routing == false`, a rogue `topic_route: create` MUST be ignored!
+    let topics_before = store.lock().unwrap().list_topics(&ws1.id, true).unwrap().len();
+    *mock_state.openai_reply.lock().unwrap() = json!({
+        "topic_route": { "action": "create", "title": "Rogue Split Topic" },
+        "nodes_to_upsert": [
+            { "kind": "proposal", "title": "Pinned turn node", "detail": "stays in custom_topic" }
+        ],
+        "rejections": [],
+        "acceptances": [],
+        "edges": []
+    })
+    .to_string();
+    let pinned_outcome = distiller
+        .distill_batch_with_outcome(
+            Arc::clone(&store),
+            &DistillBatch {
+                session_key: "s-pinned".to_string(),
+                workspace_id: ws1.id.clone(),
+                topic_id: custom_topic.id.clone(),
+                source: AgentSource::ClaudeCode,
+                log_path: PathBuf::from("/tmp/s-pinned.jsonl"),
+                external_session_id: Some("s-pinned".to_string()),
+                turns: mk_turn("pinned turn"),
+                allow_topic_routing: false,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pinned_outcome.effective_topic_id, custom_topic.id);
+    assert!(!pinned_outcome.topic_routed);
+    assert_eq!(
+        store.lock().unwrap().list_topics(&ws1.id, true).unwrap().len(),
+        topics_before,
+        "no new topic may be created when allow_topic_routing == false"
+    );
+}
+
+// =============================================================================
+// 12. Feature 7B Round-1 Audit Regression Tests (Findings #1 - #7)
+// =============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn feature7b_r1_audit_regressions_codex_ephemeral_symlinks_and_shell_paths() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("feature7b-r1-parsers");
+
+    // 7a-1: Real git repository literally named `codex` with dated subdirectory
+    // `.../src/codex/2026-12-30/bench` where `codex/.git` exists -> NOT ephemeral!
+    let codex_repo = tmp.path().join("src/codex");
+    let codex_bench = codex_repo.join("2026-12-30/bench");
+    fs::create_dir_all(codex_repo.join(".git")).unwrap();
+    fs::create_dir_all(&codex_bench).unwrap();
+    assert!(
+        !is_ephemeral_codex_cwd(&codex_bench.to_string_lossy()),
+        "dated subdir inside a real `codex/.git` repo must NOT be classified as ephemeral"
+    );
+
+    // 7a-2: Symlink inside `.../Codex/2026-12-30/link` pointing into a real git repo subdir -> NOT ephemeral!
+    let real_repo = tmp.path().join("real-repo-sym");
+    let real_sub = real_repo.join("crates/sub");
+    fs::create_dir_all(real_repo.join(".git")).unwrap();
+    fs::create_dir_all(&real_sub).unwrap();
+    let scratch_parent = tmp.path().join("Documents/Codex/2026-12-30");
+    fs::create_dir_all(&scratch_parent).unwrap();
+    let link_to_repo = scratch_parent.join("link-to-sub");
+    symlink(&real_sub, &link_to_repo).unwrap();
+    assert!(
+        !is_ephemeral_codex_cwd(&link_to_repo.to_string_lossy()),
+        "symlink from Codex dated dir into a real repo subdir must NOT be classified as ephemeral"
+    );
+
+    // Conversely, a symlink pointing INTO an actual ephemeral Codex scratch dir IS ephemeral!
+    let real_ephemeral = scratch_parent.join("actual-scratch");
+    fs::create_dir_all(&real_ephemeral).unwrap();
+    let link_to_scratch = tmp.path().join("alias-to-scratch");
+    symlink(&real_ephemeral, &link_to_scratch).unwrap();
+    assert!(
+        is_ephemeral_codex_cwd(&link_to_scratch.to_string_lossy()),
+        "symlink targeting an ephemeral Codex scratch dir must be classified as ephemeral"
+    );
+
+    // 7b-1 & 7b-2: `apply_patch` unquoted header with spaces AND shell command with unmatched
+    // apostrophe (`don't`) / Rust lifetime (`'a`) prior to double-quoted spaced path!
+    let spaced_repo = tmp.path().join("My Spaced Repo");
+    fs::create_dir_all(spaced_repo.join(".git")).unwrap();
+    fs::create_dir_all(spaced_repo.join("src")).unwrap();
+    let spaced_file = spaced_repo.join("src/lib.rs");
+    fs::write(&spaced_file, "pub fn spaced<'a>(s: &'a str) -> &'a str { s }\n").unwrap();
+
+    let patch_log = tmp.path().join("rollout-spaced-patch.jsonl");
+    let patch_body = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "payload": { "session_id": "spaced-patch", "cwd": real_ephemeral.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "apply_patch",
+                "input": format!("*** Begin Patch\n*** Update File: {}\n@@\n+pub fn x() {{}}\n*** End Patch", spaced_file.display())
+            }
+        })
+    );
+    fs::write(&patch_log, patch_body.as_bytes()).unwrap();
+    let patch_delta =
+        parse_transcript_incremental(AgentSource::Codex, &patch_log, IncrementalCursor::default())
+            .unwrap();
+    assert_eq!(patch_delta.cwd_provenance, Some(CwdProvenance::ToolCall));
+    assert_eq!(
+        patch_delta.cwd.as_deref(),
+        Some(spaced_repo.to_string_lossy().as_ref())
+    );
+
+    let quote_log = tmp.path().join("rollout-apostrophe-lifetime.jsonl");
+    let quote_body = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "payload": { "session_id": "spaced-quote", "cwd": real_ephemeral.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "arguments": json!({
+                    "workdir": real_ephemeral.to_string_lossy(),
+                    "cmd": format!("echo \"// don't panic on 'a\" && bash -lc 'cd \"{}\" && cargo test'", spaced_repo.display())
+                }).to_string()
+            }
+        })
+    );
+    fs::write(&quote_log, quote_body.as_bytes()).unwrap();
+    let quote_delta =
+        parse_transcript_incremental(AgentSource::Codex, &quote_log, IncrementalCursor::default())
+            .unwrap();
+    assert_eq!(quote_delta.cwd_provenance, Some(CwdProvenance::ToolCall));
+    assert_eq!(
+        quote_delta.cwd.as_deref(),
+        Some(spaced_repo.to_string_lossy().as_ref())
+    );
+}
+
+#[tokio::test]
+async fn feature7b_r1_audit_regressions_rename_current_shared_nonempty_and_legacy_brief_ambiguity() {
+    let tmp = TempDir::new("feature7b-r1-rename-legacy");
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+
+    let (ws, t_shared, t_nonempty, t_clean) = {
+        let g = store.lock().unwrap();
+        let ws = g
+            .get_or_create_workspace(tmp.path().join("ws-rename"), Some("ws-rename"))
+            .unwrap();
+        let t_shared = g.create_topic(&ws.id, "Active Session", "", true).unwrap();
+        let t_nonempty = g.create_topic(&ws.id, "Default Topic", "", false).unwrap();
+        let t_clean = g.create_topic(&ws.id, "Active Session", "", false).unwrap();
+
+        // Bind TWO sessions to `t_shared` (0 nodes).
+        let _ = g
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id.clone()),
+                topic_id: Some(t_shared.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("s1".to_string()),
+                log_path: tmp.path().join("s1.jsonl").to_string_lossy().to_string(),
+                cwd: Some(ws.root_path.clone()),
+                input_tokens: 100,
+                output_tokens: 10,
+                cached_tokens: 0,
+                total_tokens: 110,
+                byte_offset: 10,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: None,
+            })
+            .unwrap();
+        let _ = g
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id.clone()),
+                topic_id: Some(t_shared.id.clone()),
+                tool: ToolKind::Codex,
+                external_session_id: Some("s2".to_string()),
+                log_path: tmp.path().join("s2.jsonl").to_string_lossy().to_string(),
+                cwd: Some(ws.root_path.clone()),
+                input_tokens: 100,
+                output_tokens: 10,
+                cached_tokens: 0,
+                total_tokens: 110,
+                byte_offset: 10,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: None,
+            })
+            .unwrap();
+
+        // Populate 1 node on `t_nonempty` (1 session only).
+        let _ = g
+            .create_node(CreateNodeInput {
+                id: None,
+                workspace_id: ws.id.clone(),
+                topic_id: t_nonempty.id.clone(),
+                kind: NodeKind::Goal,
+                title: "Pre-existing node".to_string(),
+                detail: String::new(),
+                status: NodeStatus::Proposed,
+                verdict_reason: None,
+                verdict_by: None,
+                is_global_redline: false,
+                human_locked: false,
+                source_tool: None,
+                source_session_id: None,
+                file_anchors: vec![],
+                confidence: None,
+            })
+            .unwrap();
+        let _ = g
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id.clone()),
+                topic_id: Some(t_nonempty.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("s3".to_string()),
+                log_path: tmp.path().join("s3.jsonl").to_string_lossy().to_string(),
+                cwd: Some(ws.root_path.clone()),
+                input_tokens: 100,
+                output_tokens: 10,
+                cached_tokens: 0,
+                total_tokens: 110,
+                byte_offset: 10,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: None,
+            })
+            .unwrap();
+
+        // Bind ONLY self session (`s4`) to `t_clean` (0 nodes).
+        let _ = g
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id.clone()),
+                topic_id: Some(t_clean.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("s4".to_string()),
+                log_path: tmp.path().join("s4.jsonl").to_string_lossy().to_string(),
+                cwd: Some(ws.root_path.clone()),
+                input_tokens: 100,
+                output_tokens: 10,
+                cached_tokens: 0,
+                total_tokens: 110,
+                byte_offset: 10,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: None,
+            })
+            .unwrap();
+
+        (ws, t_shared, t_nonempty, t_clean)
+    };
+
+    let mock_state = MockServerState::new(
+        json!({
+            "topic_route": { "action": "rename_current", "title": "Renamed Title" },
+            "nodes_to_upsert": [],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    let base_url = spawn_mock_llm_server(mock_state.clone()).await;
+    let distiller = Distiller::new(DistillerConfig {
+        enabled: true,
+        provider: DistillerProvider::OpenAiCompatible,
+        base_url: format!("{base_url}/v1"),
+        api_key: Some("test-key".to_string()),
+        model: "gpt-4o-mini".to_string(),
+        ..DistillerConfig::default()
+    })
+    .unwrap();
+
+    let mk_turn = || {
+        vec![TurnRecord {
+            role: TurnRole::User,
+            text: "Start work".to_string(),
+            thinking: None,
+            timestamp: None,
+            model: None,
+            line_number: 1,
+        }]
+    };
+
+    // Finding 2a: Shared placeholder topic MUST NOT be renamed!
+    let _ = distiller
+        .distill_batch_with_outcome(
+            Arc::clone(&store),
+            &DistillBatch {
+                session_key: "s2".to_string(),
+                workspace_id: ws.id.clone(),
+                topic_id: t_shared.id.clone(),
+                source: AgentSource::Codex,
+                log_path: tmp.path().join("s2.jsonl"),
+                external_session_id: Some("s2".to_string()),
+                turns: mk_turn(),
+                allow_topic_routing: true,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.lock().unwrap().get_topic(&t_shared.id).unwrap().title,
+        "Active Session",
+        "rename_current must NOT rename a placeholder topic shared with another session"
+    );
+
+    // Finding 2b: Populated placeholder topic MUST NOT be renamed!
+    let _ = distiller
+        .distill_batch_with_outcome(
+            Arc::clone(&store),
+            &DistillBatch {
+                session_key: "s3".to_string(),
+                workspace_id: ws.id.clone(),
+                topic_id: t_nonempty.id.clone(),
+                source: AgentSource::Antigravity,
+                log_path: tmp.path().join("s3.jsonl"),
+                external_session_id: Some("s3".to_string()),
+                turns: mk_turn(),
+                allow_topic_routing: true,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.lock().unwrap().get_topic(&t_nonempty.id).unwrap().title,
+        "Default Topic",
+        "rename_current must NOT rename a placeholder topic that already contains nodes"
+    );
+
+    // Finding 2c: Exclusive, empty placeholder topic IS renamed cleanly!
+    let _ = distiller
+        .distill_batch_with_outcome(
+            Arc::clone(&store),
+            &DistillBatch {
+                session_key: "s4".to_string(),
+                workspace_id: ws.id.clone(),
+                topic_id: t_clean.id.clone(),
+                source: AgentSource::Antigravity,
+                log_path: tmp.path().join("s4.jsonl"),
+                external_session_id: Some("s4".to_string()),
+                turns: mk_turn(),
+                allow_topic_routing: true,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.lock().unwrap().get_topic(&t_clean.id).unwrap().title,
+        "Renamed Title",
+        "exclusive empty placeholder topic should rename cleanly"
+    );
+
+    // Finding 3: Legacy brief with ambiguous `workspace_name` (2 workspaces named `backend`,
+    // or 2 workspaces sharing final path segment `svc`) MUST fail closed without hijacking
+    // the session's `Explicit` cwd!
+    let codex_root = tmp.path().join("codex-ambig");
+    let backend_a = tmp.path().join("work/a/backend");
+    let backend_b = tmp.path().join("work/b/backend");
+    let svc_a = tmp.path().join("team-a/svc");
+    let svc_b = tmp.path().join("team-b/svc");
+    for d in [&codex_root, &backend_a, &backend_b, &svc_a, &svc_b] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let ambig_store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_backend_b, ws_svc_b) = {
+        let g = ambig_store.lock().unwrap();
+        let _wa = g.get_or_create_workspace(&backend_a, Some("backend")).unwrap();
+        let wb = g.get_or_create_workspace(&backend_b, Some("backend")).unwrap();
+        let _sa = g.get_or_create_workspace(&svc_a, Some("Team A")).unwrap();
+        let sb = g.get_or_create_workspace(&svc_b, Some("Team B")).unwrap();
+        (wb, sb)
+    };
+
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&ambig_store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Codex, &codex_root)],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            auto_create_workspace: true,
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let dated = codex_root.join("2026/12/30");
+    fs::create_dir_all(&dated).unwrap();
+
+    // Ambiguous `ws.name` ("backend") fails closed -> keeps `Explicit` cwd `backend_b`!
+    fs::write(
+        dated.join("rollout-ambig-name.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "ambig-name", "cwd": backend_b.to_string_lossy() } }),
+            json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "# Graft Brief — Ambiguous\nWorkspace: backend | Topic Revision: r1\n" }] } })
+        ),
+    )
+    .unwrap();
+    let snap_name = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("ambig-name")
+    })
+    .await
+    .expect("ambig-name snapshot");
+    assert_eq!(
+        snap_name.workspace_id.as_deref(),
+        Some(ws_backend_b.id.as_str()),
+        "ambiguous legacy workspace_name must fail closed and preserve Explicit cwd"
+    );
+
+    // Ambiguous `file_name` ("svc") fails closed -> keeps `Explicit` cwd `svc_b`!
+    fs::write(
+        dated.join("rollout-ambig-seg.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "ambig-seg", "cwd": svc_b.to_string_lossy() } }),
+            json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "# Graft Brief — Ambiguous Seg\nWorkspace: svc | Topic Revision: r1\n" }] } })
+        ),
+    )
+    .unwrap();
+    let snap_seg = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("ambig-seg")
+    })
+    .await
+    .expect("ambig-seg snapshot");
+    assert_eq!(
+        snap_seg.workspace_id.as_deref(),
+        Some(ws_svc_b.id.as_str()),
+        "ambiguous legacy file_name must fail closed and preserve Explicit cwd"
+    );
+
+    watcher.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn feature7b_r1_audit_regressions_inflight_rebind_brief_meta_monotonic_order_and_mapped_rebind()
+{
+    use std::os::unix::fs::symlink;
+    use tokio::sync::Notify;
+
+    // -------------------------------------------------------------------------
+    // Findings #1 (High) & #5 (Medium):
+    //   1a. Mid-flight manual rebind aborts stale in-flight distill batch cleanly.
+    //   1b. Mid-flight Turn-2 `BriefHeader` aborts stale in-flight distill batch cleanly.
+    //   5.  `DebouncedDistiller` `DoneEvent` migration preserves chronological order [T2, T3].
+    // -------------------------------------------------------------------------
+    #[derive(Clone)]
+    struct GateServerState {
+        hit_count: Arc<AtomicUsize>,
+        entered_gate: Arc<Notify>,
+        release_gate: Arc<Notify>,
+        gate_on_marker: Arc<Mutex<Option<String>>>,
+        reply_for_marker: Arc<Mutex<HashMap<String, String>>>,
+        seen_user_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn handle_gated_openai(
+        State(state): State<GateServerState>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        state.hit_count.fetch_add(1, Ordering::SeqCst);
+        let usr = body["messages"][1]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        state.seen_user_prompts.lock().unwrap().push(usr.clone());
+
+        let should_gate = state
+            .gate_on_marker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|m| usr.contains(m));
+        if should_gate {
+            state.entered_gate.notify_one();
+            state.release_gate.notified().await;
+        }
+
+        let reply = {
+            let map = state.reply_for_marker.lock().unwrap();
+            map.iter()
+                .find(|(k, _)| usr.contains(k.as_str()))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| {
+                    json!({ "nodes_to_upsert": [], "rejections": [], "acceptances": [], "edges": [] })
+                        .to_string()
+                })
+        };
+
+        (
+            StatusCode::OK,
+            Json(json!({
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": reply }
+                }]
+            })),
+        )
+    }
+
+    let gate_state = GateServerState {
+        hit_count: Arc::new(AtomicUsize::new(0)),
+        entered_gate: Arc::new(Notify::new()),
+        release_gate: Arc::new(Notify::new()),
+        gate_on_marker: Arc::new(Mutex::new(Some("INFLIGHT_MANUAL_T1".to_string()))),
+        reply_for_marker: Arc::new(Mutex::new(HashMap::new())),
+        seen_user_prompts: Arc::new(Mutex::new(Vec::new())),
+    };
+    gate_state.reply_for_marker.lock().unwrap().insert(
+        "INFLIGHT_MANUAL_T1".to_string(),
+        json!({
+            "topic_route": { "action": "create", "title": "STALE_CREATED_TOPIC" },
+            "nodes_to_upsert": [{ "kind": "goal", "title": "STALE_NODE", "detail": "must never apply" }],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    gate_state.reply_for_marker.lock().unwrap().insert(
+        "INFLIGHT_BRIEF_T1".to_string(),
+        json!({
+            "topic_route": { "action": "create", "title": "STALE_BRIEF_SPLIT" },
+            "nodes_to_upsert": [{ "kind": "goal", "title": "STALE_BRIEF_NODE", "detail": "must never apply" }],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    gate_state.reply_for_marker.lock().unwrap().insert(
+        "MIGRATE_ORDER_T1".to_string(),
+        json!({
+            "topic_route": { "action": "create", "title": "Migrated Topic B" },
+            "nodes_to_upsert": [{ "kind": "goal", "title": "T1 Migrated Goal", "detail": "ok" }],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handle_gated_openai))
+        .with_state(gate_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base_url = format!("http://{addr}/v1");
+
+    let tmp = TempDir::new("feature7b-r1-races");
+    let ag_root = tmp.path().join("ag-brain");
+    let ws1_dir = tmp.path().join("ws1-repo");
+    let ws2_dir = tmp.path().join("ws2-repo");
+    for d in [&ag_root, &ws1_dir, &ws2_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws1, topic_a, ws2, topic_manual, topic_brief_b, brief_b_md) = {
+        let g = store.lock().unwrap();
+        let w1 = g.get_or_create_workspace(&ws1_dir, Some("ws1-repo")).unwrap();
+        let ta = g.create_topic(&w1.id, "Topic A", "", true).unwrap();
+        let w2 = g.get_or_create_workspace(&ws2_dir, Some("ws2-repo")).unwrap();
+        let tm = g.create_topic(&w2.id, "Manual Target", "", true).unwrap();
+        let tb = g.create_topic(&w2.id, "Brief Target B", "", false).unwrap();
+        let brief = g.compile_brief(&w2.id, &tb.id, None, 1_800).unwrap();
+        (w1, ta, w2, tm, tb, brief.rendered_markdown)
+    };
+
+    // Map `conv-mapped-rebind` -> `ws1_dir` to test Finding 6a (`session_workspace_map` vs manual rebind)!
+    let mut session_map = HashMap::new();
+    session_map.insert("conv-mapped-rebind".to_string(), ws1_dir.clone());
+
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Antigravity, &ag_root)],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            auto_create_workspace: true,
+            session_workspace_map: session_map,
+            fallback_workspace_path: Some(ws1_dir.clone()),
+            distiller: DistillerConfig {
+                enabled: true,
+                provider: DistillerProvider::OpenAiCompatible,
+                base_url: base_url.clone(),
+                api_key: Some("test-key".to_string()),
+                model: "gpt-4o-mini".to_string(),
+                debounce_ms: 40,
+                max_wait_ms: Some(100),
+                ..DistillerConfig::default()
+            },
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // --- Finding 1a: Mid-flight manual rebind ---
+    let log1_dir = ag_root.join("conv-inflight-manual/.system_generated/logs");
+    fs::create_dir_all(&log1_dir).unwrap();
+    let log1 = log1_dir.join("transcript.jsonl");
+    fs::write(
+        &log1,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T14:00:00Z",
+                "content": "<USER_REQUEST>INFLIGHT_MANUAL_T1: initial question</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+
+    // Wait until Turn 1's LLM call is actively in flight!
+    tokio::time::timeout(Duration::from_secs(4), gate_state.entered_gate.notified())
+        .await
+        .expect("Turn 1 must enter gated LLM server");
+
+    // Perform manual rebind to (ws2, topic_manual) while Turn 1 is mid-flight!
+    store
+        .lock()
+        .unwrap()
+        .rebind_session_topic(&log1.to_string_lossy(), &ws2.id, &topic_manual.id)
+        .unwrap();
+    watcher.rebind_session_binding(&log1, ws2.id.clone(), topic_manual.id.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Release Turn 1's LLM call -> must abort cleanly with ZERO stale mutations or rebind clobber!
+    gate_state.release_gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    {
+        let g = store.lock().unwrap();
+        let ws1_topics = g.list_topics(&ws1.id, true).unwrap();
+        assert!(
+            !ws1_topics.iter().any(|t| t.title == "STALE_CREATED_TOPIC"),
+            "stale in-flight distill must NOT create topics after manual rebind"
+        );
+        assert!(
+            g.list_nodes(&topic_a.id).unwrap().is_empty(),
+            "stale in-flight distill must NOT mutate old topic_A"
+        );
+        let canon_log1 = graft_core::canonicalize_workspace_path(&log1)
+            .to_string_lossy()
+            .to_string();
+        let sess = g.get_session_by_log_path(&canon_log1).unwrap().unwrap();
+        assert_eq!(sess.workspace_id.as_deref(), Some(ws2.id.as_str()));
+        assert_eq!(sess.topic_id.as_deref(), Some(topic_manual.id.as_str()));
+    }
+
+    // Turn 2 on `log1` MUST stay on `(ws2, topic_manual)` (in-memory state not clobbered)!
+    append_bytes(
+        &log1,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T14:00:10Z",
+                "content": "<USER_REQUEST>INFLIGHT_MANUAL_T2: follow up</USER_REQUEST>"
+            })
+        )
+        .as_bytes(),
+    );
+    let snap1_t2 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-inflight-manual") && s.line_cursor == 2
+    })
+    .await
+    .expect("log1 Turn 2 snapshot");
+    assert_eq!(snap1_t2.workspace_id.as_deref(), Some(ws2.id.as_str()));
+    assert_eq!(snap1_t2.topic_id.as_deref(), Some(topic_manual.id.as_str()));
+
+    // --- Finding 1b: Mid-flight Turn-2 `BriefHeader` rebind ---
+    *gate_state.gate_on_marker.lock().unwrap() = Some("INFLIGHT_BRIEF_T1".to_string());
+    let log2_dir = ag_root.join("conv-inflight-brief/.system_generated/logs");
+    fs::create_dir_all(&log2_dir).unwrap();
+    let log2 = log2_dir.join("transcript.jsonl");
+    fs::write(
+        &log2,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T14:01:00Z",
+                "content": "<USER_REQUEST>INFLIGHT_BRIEF_T1: before brief</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(4), gate_state.entered_gate.notified())
+        .await
+        .expect("Brief T1 must enter gated LLM server");
+
+    // Append Turn 2 with `BriefHeader` for `(ws2, topic_brief_b)` while Turn 1 is mid-flight!
+    append_bytes(
+        &log2,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T14:01:05Z",
+                "content": format!("<USER_REQUEST>{brief_b_md}</USER_REQUEST>")
+            })
+        )
+        .as_bytes(),
+    );
+    let snap2_t2 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-inflight-brief") && s.line_cursor == 2
+    })
+    .await
+    .expect("Turn 2 BriefHeader snapshot");
+    assert_eq!(snap2_t2.workspace_id.as_deref(), Some(ws2.id.as_str()));
+    assert_eq!(snap2_t2.topic_id.as_deref(), Some(topic_brief_b.id.as_str()));
+
+    // Release Turn 1's LLM call -> must abort cleanly without clobbering Turn 2's BriefHeader!
+    gate_state.release_gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let g = store.lock().unwrap();
+        assert!(
+            !g.list_topics(&ws1.id, true)
+                .unwrap()
+                .iter()
+                .any(|t| t.title == "STALE_BRIEF_SPLIT"),
+            "stale in-flight batch must NOT create topics after Turn-2 BriefHeader rebind"
+        );
+        let canon_log2 = graft_core::canonicalize_workspace_path(&log2)
+            .to_string_lossy()
+            .to_string();
+        let sess = g.get_session_by_log_path(&canon_log2).unwrap().unwrap();
+        assert_eq!(sess.workspace_id.as_deref(), Some(ws2.id.as_str()));
+        assert_eq!(sess.topic_id.as_deref(), Some(topic_brief_b.id.as_str()));
+    }
+
+    // --- Finding 4: Concurrent Turn-2 persist preserves `db_meta.topic_routed == true` ---
+    *gate_state.gate_on_marker.lock().unwrap() = None;
+    let log4_dir = ag_root.join("conv-meta-monotonic/.system_generated/logs");
+    fs::create_dir_all(&log4_dir).unwrap();
+    let log4 = log4_dir.join("transcript.jsonl");
+    fs::write(
+        &log4,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T14:02:00Z",
+                "content": "<USER_REQUEST>MONO_T1: hello</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    let snap4_t1 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-meta-monotonic")
+    })
+    .await
+    .expect("log4 Turn 1");
+    // Wait for Turn 1 empty distill to settle, then directly flip `meta.topic_routed = true`
+    // in SQLite WITHOUT sending on `rebind_rx` (reproducing the Finding #4 race window!).
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    {
+        let g = store.lock().unwrap();
+        let mut meta = load_session_meta(&g, &snap4_t1.session_id)
+            .unwrap()
+            .unwrap();
+        meta.topic_routed = true;
+        graft_watcher::save_session_meta(&g, &snap4_t1.session_id, &meta).unwrap();
+    }
+    append_bytes(
+        &log4,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T14:02:10Z",
+                "content": "<USER_REQUEST>MONO_T2_CHECK: keep routed flag</USER_REQUEST>"
+            })
+        )
+        .as_bytes(),
+    );
+    let _ = wait_for_distill_completed(&mut rx, Duration::from_secs(4), |ev| {
+        ev.external_session_id.as_deref() == Some("conv-meta-monotonic")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    {
+        let g = store.lock().unwrap();
+        let meta_after = load_session_meta(&g, &snap4_t1.session_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            meta_after.topic_routed,
+            "Turn-2 persist must monotonically preserve db_meta.topic_routed == true"
+        );
+        let prompts = gate_state.seen_user_prompts.lock().unwrap();
+        let t2_prompt = prompts
+            .iter()
+            .find(|p| p.contains("MONO_T2_CHECK"))
+            .expect("MONO_T2_CHECK prompt recorded");
+        assert!(
+            !t2_prompt.contains("[Active Topics in Workspace]"),
+            "MONO_T2_CHECK must NOT re-enable allow_topic_routing once db_meta.topic_routed == true"
+        );
+    }
+
+    // --- Finding 6a & 6b: Cross-workspace manual `rebind_session_binding` beats
+    // `session_workspace_map` AND matches symmetrically via symlinked alias path ---
+    let log6_dir = ag_root.join("conv-mapped-rebind/.system_generated/logs");
+    fs::create_dir_all(&log6_dir).unwrap();
+    let log6 = log6_dir.join("transcript.jsonl");
+    fs::write(
+        &log6,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T14:03:00Z",
+                "content": "<USER_REQUEST>MAPPED_T1: mapped to ws1</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    let snap6_t1 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-mapped-rebind")
+    })
+    .await
+    .expect("mapped Turn 1");
+    assert_eq!(snap6_t1.workspace_id.as_deref(), Some(ws1.id.as_str()));
+
+    // Create a symlink alias to `log6` to verify symmetric raw/canonical matching!
+    let log6_symlink = tmp.path().join("symlink-to-log6.jsonl");
+    symlink(&log6, &log6_symlink).unwrap();
+    store
+        .lock()
+        .unwrap()
+        .rebind_session_topic(&log6_symlink.to_string_lossy(), &ws2.id, &topic_manual.id)
+        .unwrap();
+    watcher.rebind_session_binding(&log6_symlink, ws2.id.clone(), topic_manual.id.clone());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    append_bytes(
+        &log6,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-30T14:03:10Z",
+                "content": "<USER_REQUEST>MAPPED_T2: must stay on ws2</USER_REQUEST>"
+            })
+        )
+        .as_bytes(),
+    );
+    let snap6_t2 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("conv-mapped-rebind") && s.line_cursor == 2
+    })
+    .await
+    .expect("mapped Turn 2");
+    assert_eq!(
+        snap6_t2.workspace_id.as_deref(),
+        Some(ws2.id.as_str()),
+        "static session_workspace_map must NOT clobber an explicit manual cross-workspace rebind"
+    );
+    assert_eq!(
+        snap6_t2.topic_id.as_deref(),
+        Some(topic_manual.id.as_str())
+    );
+
+    // --- Finding 1c: Phase-1 pre-LLM abort when session is already rebound in SQLite (0 HTTP calls) ---
+    {
+        let hits_before = gate_state.hit_count.load(Ordering::SeqCst);
+        let direct_distiller = Distiller::new(DistillerConfig {
+            enabled: true,
+            provider: DistillerProvider::OpenAiCompatible,
+            base_url: base_url.clone(),
+            api_key: Some("test-key".to_string()),
+            model: "gpt-4o-mini".to_string(),
+            ..DistillerConfig::default()
+        })
+        .unwrap();
+        let res = direct_distiller
+            .distill_batch_with_outcome(
+                Arc::clone(&store),
+                &DistillBatch {
+                    session_key: "stale-pre-llm".to_string(),
+                    workspace_id: ws1.id.clone(),
+                    topic_id: topic_a.id.clone(),
+                    source: AgentSource::Antigravity,
+                    log_path: log1.clone(),
+                    external_session_id: Some("conv-inflight-manual".to_string()),
+                    turns: vec![TurnRecord {
+                        role: TurnRole::User,
+                        text: "STALE_PRE_LLM_TURN".to_string(),
+                        thinking: None,
+                        timestamp: None,
+                        model: None,
+                        line_number: 99,
+                    }],
+                    allow_topic_routing: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "Phase 1 must abort stale batch before LLM when SQLite session was rebound"
+        );
+        assert_eq!(
+            gate_state.hit_count.load(Ordering::SeqCst),
+            hits_before,
+            "Phase 1 abort must issue ZERO LLM HTTP calls"
+        );
+    }
+
+    watcher.shutdown().await;
+
+    // --- Finding 5: `DebouncedDistiller` `DoneEvent` migration preserves chronological [T2, T3] order ---
+    gate_state.seen_user_prompts.lock().unwrap().clear();
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+    let order_store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (o_ws, o_t1, o_t2) = {
+        let g = order_store.lock().unwrap();
+        let w = g
+            .get_or_create_workspace(tmp.path().join("order-ws"), Some("order-ws"))
+            .unwrap();
+        let t1 = g.create_topic(&w.id, "Order A", "", true).unwrap();
+        let t2 = g.create_topic(&w.id, "Order B", "", false).unwrap();
+        (w, t1, t2)
+    };
+    gate_state.reply_for_marker.lock().unwrap().insert(
+        "MIGRATE_ORDER_T1".to_string(),
+        json!({
+            "topic_route": { "action": "reuse", "topic_id": o_t2.id },
+            "nodes_to_upsert": [{ "kind": "goal", "title": "T1 Migrated Goal", "detail": "ok" }],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    *gate_state.gate_on_marker.lock().unwrap() = Some("MIGRATE_ORDER_T1".to_string());
+
+    let debounced = DebouncedDistiller::spawn(
+        DistillerConfig {
+            enabled: true,
+            provider: DistillerProvider::OpenAiCompatible,
+            base_url,
+            api_key: Some("test-key".to_string()),
+            model: "gpt-4o-mini".to_string(),
+            debounce_ms: 150,
+            max_wait_ms: Some(400),
+            max_turns_per_batch: 4,
+            ..DistillerConfig::default()
+        },
+        Arc::clone(&order_store),
+        ev_tx,
+    )
+    .unwrap();
+
+    let mk = |txt: &str, line: u64| {
+        vec![TurnRecord {
+            role: TurnRole::User,
+            text: txt.to_string(),
+            thinking: None,
+            timestamp: None,
+            model: None,
+            line_number: line,
+        }]
+    };
+    // Enqueue Turn 1 (triggers topic_route: reuse -> o_t2, gated inside LLM server).
+    debounced.enqueue(DistillBatch {
+        session_key: "order-sess".to_string(),
+        workspace_id: o_ws.id.clone(),
+        topic_id: o_t1.id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: tmp.path().join("order-sess.jsonl"),
+        external_session_id: Some("order-sess".to_string()),
+        turns: mk("MIGRATE_ORDER_T1", 1),
+        allow_topic_routing: true,
+    });
+    tokio::time::timeout(Duration::from_secs(4), gate_state.entered_gate.notified())
+        .await
+        .expect("MIGRATE_ORDER_T1 must enter gate");
+
+    // While Turn 1 is still in flight:
+    //   1) Queue Turn 2 under old key `(order-sess, o_t1)`
+    //   2) Queue Turn 3 under target key `(order-sess, o_t2)` (simulating Turn 3 landing
+    //      after DB rebind before `DoneEvent` arrives -> deterministic `Some(existing)` merge!)
+    debounced.enqueue(DistillBatch {
+        session_key: "order-sess".to_string(),
+        workspace_id: o_ws.id.clone(),
+        topic_id: o_t1.id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: tmp.path().join("order-sess.jsonl"),
+        external_session_id: Some("order-sess".to_string()),
+        turns: mk("CHRONO_TURN_2_OLDER", 2),
+        allow_topic_routing: true,
+    });
+    debounced.enqueue(DistillBatch {
+        session_key: "order-sess".to_string(),
+        workspace_id: o_ws.id.clone(),
+        topic_id: o_t2.id.clone(),
+        source: AgentSource::Antigravity,
+        log_path: tmp.path().join("order-sess.jsonl"),
+        external_session_id: Some("order-sess".to_string()),
+        turns: mk("CHRONO_TURN_3_NEWER", 3),
+        allow_topic_routing: false,
+    });
+
+    // Release Turn 1 immediately so `DoneEvent` merges `queued` (Turn 2) into `existing` (Turn 3)
+    // BEFORE the 150ms debounce fires!
+    gate_state.release_gate.notify_one();
+
+    // Wait for BOTH Turn 1 and the merged Turn 2+3 batch on `o_t2` to complete.
+    let mut completed_on_t2 = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while completed_on_t2 < 2 && tokio::time::Instant::now() < deadline {
+        if wait_for_distill_completed(&mut ev_rx, Duration::from_secs(2), |ev| {
+            ev.external_session_id.as_deref() == Some("order-sess") && ev.topic_id == o_t2.id
+        })
+        .await
+        .is_some()
+        {
+            completed_on_t2 += 1;
+        }
+    }
+    assert_eq!(completed_on_t2, 2);
+
+    let prompts = gate_state.seen_user_prompts.lock().unwrap().clone();
+    let merged = prompts
+        .iter()
+        .find(|p| p.contains("CHRONO_TURN_2_OLDER") && p.contains("CHRONO_TURN_3_NEWER"))
+        .expect("Turn 2 and Turn 3 must merge into a single batch on o_t2");
+    let pos2 = merged.find("CHRONO_TURN_2_OLDER").unwrap();
+    let pos3 = merged.find("CHRONO_TURN_3_NEWER").unwrap();
+    assert!(
+        pos2 < pos3,
+        "CHRONO_TURN_2_OLDER must strictly precede CHRONO_TURN_3_NEWER in merged prompt: {merged}"
+    );
+    assert!(
+        !merged.contains("[Active Topics in Workspace]"),
+        "migrated batch must have allow_topic_routing == false"
+    );
+
+    debounced.shutdown().await;
+}
+
+// =============================================================================
+// 13. Feature 7B Cold-Start Round-2 Audit Regression Tests (Findings #1 - #4)
+// =============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn feature7b_r2_audit_regressions_codex_dos_bounds_escaped_quotes_and_path_bypasses() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("feature7b-r2-dos-paths");
+    let ephemeral_dir = tmp.path().join("Documents/Codex/2026-04-01/thread-1");
+    fs::create_dir_all(&ephemeral_dir).unwrap();
+
+    // Finding 2.1: Adversarial multi-megabyte JSONL `function_call` with 24 x 64 KiB
+    // escaped-quote flood (`\"/` repeated) + repeated bogus path tokens must stay strictly
+    // O(N) bounded and complete well under 1 second!
+    let flood_str = "\\\"/".repeat(21_845); // ~65 KiB of `\"/`
+    let probe_flood = "/nonexistent/bogus/path ".repeat(2_700); // ~65 KiB of fake absolute paths
+    let mut big_arr: Vec<String> = Vec::with_capacity(24);
+    for idx in 0..12 {
+        big_arr.push(if idx % 2 == 0 {
+            flood_str.clone()
+        } else {
+            probe_flood.clone()
+        });
+    }
+    let dos_log = tmp.path().join("rollout-dos.jsonl");
+    let dos_line = json!({
+        "type": "response_item",
+        "payload": {
+            "type": "function_call",
+            "name": "shell",
+            "arguments": { "command": big_arr }
+        }
+    })
+    .to_string();
+    assert!(
+        dos_line.len() > 700_000 && dos_line.len() < 4 * 1024 * 1024,
+        "dos_line len = {}",
+        dos_line.len()
+    );
+    fs::write(&dos_log, format!("{dos_line}\n").as_bytes()).unwrap();
+
+    let t0 = std::time::Instant::now();
+    let dos_delta =
+        parse_transcript_incremental(AgentSource::Codex, &dos_log, IncrementalCursor::default())
+            .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "adversarial tool-call scan must remain O(N) bounded; took {elapsed:?}"
+    );
+    assert_eq!(dos_delta.cwd, None);
+
+    // Finding 2.2: Escaped nested quotes with spaces (`bash -lc "cd \"/path/My Repo\" && git status"`).
+    let spaced_repo = tmp.path().join("My Escaped Repo");
+    fs::create_dir_all(spaced_repo.join(".git")).unwrap();
+    let escaped_log = tmp.path().join("rollout-escaped-nested-quotes.jsonl");
+    let escaped_cmd = format!(
+        "bash -lc \"cd \\\"{}\\\" && git status\"",
+        spaced_repo.display()
+    );
+    let escaped_body = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "payload": { "session_id": "escaped-nested", "cwd": ephemeral_dir.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "arguments": json!({
+                    "workdir": ephemeral_dir.to_string_lossy(),
+                    "cmd": escaped_cmd
+                }).to_string()
+            }
+        })
+    );
+    fs::write(&escaped_log, escaped_body.as_bytes()).unwrap();
+    let escaped_delta =
+        parse_transcript_incremental(AgentSource::Codex, &escaped_log, IncrementalCursor::default())
+            .unwrap();
+    assert_eq!(escaped_delta.cwd_provenance, Some(CwdProvenance::ToolCall));
+    assert_eq!(
+        escaped_delta.cwd.as_deref(),
+        Some(spaced_repo.to_string_lossy().as_ref())
+    );
+
+    // Finding 3.1: Non-existent leaf under symlink into ephemeral Codex scratch dir!
+    let link_to_ephemeral = tmp.path().join("link-to-codex-scratch");
+    symlink(&ephemeral_dir, &link_to_ephemeral).unwrap();
+    let non_existent_ephemeral_child = link_to_ephemeral.join("new-sub-does-not-exist");
+    assert!(
+        is_ephemeral_codex_cwd(&non_existent_ephemeral_child.to_string_lossy()),
+        "non-existent child under symlink into ephemeral Codex dir must be detected as ephemeral"
+    );
+
+    // Findings 3.1, 3.2, 3.3, 3.4 end-to-end in SessionWatcher: NONE of these may auto-create a workspace!
+    let link_to_etc = tmp.path().join("syslink-to-etc");
+    symlink("/etc", &link_to_etc).unwrap();
+    let non_existent_etc_child = link_to_etc.join("sub-nonexistent");
+
+    let codex_root = tmp.path().join("codex-bypass");
+    fs::create_dir_all(&codex_root).unwrap();
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Codex, &codex_root)],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            auto_create_workspace: true,
+            fallback_workspace_path: Some(PathBuf::from("relative-fallback-must-be-rejected")),
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let dated = codex_root.join("2026/12/30");
+    fs::create_dir_all(&dated).unwrap();
+
+    let mut bad_cases = vec![
+        (
+            "bypass-ephemeral-sym",
+            non_existent_ephemeral_child.to_string_lossy().to_string(),
+        ),
+        (
+            "bypass-etc-sym",
+            non_existent_etc_child.to_string_lossy().to_string(),
+        ),
+        ("bypass-relative", "relative-subdir".to_string()),
+    ];
+    #[cfg(target_os = "macos")]
+    {
+        bad_cases.push((
+            "bypass-macos-case-tmp",
+            "/TMP/nonexistent-case-leaf".to_string(),
+        ));
+        if let Some(home) = dirs::home_dir() {
+            bad_cases.push((
+                "bypass-macos-case-graft",
+                format!("{}/.Graft/nonexistent-sub", home.display()),
+            ));
+        }
+    }
+
+    for (sid, bad_cwd) in &bad_cases {
+        let log = dated.join(format!("rollout-{sid}.jsonl"));
+        let body = format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": sid, "cwd": bad_cwd } }),
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 1200, "cached_input_tokens": 0, "output_tokens": 20, "total_tokens": 1220 }, "model_context_window": 258_400 } } })
+        );
+        fs::write(&log, body.as_bytes()).unwrap();
+        let snap = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+            s.external_session_id.as_deref() == Some(*sid)
+        })
+        .await
+        .unwrap_or_else(|| panic!("expected snapshot for {sid}"));
+        assert_eq!(
+            snap.workspace_id, None,
+            "path `{bad_cwd}` ({sid}) must NEVER bind or auto-create a workspace"
+        );
+    }
+
+    assert!(
+        store.lock().unwrap().list_workspaces().unwrap().is_empty(),
+        "zero workspaces may be auto-created for symlink-ancestor, relative, or case-mismatched disallowed paths"
+    );
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn feature7b_r2_audit_regressions_rebind_durability_cross_ws_adoption_pending_and_legacy_brief_restart()
+{
+    let tmp = TempDir::new("feature7b-r2-durability");
+    let db_path = tmp.path().join("r2-durability.db");
+    let codex_root = tmp.path().join("codex-sessions");
+    let ag_root = tmp.path().join("ag-brain");
+    let ws_a_dir = tmp.path().join("ws-a");
+    let ws_b_dir = tmp.path().join("ws-b");
+    let ws_legacy_dir = tmp.path().join("ws-legacy-unique");
+    let ephemeral_dir = tmp.path().join("Documents/Codex/2026-12-30/legacy-brief-scratch");
+    for d in [
+        &codex_root,
+        &ag_root,
+        &ws_a_dir,
+        &ws_b_dir,
+        &ws_legacy_dir,
+        &ephemeral_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let (ws_a, topic_a, ws_b, topic_b, ws_legacy, topic_legacy_placeholder) = {
+        let g = GraftStore::open(&db_path).unwrap();
+        let wa = g.get_or_create_workspace(&ws_a_dir, Some("ws-a")).unwrap();
+        let ta = g.create_topic(&wa.id, "Active Session", "", true).unwrap();
+        let wb = g.get_or_create_workspace(&ws_b_dir, Some("ws-b")).unwrap();
+        let tb = g.create_topic(&wb.id, "Empty Target B", "", true).unwrap();
+        let wl = g
+            .get_or_create_workspace(&ws_legacy_dir, Some("ws-legacy-unique"))
+            .unwrap();
+        let tl = g.create_topic(&wl.id, "Active Session", "", true).unwrap();
+        (wa, ta, wb, tb, wl, tl)
+    };
+
+    let mock_state = MockServerState::new(
+        json!({
+            "topic_route": { "action": "create", "title": "SHOULD_NOT_CREATE_ON_PINNED" },
+            "nodes_to_upsert": [{ "kind": "proposal", "title": "Pinned distill note", "detail": "ok" }],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    let base_url = spawn_mock_llm_server(mock_state.clone()).await;
+
+    let make_cfg = |distiller_enabled: bool, debounce_ms: u64| WatcherConfig {
+        roots: vec![
+            WatchRoot::new(AgentSource::Codex, &codex_root),
+            WatchRoot::new(AgentSource::Antigravity, &ag_root),
+        ],
+        fallback_scan_ms: 80,
+        scan_on_start: true,
+        initial_scan_max_age_secs: None,
+        distill_on_initial_scan: false,
+        auto_create_workspace: true,
+        distiller: DistillerConfig {
+            enabled: distiller_enabled,
+            provider: DistillerProvider::OpenAiCompatible,
+            base_url: format!("{base_url}/v1"),
+            api_key: Some("test-key".to_string()),
+            model: "gpt-4o-mini".to_string(),
+            debounce_ms,
+            max_wait_ms: Some(debounce_ms * 2),
+            ..DistillerConfig::default()
+        },
+        ..WatcherConfig::default()
+    };
+
+    let dated = codex_root.join("2026/12/30");
+    fs::create_dir_all(&dated).unwrap();
+
+    // --- Run 1 ---
+    let watcher1 = SessionWatcher::start_with_db_path(&db_path, make_cfg(true, 300)).unwrap();
+    let mut rx1 = watcher1.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1A-1: Session `s-rebind-restart` runs Turn 1 in `ws_a` (Explicit), user manually rebinds
+    //       to `(ws_b, topic_b)` (empty topic!), then watcher shuts down BEFORE Turn 2!
+    let log_restart = dated.join("rollout-rebind-restart.jsonl");
+    fs::write(
+        &log_restart,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "s-rebind-restart", "cwd": ws_a_dir.to_string_lossy() } }),
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 20, "total_tokens": 1020 }, "model_context_window": 258_400 } } })
+        ),
+    )
+    .unwrap();
+    let s1 = wait_for_session_update(&mut rx1, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("s-rebind-restart")
+    })
+    .await
+    .expect("s-rebind-restart Turn 1");
+    assert_eq!(s1.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+
+    // 1A-2: Session `s-pin-debounce` starts Turn 1 on empty `topic_a` (300ms debounce),
+    //       user immediately pins `(ws_a, topic_a)` during debounce -> queued batch must NOT
+    //       execute `topic_route: create`!
+    let log_pin = dated.join("rollout-pin-debounce.jsonl");
+    fs::write(
+        &log_pin,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "s-pin-debounce", "cwd": ws_a_dir.to_string_lossy() } }),
+            json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Pin me on topic_a during debounce" }] } })
+        ),
+    )
+    .unwrap();
+    let _ = wait_for_session_update(&mut rx1, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("s-pin-debounce")
+    })
+    .await
+    .expect("s-pin-debounce Turn 1");
+    watcher1.rebind_session_binding(&log_pin, ws_a.id.clone(), topic_a.id.clone());
+    // Wait for debounced distill to fire (300ms debounce).
+    let d_pin = wait_for_distill_completed(&mut rx1, Duration::from_secs(4), |ev| {
+        ev.external_session_id.as_deref() == Some("s-pin-debounce")
+    })
+    .await
+    .expect("pinned batch still distills nodes onto topic_a");
+    assert_eq!(
+        d_pin.topic_id, topic_a.id,
+        "manually pinned session must NOT be split off topic_a during debounce"
+    );
+    {
+        let g = GraftStore::open(&db_path).unwrap();
+        assert!(
+            !g.list_topics(&ws_a.id, true)
+                .unwrap()
+                .iter()
+                .any(|t| t.title == "SHOULD_NOT_CREATE_ON_PINNED"),
+            "manual pin during debounce must suppress topic_route: create"
+        );
+    }
+
+    // 1B: Concurrent out-of-band cross-workspace `store.rebind_session_topic` WITHOUT calling
+    //     `watcher.rebind_session_binding` -> Turn 2 adopts `(ws_b, topic_b)` cleanly!
+    let log_oob = dated.join("rollout-oob-cross-ws.jsonl");
+    fs::write(
+        &log_oob,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "s-oob-cross-ws", "cwd": ws_a_dir.to_string_lossy() } }),
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 1100, "cached_input_tokens": 0, "output_tokens": 10, "total_tokens": 1110 }, "model_context_window": 258_400 } } })
+        ),
+    )
+    .unwrap();
+    let s_oob1 = wait_for_session_update(&mut rx1, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("s-oob-cross-ws")
+    })
+    .await
+    .expect("s-oob-cross-ws Turn 1");
+    assert_eq!(s_oob1.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+    {
+        let g = GraftStore::open(&db_path).unwrap();
+        g.rebind_session_topic(&log_oob.to_string_lossy(), &ws_b.id, &topic_b.id)
+            .unwrap();
+    }
+    append_bytes(
+        &log_oob,
+        format!(
+            "{}\n",
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 2200, "cached_input_tokens": 0, "output_tokens": 20, "total_tokens": 2220 }, "model_context_window": 258_400 } } })
+        )
+        .as_bytes(),
+    );
+    let s_oob2 = wait_for_session_update(&mut rx1, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("s-oob-cross-ws") && s.last_input_tokens == 2200
+    })
+    .await
+    .expect("s-oob-cross-ws Turn 2");
+    assert_eq!(
+        s_oob2.workspace_id.as_deref(),
+        Some(ws_b.id.as_str()),
+        "concurrent out-of-band cross-workspace DB rebind must be adopted, never clobbered back to ws_a"
+    );
+    assert_eq!(s_oob2.topic_id.as_deref(), Some(topic_b.id.as_str()));
+
+    // 1C: Pending rebind registered BEFORE a header-only Codex file (`session_meta` only,
+    //     0 turns/telemetry -> early return) must survive until Turn 1 arrives!
+    let log_pending = dated.join("rollout-pending-header-only.jsonl");
+    watcher1.rebind_session_binding(&log_pending, ws_b.id.clone(), topic_b.id.clone());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    fs::write(
+        &log_pending,
+        format!(
+            "{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "s-pending-hdr", "cwd": ws_a_dir.to_string_lossy() } })
+        ),
+    )
+    .unwrap();
+    // Wait for a fallback scan pass to hit the header-only early return.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    append_bytes(
+        &log_pending,
+        format!(
+            "{}\n",
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 1500, "cached_input_tokens": 0, "output_tokens": 15, "total_tokens": 1515 }, "model_context_window": 258_400 } } })
+        )
+        .as_bytes(),
+    );
+    let s_pend = wait_for_session_update(&mut rx1, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("s-pending-hdr")
+    })
+    .await
+    .expect("s-pending-hdr snapshot after header-only early return");
+    assert_eq!(
+        s_pend.workspace_id.as_deref(),
+        Some(ws_b.id.as_str()),
+        "pending_rebinds must NOT be lost on header-only early returns"
+    );
+    assert_eq!(s_pend.topic_id.as_deref(), Some(topic_b.id.as_str()));
+
+    // 4 (Part 1): Legacy workspace-only BriefHeader on empty placeholder topic BEFORE restart
+    //             (simulate transient LLM failure by forcing HTTP 500 on Run 1!).
+    *mock_state.force_status.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    let log_legacy = dated.join("rollout-legacy-restart.jsonl");
+    fs::write(
+        &log_legacy,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "s-legacy-restart", "cwd": ephemeral_dir.to_string_lossy() } }),
+            json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "# Graft Brief — Legacy Restart\nWorkspace: ws-legacy-unique | Topic Revision: r1\n\nStart legacy task." }] } })
+        ),
+    )
+    .unwrap();
+    let s_leg1 = wait_for_session_update(&mut rx1, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("s-legacy-restart")
+    })
+    .await
+    .expect("s-legacy-restart Turn 1");
+    assert_eq!(s_leg1.workspace_id.as_deref(), Some(ws_legacy.id.as_str()));
+    assert_eq!(
+        s_leg1.topic_id.as_deref(),
+        Some(topic_legacy_placeholder.id.as_str())
+    );
+
+    // Also add an INACTIVE legacy session on `topic_legacy_placeholder` to test defense-in-depth
+    // (`RenameCurrent` checks active sessions only, so inactive subagent rows don't block rename!).
+    {
+        let g = GraftStore::open(&db_path).unwrap();
+        let _ = g
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_legacy.id.clone()),
+                topic_id: Some(topic_legacy_placeholder.id.clone()),
+                tool: ToolKind::Antigravity,
+                external_session_id: Some("inactive-subagent".to_string()),
+                log_path: tmp.path().join("inactive-sub.jsonl").to_string_lossy().to_string(),
+                cwd: Some(ws_legacy.root_path.clone()),
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_tokens: 0,
+                total_tokens: 0,
+                byte_offset: 10,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: false,
+                last_event_at: None,
+            })
+            .unwrap();
+    }
+
+    // Trigger manual cross-workspace rebind on `log_restart` right before shutting down Run 1!
+    watcher1.rebind_session_binding(&log_restart, ws_b.id.clone(), topic_b.id.clone());
+    watcher1.shutdown().await;
+
+    // --- Run 2 (Restart!) ---
+    *mock_state.force_status.lock().unwrap() = None;
+    *mock_state.openai_reply.lock().unwrap() = json!({
+        "topic_route": { "action": "rename_current", "title": "Legacy Task Renamed After Restart" },
+        "nodes_to_upsert": [{ "kind": "goal", "title": "Legacy restarted goal", "detail": "ok" }],
+        "rejections": [],
+        "acceptances": [],
+        "edges": []
+    })
+    .to_string();
+    mock_state.last_bodies.lock().unwrap().clear();
+
+    let watcher2 = SessionWatcher::start_with_db_path(&db_path, make_cfg(true, 50)).unwrap();
+    let mut rx2 = watcher2.subscribe();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1A-1 Verification after restart: Turn 2 on `log_restart` MUST stay on `(ws_b, topic_b)`
+    // AND keep `topic_routed == true` (even though `topic_b` was empty)!
+    append_bytes(
+        &log_restart,
+        format!(
+            "{}\n",
+            json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "POST_RESTART_REBOUND_TURN2" }] } })
+        )
+        .as_bytes(),
+    );
+    let s2 = wait_for_session_update(&mut rx2, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("s-rebind-restart") && s.line_cursor == 3
+    })
+    .await
+    .expect("s-rebind-restart Turn 2 after restart");
+    assert_eq!(
+        s2.workspace_id.as_deref(),
+        Some(ws_b.id.as_str()),
+        "manual cross-workspace rebind must survive restart and NOT revert to ws_a"
+    );
+    assert_eq!(s2.topic_id.as_deref(), Some(topic_b.id.as_str()));
+    let _ = wait_for_distill_completed(&mut rx2, Duration::from_secs(4), |ev| {
+        ev.external_session_id.as_deref() == Some("s-rebind-restart")
+    })
+    .await
+    .expect("post-restart Turn 2 distill");
+    assert_eq!(
+        GraftStore::open(&db_path)
+            .unwrap()
+            .get_topic(&topic_b.id)
+            .unwrap()
+            .title,
+        "Empty Target B",
+        "manually rebound empty topic must stay topic_routed=true across restart"
+    );
+
+    // 4 (Part 2) Verification after restart: Turn 2 on legacy workspace-only BriefHeader session
+    //            MUST STILL allow topic routing and rename empty placeholder "Active Session"!
+    append_bytes(
+        &log_legacy,
+        format!(
+            "{}\n",
+            json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "LEGACY_BRIEF_POST_RESTART_TURN2" }] } })
+        )
+        .as_bytes(),
+    );
+    let d_leg2 = wait_for_distill_completed(&mut rx2, Duration::from_secs(4), |ev| {
+        ev.external_session_id.as_deref() == Some("s-legacy-restart")
+    })
+    .await
+    .expect("legacy brief post-restart Turn 2 distill");
+    assert_eq!(d_leg2.topic_id, topic_legacy_placeholder.id);
+    assert_eq!(
+        GraftStore::open(&db_path)
+            .unwrap()
+            .get_topic(&topic_legacy_placeholder.id)
+            .unwrap()
+            .title,
+        "Legacy Task Renamed After Restart",
+        "legacy workspace-only BriefHeader must preserve allow_topic_routing=true across restart (and ignore inactive sessions)"
+    );
+
+    watcher2.shutdown().await;
+
+    // 1C (Part 2): Lazy DB load (`scan_on_start: false`) + `pending_rebinds`:
+    // Rebinding a pre-existing DB session before its first live event loads it from SQLite
+    // must apply cleanly to the hydrated session without being dropped or clobbered.
+    let mut lazy_cfg = make_cfg(false, 50);
+    lazy_cfg.scan_on_start = false;
+    let watcher3 = SessionWatcher::start_with_db_path(&db_path, lazy_cfg).unwrap();
+    let mut rx3 = watcher3.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Queue rebind BEFORE any live event triggers `load_single_session_from_db(&log_restart)`
+    watcher3.rebind_session_binding(&log_restart, ws_a.id.clone(), topic_a.id.clone());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    append_bytes(
+        &log_restart,
+        format!(
+            "{}\n",
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 3333, "cached_input_tokens": 0, "output_tokens": 33, "total_tokens": 3366 }, "model_context_window": 258_400 } } })
+        )
+        .as_bytes(),
+    );
+    let s3 = wait_for_session_update(&mut rx3, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("s-rebind-restart") && s.last_input_tokens == 3333
+    })
+    .await
+    .expect("s-rebind-restart lazy DB load with pending rebind");
+    assert_eq!(
+        s3.workspace_id.as_deref(),
+        Some(ws_a.id.as_str()),
+        "pending rebind must apply when hydrating a session lazily from SQLite"
+    );
+    assert_eq!(s3.topic_id.as_deref(), Some(topic_a.id.as_str()));
+
+    watcher3.shutdown().await;
+}
+
+// =============================================================================
+// 14. Feature 7B Cold-Start Round-3 Audit Regression Tests (Findings #1 - #3)
+// =============================================================================
+
+#[tokio::test]
+async fn feature7b_r3_audit_regressions_explicit_false_topic_routed_survives_restart_on_populated_topic()
+{
+    let tmp = TempDir::new("feature7b-r3-topic-routed-restart");
+    let db_path = tmp.path().join("r3-topic-routed.db");
+    let codex_root = tmp.path().join("codex-sessions");
+    let ws_dir = tmp.path().join("ws-populated");
+    fs::create_dir_all(&codex_root).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let (ws, topic_a) = {
+        let g = GraftStore::open(&db_path).unwrap();
+        let ws = g
+            .get_or_create_workspace(&ws_dir, Some("ws-populated"))
+            .unwrap();
+        let topic_a = g.create_topic(&ws.id, "Feature A", "", true).unwrap();
+        let mut goal_a = CreateNodeInput::new(&ws.id, &topic_a.id, NodeKind::Goal, "Feature A Goal");
+        goal_a.status = NodeStatus::Accepted;
+        goal_a.human_locked = true;
+        g.create_node(goal_a).unwrap();
+        (ws, topic_a)
+    };
+
+    let mock_state = MockServerState::new(
+        json!({
+            "topic_route": { "action": "create", "title": "Feature B Split After Restart" },
+            "nodes_to_upsert": [{ "kind": "goal", "title": "Feature B Goal", "detail": "isolated" }],
+            "rejections": [],
+            "acceptances": [],
+            "edges": []
+        })
+        .to_string(),
+    );
+    // Simulate transient Turn-1 distiller failure (HTTP 500) before restart!
+    *mock_state.force_status.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    let base_url = spawn_mock_llm_server(mock_state.clone()).await;
+
+    let make_cfg = |debounce_ms: u64| WatcherConfig {
+        roots: vec![WatchRoot::new(AgentSource::Codex, &codex_root)],
+        fallback_scan_ms: 80,
+        scan_on_start: true,
+        initial_scan_max_age_secs: None,
+        distill_on_initial_scan: false,
+        auto_create_workspace: true,
+        distiller: DistillerConfig {
+            enabled: true,
+            provider: DistillerProvider::OpenAiCompatible,
+            base_url: format!("{base_url}/v1"),
+            api_key: Some("test-key".to_string()),
+            model: "gpt-4o-mini".to_string(),
+            debounce_ms,
+            max_wait_ms: Some(debounce_ms * 2),
+            ..DistillerConfig::default()
+        },
+        ..WatcherConfig::default()
+    };
+
+    let dated = codex_root.join("2026/12/30");
+    fs::create_dir_all(&dated).unwrap();
+
+    // --- Run 1: Session B runs Turn 1 on populated `topic_a`, distiller fails with HTTP 500 ---
+    let watcher1 = SessionWatcher::start_with_db_path(&db_path, make_cfg(60)).unwrap();
+    let mut rx1 = watcher1.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let log_b = dated.join("rollout-session-b.jsonl");
+    fs::write(
+        &log_b,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "r3-session-b", "cwd": ws_dir.to_string_lossy() } }),
+            json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Start completely unrelated Feature B task." }] } })
+        ),
+    )
+    .unwrap();
+    let s1 = wait_for_session_update(&mut rx1, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("r3-session-b")
+    })
+    .await
+    .expect("Session B Turn 1 snapshot");
+    assert_eq!(s1.workspace_id.as_deref(), Some(ws.id.as_str()));
+    assert_eq!(s1.topic_id.as_deref(), Some(topic_a.id.as_str()));
+
+    // Wait for the transient Turn-1 DistillError so Run 1 completes cleanly.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Ok(WatcherEvent::DistillError(err)) = rx1.recv().await {
+                if err.log_path.ends_with("rollout-session-b.jsonl") {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Session B Turn 1 transient DistillError");
+
+    watcher1.shutdown().await;
+
+    // Also seed a legacy pre-7B session row on populated `topic_a` whose `kv_settings`
+    // metadata JSON explicitly LACKS the `"topic_routed"` key!
+    let log_legacy_pre7b = dated.join("rollout-legacy-pre7b.jsonl");
+    let legacy_line1 = format!(
+        "{}\n",
+        json!({ "type": "session_meta", "payload": { "session_id": "r3-legacy-pre7b", "cwd": ws_dir.to_string_lossy() } })
+    );
+    fs::write(&log_legacy_pre7b, legacy_line1.as_bytes()).unwrap();
+    let canon_legacy = std::fs::canonicalize(&log_legacy_pre7b).unwrap();
+    {
+        let g = GraftStore::open(&db_path).unwrap();
+        let legacy_sess = g
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws.id.clone()),
+                topic_id: Some(topic_a.id.clone()),
+                tool: ToolKind::Codex,
+                external_session_id: Some("r3-legacy-pre7b".to_string()),
+                log_path: canon_legacy.to_string_lossy().to_string(),
+                cwd: Some(ws.root_path.clone()),
+                input_tokens: 100,
+                output_tokens: 10,
+                cached_tokens: 0,
+                total_tokens: 110,
+                byte_offset: legacy_line1.len() as i64,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: None,
+            })
+            .unwrap();
+        // Write pre-7B metadata JSON WITHOUT `"topic_routed"` key.
+        g.set_setting_json(
+            &format!("watcher.session_meta.{}", legacy_sess.id),
+            &json!({
+                "context_limit": 258400,
+                "context_limit_explicit": false,
+                "status": "normal",
+                "usage_ratio": 0.001
+            }),
+        )
+        .unwrap();
+    }
+
+    // --- Run 2: Restart after LLM recovers ---
+    *mock_state.force_status.lock().unwrap() = None;
+    let watcher2 = SessionWatcher::start_with_db_path(&db_path, make_cfg(60)).unwrap();
+    let mut rx2 = watcher2.subscribe();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Session B Turn 2 MUST keep `allow_topic_routing == true` and split into a NEW topic
+    // instead of polluting `topic_a`!
+    append_bytes(
+        &log_b,
+        format!(
+            "{}\n",
+            json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Continue Feature B after restart." }] } })
+        )
+        .as_bytes(),
+    );
+    let d_b2 = wait_for_distill_completed(&mut rx2, Duration::from_secs(4), |ev| {
+        ev.external_session_id.as_deref() == Some("r3-session-b")
+    })
+    .await
+    .expect("Session B Turn 2 DistillCompleted");
+    assert_ne!(
+        d_b2.topic_id, topic_a.id,
+        "explicit `topic_routed: false` must survive restart even when provisional topic already has nodes"
+    );
+    {
+        let g = GraftStore::open(&db_path).unwrap();
+        let new_topic = g.get_topic(&d_b2.topic_id).unwrap();
+        assert_eq!(new_topic.title, "Feature B Split After Restart");
+        let topic_a_nodes = g.list_nodes(&topic_a.id).unwrap();
+        assert_eq!(
+            topic_a_nodes.len(),
+            1,
+            "populated Feature A topic must NOT be polluted by Session B"
+        );
+    }
+
+    // Legacy pre-7B row lacking `"topic_routed"` key on populated `topic_a` MUST fall back to
+    // `topic_has_nodes == true` (`allow_topic_routing == false`) and stay on `topic_a`!
+    append_bytes(
+        &log_legacy_pre7b,
+        format!(
+            "{}\n",
+            json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Continue legacy Feature A session." }] } })
+        )
+        .as_bytes(),
+    );
+    let d_leg = wait_for_distill_completed(&mut rx2, Duration::from_secs(4), |ev| {
+        ev.external_session_id.as_deref() == Some("r3-legacy-pre7b")
+    })
+    .await
+    .expect("legacy pre-7B Turn 2 DistillCompleted");
+    assert_eq!(
+        d_leg.topic_id, topic_a.id,
+        "legacy pre-7B row without `topic_routed` key must still fall back to `topic_has_nodes`"
+    );
+
+    watcher2.shutdown().await;
+}
+
+#[tokio::test]
+async fn feature7b_r3_audit_regressions_disallowed_cwd_recovery_no_clobber_and_same_delta_explicit_update()
+{
+    let tmp = TempDir::new("feature7b-r3-disallowed-cwd");
+    let home_dir = dirs::home_dir().expect("home_dir available on test host");
+    let codex_root = tmp.path().join("codex-sessions");
+    let claude_root = tmp.path().join("claude-projects");
+    let repo_a = tmp.path().join("repo-alpha");
+    let repo_b = tmp.path().join("repo-beta");
+    let repo_gamma = tmp.path().join("gamma-registered");
+    let fallback_ws_dir = tmp.path().join("fallback-ws");
+    for d in [
+        &codex_root,
+        &claude_root,
+        &repo_a,
+        &repo_b,
+        &repo_gamma,
+        &fallback_ws_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::create_dir_all(repo_a.join(".git")).unwrap();
+    fs::create_dir_all(repo_b.join(".git")).unwrap();
+
+    // Repro C (Parser unit checks):
+    // 1. Single-delta `session_meta(repo_a)` + `turn_context(repo_b)` updates to `repo_b`,
+    //    and a following `turn_context("/tmp")` (Fallback) does NOT downgrade `repo_b`!
+    let log_turn_ctx = tmp.path().join("rollout-turn-ctx-update.jsonl");
+    fs::write(
+        &log_turn_ctx,
+        format!(
+            "{}\n{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "ctx-upd", "cwd": repo_a.to_string_lossy() } }),
+            json!({ "type": "turn_context", "payload": { "cwd": repo_b.to_string_lossy() } }),
+            json!({ "type": "turn_context", "payload": { "cwd": "/tmp" } })
+        ),
+    )
+    .unwrap();
+    let d_ctx = parse_transcript_incremental(
+        AgentSource::Codex,
+        &log_turn_ctx,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert_eq!(d_ctx.cwd_provenance, Some(CwdProvenance::Explicit));
+    assert_eq!(
+        d_ctx.cwd.as_deref(),
+        Some(repo_b.to_string_lossy().as_ref()),
+        "same-delta `turn_context` valid Explicit cwd must update prior Explicit cwd without allowing `/tmp` downgrade"
+    );
+
+    // 2. Single-delta `session_meta(repo_a)` + `<environment_context><cwd>repo_b</cwd></environment_context>`
+    //    updates to `repo_b`!
+    let log_env_ctx = tmp.path().join("rollout-env-ctx-update.jsonl");
+    fs::write(
+        &log_env_ctx,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "env-upd", "cwd": repo_a.to_string_lossy() } }),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": format!("<environment_context>\n  <cwd>{}</cwd>\n</environment_context>\nSwitch to repo_b", repo_b.display())
+                    }]
+                }
+            })
+        ),
+    )
+    .unwrap();
+    let d_env = parse_transcript_incremental(
+        AgentSource::Codex,
+        &log_env_ctx,
+        IncrementalCursor::default(),
+    )
+    .unwrap();
+    assert_eq!(d_env.cwd_provenance, Some(CwdProvenance::Explicit));
+    assert_eq!(
+        d_env.cwd.as_deref(),
+        Some(repo_b.to_string_lossy().as_ref()),
+        "same-delta `<environment_context>` valid Explicit cwd must update prior Explicit cwd"
+    );
+
+    // End-to-end watcher tests for Repros A & B:
+    let store = Arc::new(Mutex::new(GraftStore::open_in_memory().unwrap()));
+    let (ws_a, ws_gamma, ws_fallback) = {
+        let g = store.lock().unwrap();
+        let wa = g.get_or_create_workspace(&repo_a, Some("repo-alpha")).unwrap();
+        let wg = g
+            .get_or_create_workspace(&repo_gamma, Some("gamma-registered"))
+            .unwrap();
+        let wf = g
+            .get_or_create_workspace(&fallback_ws_dir, Some("fallback-ws"))
+            .unwrap();
+        (wa, wg, wf)
+    };
+
+    let watcher = SessionWatcher::start_with_store(
+        Arc::clone(&store),
+        WatcherConfig {
+            roots: vec![
+                WatchRoot::new(AgentSource::Codex, &codex_root),
+                WatchRoot::new(AgentSource::ClaudeCode, &claude_root),
+            ],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            auto_create_workspace: true,
+            fallback_workspace_path: Some(fallback_ws_dir.clone()),
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let dated = codex_root.join("2026/12/30");
+    fs::create_dir_all(&dated).unwrap();
+
+    // Repro A1: Codex started from `$HOME` with `fallback_workspace_path = Some(...)` and
+    // NO repo signal MUST stay unbound `(None, None)` (must NOT hijack `fallback_ws_dir`!).
+    let log_home_only = dated.join("rollout-home-unbound.jsonl");
+    fs::write(
+        &log_home_only,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "codex-home-unbound", "cwd": home_dir.to_string_lossy() } }),
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 500, "cached_input_tokens": 0, "output_tokens": 10, "total_tokens": 510 }, "model_context_window": 258_400 } } })
+        ),
+    )
+    .unwrap();
+    let s_home = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-home-unbound")
+    })
+    .await
+    .expect("codex-home-unbound Turn 1");
+    assert_eq!(
+        s_home.workspace_id, None,
+        "$HOME cwd with no repo signal must stay unbound and NOT hijack fallback_workspace_path ({})",
+        ws_fallback.id
+    );
+
+    // Repro A2 (ToolCall recovery on Turn 2 from `$HOME`!):
+    append_bytes(
+        &log_home_only,
+        format!(
+            "{}\n",
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": json!({ "workdir": repo_a.to_string_lossy(), "cmd": "git status" }).to_string()
+                }
+            })
+        )
+        .as_bytes(),
+    );
+    let s_home_recovered = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-home-unbound") && s.line_cursor == 3
+    })
+    .await
+    .expect("codex-home-unbound Turn 2 ToolCall recovery");
+    assert_eq!(
+        s_home_recovered.workspace_id.as_deref(),
+        Some(ws_a.id.as_str()),
+        "Codex session started from `$HOME` must recover via `ToolCall` on Turn 2"
+    );
+
+    // Repro A3 (Turn-1 Prose recovery from `/tmp` mentioning registered workspace name):
+    let log_tmp_prose = dated.join("rollout-tmp-prose.jsonl");
+    fs::write(
+        &log_tmp_prose,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "codex-tmp-prose", "cwd": "/tmp" } }),
+            json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Let's debug gamma-registered authentication." }] } })
+        ),
+    )
+    .unwrap();
+    let s_tmp_prose = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-tmp-prose")
+    })
+    .await
+    .expect("codex-tmp-prose Turn 1 Prose recovery");
+    assert_eq!(
+        s_tmp_prose.workspace_id.as_deref(),
+        Some(ws_gamma.id.as_str()),
+        "Codex session started from `/tmp` must recover via registered workspace Prose mention on Turn 1"
+    );
+
+    // Repro B (Codex & Claude Code bound to `repo_a` MUST NOT be clobbered by later `/tmp` or `$HOME`):
+    let log_codex_nocl = dated.join("rollout-codex-nocl.jsonl");
+    fs::write(
+        &log_codex_nocl,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "codex-nocl", "cwd": repo_a.to_string_lossy() } }),
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 600, "cached_input_tokens": 0, "output_tokens": 10, "total_tokens": 610 }, "model_context_window": 258_400 } } })
+        ),
+    )
+    .unwrap();
+    let s_cx1 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-nocl")
+    })
+    .await
+    .expect("codex-nocl Turn 1");
+    assert_eq!(s_cx1.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+    append_bytes(
+        &log_codex_nocl,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "turn_context", "payload": { "cwd": "/tmp" } }),
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 900, "cached_input_tokens": 0, "output_tokens": 20, "total_tokens": 920 }, "model_context_window": 258_400 } } })
+        )
+        .as_bytes(),
+    );
+    let s_cx2 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("codex-nocl") && s.last_input_tokens == 900
+    })
+    .await
+    .expect("codex-nocl Turn 2");
+    assert_eq!(
+        s_cx2.workspace_id.as_deref(),
+        Some(ws_a.id.as_str()),
+        "later `/tmp` turn_context must NEVER clobber bound Codex workspace"
+    );
+
+    let log_claude_nocl = claude_root.join("claude-nocl.jsonl");
+    fs::write(
+        &log_claude_nocl,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "sessionId": "claude-nocl",
+                "cwd": repo_a.to_string_lossy(),
+                "message": { "role": "user", "content": "Work on repo-alpha" }
+            })
+        ),
+    )
+    .unwrap();
+    let s_cl1 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("claude-nocl")
+    })
+    .await
+    .expect("claude-nocl Turn 1");
+    assert_eq!(s_cl1.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+    append_bytes(
+        &log_claude_nocl,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "sessionId": "claude-nocl",
+                "cwd": home_dir.to_string_lossy(),
+                "message": { "role": "user", "content": "Still working, shell briefly at HOME" }
+            })
+        )
+        .as_bytes(),
+    );
+    let s_cl2 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("claude-nocl") && s.line_cursor == 2
+    })
+    .await
+    .expect("claude-nocl Turn 2");
+    assert_eq!(
+        s_cl2.workspace_id.as_deref(),
+        Some(ws_a.id.as_str()),
+        "later `$HOME` cwd record must NEVER clobber bound Claude Code workspace"
+    );
+
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn feature7b_r3_audit_regressions_pending_rebind_sticky_topic_and_deleted_target_workspace() {
+    let tmp = TempDir::new("feature7b-r3-pending-rebind");
+    let db_path = tmp.path().join("r3-pending-rebind.db");
+    let codex_root = tmp.path().join("codex-sessions");
+    let ws_w_dir = tmp.path().join("ws-w");
+    let ws_del_dir = tmp.path().join("ws-to-delete");
+    let repo_real_dir = tmp.path().join("repo-real");
+    for d in [&codex_root, &ws_w_dir, &ws_del_dir, &repo_real_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let (ws_w, topic_t1, topic_t2, ws_del, topic_del, ws_real) = {
+        let g = GraftStore::open(&db_path).unwrap();
+        let w = g.get_or_create_workspace(&ws_w_dir, Some("ws-w")).unwrap();
+        let t1 = g.create_topic(&w.id, "Topic T1", "", true).unwrap();
+        let t2 = g.create_topic(&w.id, "Topic T2", "", false).unwrap();
+        let wd = g
+            .get_or_create_workspace(&ws_del_dir, Some("ws-to-delete"))
+            .unwrap();
+        let td = g.create_topic(&wd.id, "Doomed Topic", "", true).unwrap();
+        let wr = g
+            .get_or_create_workspace(&repo_real_dir, Some("repo-real"))
+            .unwrap();
+        (w, t1, t2, wd, td, wr)
+    };
+
+    let dated = codex_root.join("2026/12/30");
+    fs::create_dir_all(&dated).unwrap();
+
+    let watcher = SessionWatcher::start_with_db_path(
+        &db_path,
+        WatcherConfig {
+            roots: vec![WatchRoot::new(AgentSource::Codex, &codex_root)],
+            fallback_scan_ms: 80,
+            scan_on_start: true,
+            initial_scan_max_age_secs: None,
+            distill_on_initial_scan: false,
+            auto_create_workspace: true,
+            fallback_workspace_path: None,
+            ..WatcherConfig::default()
+        },
+    )
+    .unwrap();
+    let mut rx = watcher.subscribe();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // --- Repro A1: Pending same-workspace manual rebind (W, T2) + out-of-band DB row (W, T1)
+    //               with 0-delta (file_len == db.byte_offset) ---
+    let log_oob_zero = dated.join("rollout-oob-zero-delta.jsonl");
+    watcher.rebind_session_binding(&log_oob_zero, ws_w.id.clone(), topic_t2.id.clone());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let zero_body = format!(
+        "{}\n{}\n",
+        json!({ "type": "session_meta", "payload": { "session_id": "oob-zero-delta", "cwd": ws_w_dir.to_string_lossy() } }),
+        json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 500, "cached_input_tokens": 0, "output_tokens": 10, "total_tokens": 510 }, "model_context_window": 258_400 } } })
+    );
+    fs::write(&log_oob_zero, zero_body.as_bytes()).unwrap();
+    let canon_zero = std::fs::canonicalize(&log_oob_zero).unwrap();
+    {
+        let g = GraftStore::open(&db_path).unwrap();
+        let _ = g
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_w.id.clone()),
+                topic_id: Some(topic_t1.id.clone()),
+                tool: ToolKind::Codex,
+                external_session_id: Some("oob-zero-delta".to_string()),
+                log_path: canon_zero.to_string_lossy().to_string(),
+                cwd: Some(ws_w.root_path.clone()),
+                input_tokens: 500,
+                output_tokens: 10,
+                cached_tokens: 0,
+                total_tokens: 510,
+                byte_offset: zero_body.len() as i64,
+                line_cursor: 2,
+                epoch: 0,
+                is_active: true,
+                last_event_at: None,
+            })
+            .unwrap();
+    }
+    // Poll DB briefly until fallback scan discovers `log_oob_zero` and persists pending (W, T2).
+    let persisted_t2 = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Ok(Some(sess)) = GraftStore::open(&db_path)
+                .unwrap()
+                .get_session_by_log_path(&canon_zero.to_string_lossy())
+            {
+                if sess.topic_id.as_deref() == Some(topic_t2.id.as_str()) {
+                    return sess;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("pending manual rebind (W, T2) must persist to DB even on 0-delta lazy hydration");
+    assert_eq!(persisted_t2.topic_id.as_deref(), Some(topic_t2.id.as_str()));
+
+    // --- Repro A2: Pending same-workspace manual rebind (W, T2) + out-of-band DB row (W, T1)
+    //               with growth (new bytes beyond db.byte_offset) ---
+    let log_oob_grow = dated.join("rollout-oob-grow.jsonl");
+    watcher.rebind_session_binding(&log_oob_grow, ws_w.id.clone(), topic_t2.id.clone());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let grow_line1 = format!(
+        "{}\n",
+        json!({ "type": "session_meta", "payload": { "session_id": "oob-grow", "cwd": ws_w_dir.to_string_lossy() } })
+    );
+    let grow_line2 = format!(
+        "{}\n",
+        json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 1200, "cached_input_tokens": 0, "output_tokens": 20, "total_tokens": 1220 }, "model_context_window": 258_400 } } })
+    );
+    // Insert DB row BEFORE writing full file so lazy load + growth runs with DB pointing at T1.
+    fs::write(&log_oob_grow, grow_line1.as_bytes()).unwrap();
+    let canon_grow = std::fs::canonicalize(&log_oob_grow).unwrap();
+    {
+        let g = GraftStore::open(&db_path).unwrap();
+        let _ = g
+            .upsert_session(UpsertSessionInput {
+                workspace_id: Some(ws_w.id.clone()),
+                topic_id: Some(topic_t1.id.clone()),
+                tool: ToolKind::Codex,
+                external_session_id: Some("oob-grow".to_string()),
+                log_path: canon_grow.to_string_lossy().to_string(),
+                cwd: Some(ws_w.root_path.clone()),
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_tokens: 0,
+                total_tokens: 0,
+                byte_offset: grow_line1.len() as i64,
+                line_cursor: 1,
+                epoch: 0,
+                is_active: true,
+                last_event_at: None,
+            })
+            .unwrap();
+    }
+    append_bytes(&log_oob_grow, grow_line2.as_bytes());
+    let s_grow = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("oob-grow") && s.last_input_tokens == 1200
+    })
+    .await
+    .expect("oob-grow snapshot");
+    assert_eq!(s_grow.workspace_id.as_deref(), Some(ws_w.id.as_str()));
+    assert_eq!(
+        s_grow.topic_id.as_deref(),
+        Some(topic_t2.id.as_str()),
+        "pending manual rebind (W, T2) must NOT be reverted to older DB topic T1"
+    );
+
+    // --- Repro B: Pending manual rebind targeting a workspace deleted BEFORE Turn 1 ---
+    //     Must NOT wedge `cwd_provenance = Mapped` with `cwd = None`!
+    let log_del_t1 = dated.join("rollout-deleted-target-t1.jsonl");
+    let log_del_t2 = dated.join("rollout-deleted-target-t2.jsonl");
+    watcher.rebind_session_binding(&log_del_t1, ws_del.id.clone(), topic_del.id.clone());
+    watcher.rebind_session_binding(&log_del_t2, ws_del.id.clone(), topic_del.id.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Delete `ws_del` before either file exists!
+    {
+        let g = GraftStore::open(&db_path).unwrap();
+        g.delete_workspace(&ws_del.id).unwrap();
+    }
+
+    // B1: Turn 1 carries Explicit `repo_real_dir` -> must immediately resolve to `ws_real`!
+    fs::write(
+        &log_del_t1,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "del-target-t1", "cwd": repo_real_dir.to_string_lossy() } }),
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 700, "cached_input_tokens": 0, "output_tokens": 10, "total_tokens": 710 }, "model_context_window": 258_400 } } })
+        ),
+    )
+    .unwrap();
+    let s_del1 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("del-target-t1")
+    })
+    .await
+    .expect("del-target-t1 snapshot");
+    assert_eq!(
+        s_del1.workspace_id.as_deref(),
+        Some(ws_real.id.as_str()),
+        "deleted pending target workspace must reset Mapped provenance so Turn 1 Explicit cwd resolves"
+    );
+
+    // B2: Turn 1 has NO cwd (only telemetry -> unbound), then Turn 2 has Explicit `repo_real_dir`
+    //     -> must NOT remain wedged at Mapped on Turn 2!
+    fs::write(
+        &log_del_t2,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": { "session_id": "del-target-t2" } }),
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 800, "cached_input_tokens": 0, "output_tokens": 10, "total_tokens": 810 }, "model_context_window": 258_400 } } })
+        ),
+    )
+    .unwrap();
+    let s_del2_t1 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("del-target-t2") && s.last_input_tokens == 800
+    })
+    .await
+    .expect("del-target-t2 Turn 1");
+    assert_eq!(s_del2_t1.workspace_id, None);
+    append_bytes(
+        &log_del_t2,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "turn_context", "payload": { "cwd": repo_real_dir.to_string_lossy() } }),
+            json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": { "input_tokens": 950, "cached_input_tokens": 0, "output_tokens": 15, "total_tokens": 965 }, "model_context_window": 258_400 } } })
+        )
+        .as_bytes(),
+    );
+    let s_del2_t2 = wait_for_session_update(&mut rx, Duration::from_secs(4), |s| {
+        s.external_session_id.as_deref() == Some("del-target-t2") && s.last_input_tokens == 950
+    })
+    .await
+    .expect("del-target-t2 Turn 2");
+    assert_eq!(
+        s_del2_t2.workspace_id.as_deref(),
+        Some(ws_real.id.as_str()),
+        "deleted pending target workspace must NOT leave Mapped wedged across Turn 2"
+    );
+
+    watcher.shutdown().await;
 }

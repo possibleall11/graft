@@ -19,6 +19,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
+use graft_core::{canonicalize_workspace_path, parse_brief_routing_ref, BriefRoutingRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
@@ -165,16 +166,20 @@ pub struct IncrementalCursor {
 /// Provenance / confidence strength of a session's resolved workspace (`cwd`).
 ///
 /// Ordered strictly from weakest to strongest so weaker heuristics (such as
-/// prose path mentions) can never hijack a workspace established by a stronger
-/// signal or an explicit `session_workspace_map` binding.
+/// ephemeral Codex scratch folders or prose path mentions) can never hijack a
+/// workspace established by a stronger signal, explicit `session_workspace_map`
+/// binding, or a pasted Graft Brief routing header:
+/// `BriefHeader > Mapped > Explicit > ToolCall > Prose > EphemeralCwd > Fallback`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CwdProvenance {
     Fallback = 1,
-    Prose = 2,
-    ToolCall = 3,
-    Explicit = 4,
-    Mapped = 5,
+    EphemeralCwd = 2,
+    Prose = 3,
+    ToolCall = 4,
+    Explicit = 5,
+    Mapped = 6,
+    BriefHeader = 7,
 }
 
 /// Result of incrementally parsing newly completed lines from a transcript file.
@@ -186,6 +191,11 @@ pub struct ParsedTranscriptDelta {
     pub cwd: Option<String>,
     #[serde(default)]
     pub cwd_provenance: Option<CwdProvenance>,
+    /// Routing reference parsed from a pasted Graft Brief header in a user turn
+    /// (raw or Markdown-escaped), enabling immediate Turn-0 routing back to the
+    /// originating `(workspace_id, topic_id)` or legacy `workspace_name`.
+    #[serde(default)]
+    pub brief_routing: Option<BriefRoutingRef>,
     pub model: Option<String>,
     pub latest_telemetry: Option<TokenTelemetry>,
     pub context_limit_hint: Option<u64>,
@@ -243,7 +253,24 @@ impl ParsedTranscriptDelta {
         }
     }
 
+    fn record_brief_routing(&mut self, brief_ref: BriefRoutingRef) {
+        let new_has_exact_ids = brief_ref.workspace_id.is_some() && brief_ref.topic_id.is_some();
+        let existing_has_exact_ids = self
+            .brief_routing
+            .as_ref()
+            .is_some_and(|b| b.workspace_id.is_some() && b.topic_id.is_some());
+
+        if new_has_exact_ids || !existing_has_exact_ids {
+            self.brief_routing = Some(brief_ref);
+        }
+    }
+
     fn push_turn(&mut self, turn: TurnRecord, line_end_offset: u64) {
+        if turn.role == TurnRole::User {
+            if let Some(brief_ref) = parse_brief_routing_ref(&turn.text) {
+                self.record_brief_routing(brief_ref);
+            }
+        }
         self.turns.push(turn);
         self.turn_end_offsets.push(line_end_offset);
     }
@@ -420,6 +447,7 @@ pub fn parse_transcript_incremental_with_limit(
         },
         cwd: None,
         cwd_provenance: None,
+        brief_routing: None,
         model: None,
         latest_telemetry: None,
         context_limit_hint: None,
@@ -606,6 +634,7 @@ fn has_prior_user_turn_before(
         external_session_id: None,
         cwd: None,
         cwd_provenance: None,
+        brief_routing: None,
         model: None,
         latest_telemetry: None,
         context_limit_hint: None,
@@ -1121,7 +1150,8 @@ fn parse_codex_record(
                     delta.external_session_id = Some(sid);
                 }
                 if let Some(cwd) = extract_non_empty_str(p.get("cwd")) {
-                    delta.set_cwd(cwd, CwdProvenance::Explicit);
+                    let prov = codex_cwd_provenance(&cwd);
+                    delta.set_cwd(cwd, prov);
                 }
                 if let Some(model) = extract_non_empty_str(p.get("model")).or_else(|| {
                     p.get("base_instructions")
@@ -1134,10 +1164,9 @@ fn parse_codex_record(
         }
         "turn_context" => {
             if let Some(p) = payload {
-                if delta.cwd.is_none() {
-                    if let Some(cwd) = extract_non_empty_str(p.get("cwd")) {
-                        delta.set_cwd(cwd, CwdProvenance::Explicit);
-                    }
+                if let Some(cwd) = extract_non_empty_str(p.get("cwd")) {
+                    let prov = codex_cwd_provenance(&cwd);
+                    delta.set_cwd(cwd, prov);
                 }
                 if let Some(model) = extract_non_empty_str(p.get("model")) {
                     delta.model = Some(model);
@@ -1223,36 +1252,65 @@ fn parse_codex_record(
             let Some(p) = payload else {
                 return;
             };
-            if p.get("type").and_then(Value::as_str) != Some("message") {
-                return;
-            }
-            let role_str = p.get("role").and_then(Value::as_str).unwrap_or("");
-            let role = match role_str {
-                "user" => TurnRole::User,
-                "assistant" => TurnRole::Assistant,
-                // Explicitly ignore `developer` / `system` prompt messages for turn deltas.
-                _ => return,
-            };
+            let item_type = p.get("type").and_then(Value::as_str).unwrap_or("");
+            match item_type {
+                "message" => {
+                    let role_str = p.get("role").and_then(Value::as_str).unwrap_or("");
+                    let role = match role_str {
+                        "user" => TurnRole::User,
+                        "assistant" => TurnRole::Assistant,
+                        // Explicitly ignore `developer` / `system` prompt messages for turn deltas.
+                        _ => return,
+                    };
 
-            let mut env_cwd = None;
-            let text = extract_codex_message_text(p.get("content"), role, &mut env_cwd);
-            if delta.cwd.is_none() {
-                if let Some(cwd) = env_cwd {
-                    delta.set_cwd(cwd, CwdProvenance::Explicit);
+                    let mut env_cwd = None;
+                    let text = extract_codex_message_text(p.get("content"), role, &mut env_cwd);
+                    if let Some(cwd) = env_cwd {
+                        let prov = codex_cwd_provenance(&cwd);
+                        delta.set_cwd(cwd, prov);
+                    }
+                    if !text.is_empty() {
+                        if delta
+                            .cwd_provenance
+                            .is_none_or(|existing| existing < CwdProvenance::Prose)
+                        {
+                            if let Some(ws) = infer_workspace_from_text(&text) {
+                                delta.set_cwd(ws, CwdProvenance::Prose);
+                            }
+                        }
+                        delta.push_turn(
+                            TurnRecord {
+                                role,
+                                text,
+                                thinking: None,
+                                timestamp,
+                                model: delta.model.clone(),
+                                line_number,
+                            },
+                            line_end_offset,
+                        );
+                    }
                 }
+                "function_call" | "custom_tool_call"
+                    if delta
+                        .cwd_provenance
+                        .is_none_or(|existing| existing < CwdProvenance::ToolCall) =>
+                {
+                    if let Some(ws) = infer_workspace_from_codex_tool_call(p) {
+                        delta.set_cwd(ws, CwdProvenance::ToolCall);
+                    }
+                }
+                _ => {}
             }
-            if !text.is_empty() {
-                delta.push_turn(
-                    TurnRecord {
-                        role,
-                        text,
-                        thinking: None,
-                        timestamp,
-                        model: delta.model.clone(),
-                        line_number,
-                    },
-                    line_end_offset,
-                );
+        }
+        "function_call" | "custom_tool_call"
+            if delta
+                .cwd_provenance
+                .is_none_or(|existing| existing < CwdProvenance::ToolCall) =>
+        {
+            let target = payload.unwrap_or(obj);
+            if let Some(ws) = infer_workspace_from_codex_tool_call(target) {
+                delta.set_cwd(ws, CwdProvenance::ToolCall);
             }
         }
         _ => {}
@@ -1297,29 +1355,51 @@ fn extract_codex_message_text(
 }
 
 /// Filter out Codex harness boilerplate blocks (`<environment_context>`, `# AGENTS.md instructions`)
-/// while opportunistically extracting `<cwd>...</cwd>` if `cwd` is not yet known.
+/// while opportunistically extracting `<cwd>...</cwd>` if `cwd` is not yet known and preserving
+/// any actual user message content that appears after a closed wrapper tag.
 fn filter_codex_block(
     raw: &str,
     role: TurnRole,
     cwd_slot: &mut Option<String>,
 ) -> Option<String> {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
 
     if role == TurnRole::User {
-        if trimmed.starts_with("<environment_context>") {
-            if cwd_slot.is_none() {
-                if let Some(cwd) = extract_xml_tag_value(trimmed, "cwd") {
-                    *cwd_slot = Some(cwd);
+        loop {
+            if trimmed.starts_with("<environment_context>") {
+                if cwd_slot.is_none() {
+                    if let Some(cwd) = extract_xml_tag_value(trimmed, "cwd") {
+                        *cwd_slot = Some(cwd);
+                    }
                 }
+                if let Some(close_idx) = trimmed.find("</environment_context>") {
+                    let after = trimmed[close_idx + "</environment_context>".len()..].trim();
+                    if after.is_empty() {
+                        return None;
+                    }
+                    trimmed = after;
+                    continue;
+                }
+                return None;
             }
-            return None;
-        }
-        if trimmed.starts_with("# AGENTS.md instructions") || trimmed.starts_with("<INSTRUCTIONS>")
-        {
-            return None;
+            if trimmed.starts_with("<INSTRUCTIONS>") {
+                if let Some(close_idx) = trimmed.find("</INSTRUCTIONS>") {
+                    let after = trimmed[close_idx + "</INSTRUCTIONS>".len()..].trim();
+                    if after.is_empty() {
+                        return None;
+                    }
+                    trimmed = after;
+                    continue;
+                }
+                return None;
+            }
+            if trimmed.starts_with("# AGENTS.md instructions") {
+                return None;
+            }
+            break;
         }
     }
 
@@ -1360,7 +1440,12 @@ fn parse_claude_record(
     }
 
     if let Some(cwd) = extract_non_empty_str(obj.get("cwd")) {
-        delta.set_cwd(cwd, CwdProvenance::Explicit);
+        let prov = if is_disallowed_workspace_path(&cwd) {
+            CwdProvenance::Fallback
+        } else {
+            CwdProvenance::Explicit
+        };
+        delta.set_cwd(cwd, prov);
     }
 
     let record_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1623,6 +1708,541 @@ fn unescape_tool_arg_path(raw: &str) -> String {
         .to_string()
 }
 
+/// Returns `true` when `path` points to a Codex Desktop ephemeral dated thread
+/// scratch folder such as `.../Documents/Codex/YYYY-MM-DD/<slug>` (or
+/// `.../Codex/YYYY-MM-DD/<slug>` / `.../Codex/YYYY-MM-DD`) AND the folder is NOT
+/// itself inside a real git repository (no `.git` directory or gitfile at or under
+/// the `Codex` segment).
+pub fn is_ephemeral_codex_cwd(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+
+    let raw_path = Path::new(trimmed);
+    // For absolute paths, resolve symlinked ancestors (even when the leaf does not yet
+    // exist!) via `graft_core::canonicalize_workspace_path` so our decision matches
+    // `GraftStore::get_or_create_workspace` identically for existing and non-existent
+    // paths: symlinks into a real git repo are NOT ephemeral, while symlinks (or
+    // non-existent children under symlinks) pointing into `.../Codex/YYYY-MM-DD/...` ARE.
+    if raw_path.is_absolute() {
+        let canon = canonicalize_workspace_path(raw_path);
+        return is_ephemeral_codex_path_normalized(&canon);
+    }
+
+    is_ephemeral_codex_path_normalized(raw_path)
+}
+
+fn is_iso_date_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let Ok(year) = seg[0..4].parse::<u16>() else {
+        return false;
+    };
+    let Ok(month) = seg[5..7].parse::<u8>() else {
+        return false;
+    };
+    let Ok(day) = seg[8..10].parse::<u8>() else {
+        return false;
+    };
+    (1970..=2999).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn is_ephemeral_codex_path_normalized(path: &Path) -> bool {
+    let mut normalized = PathBuf::new();
+    let mut prefixes: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.pop() {
+                    prefixes.pop();
+                }
+            }
+            Component::Normal(seg) => {
+                normalized.push(seg);
+                prefixes.push((normalized.clone(), seg.to_str().map(String::from)));
+            }
+            other => {
+                normalized.push(other.as_os_str());
+                prefixes.push((normalized.clone(), None));
+            }
+        }
+    }
+
+    for i in 0..prefixes.len() {
+        let Some(ref seg) = prefixes[i].1 else {
+            continue;
+        };
+        if !seg.eq_ignore_ascii_case("codex") {
+            continue;
+        }
+        let Some(Some(ref date_seg)) = prefixes.get(i + 1).map(|(_, s)| s) else {
+            continue;
+        };
+        if !is_iso_date_segment(date_seg) {
+            continue;
+        }
+
+        // Real git repos hosted at `.../codex` itself (e.g. `codex/.git`) or under
+        // `.../Codex/YYYY-MM-DD/<repo>` are NOT ephemeral, while dotfiles `.git` above
+        // `Codex` (e.g. `$HOME/.git`) are intentionally ignored.
+        let has_git_repo = prefixes[i..]
+            .iter()
+            .any(|(prefix, _)| prefix.join(".git").exists());
+        if !has_git_repo {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn codex_cwd_provenance(cwd: &str) -> CwdProvenance {
+    if is_ephemeral_codex_cwd(cwd) {
+        CwdProvenance::EphemeralCwd
+    } else if is_disallowed_workspace_path(cwd) {
+        CwdProvenance::Fallback
+    } else {
+        CwdProvenance::Explicit
+    }
+}
+
+const MAX_CODEX_TOOL_TEXT_SCAN_BYTES: usize = 64 * 1024;
+const MAX_CODEX_TOOL_FS_PROBES: usize = 256;
+const MAX_CODEX_TOOL_JSON_ITEMS: usize = 512;
+
+/// Shared CPU + syscall budget across a single `infer_workspace_from_codex_tool_call`
+/// invocation so an adversarial multi-megabyte JSONL tool call line (e.g. massive JSON
+/// arrays or repeated path tokens) remains strictly bounded in O(1) time and syscalls.
+struct CodexToolScanBudget {
+    remaining_bytes: usize,
+    remaining_probes: usize,
+    remaining_items: usize,
+}
+
+impl CodexToolScanBudget {
+    fn new() -> Self {
+        Self {
+            remaining_bytes: MAX_CODEX_TOOL_TEXT_SCAN_BYTES,
+            remaining_probes: MAX_CODEX_TOOL_FS_PROBES,
+            remaining_items: MAX_CODEX_TOOL_JSON_ITEMS,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.remaining_probes == 0 || self.remaining_items == 0
+    }
+
+    fn take_item(&mut self) -> bool {
+        if self.remaining_items == 0 {
+            return false;
+        }
+        self.remaining_items -= 1;
+        true
+    }
+
+    fn take_text_slice<'a>(&mut self, text: &'a str) -> Option<&'a str> {
+        if text.is_empty() || self.remaining_bytes == 0 || self.remaining_probes == 0 {
+            return None;
+        }
+        let slice = if text.len() > self.remaining_bytes {
+            let mut end = self.remaining_bytes;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &text[..end]
+        } else {
+            text
+        };
+        if slice.is_empty() {
+            return None;
+        }
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(slice.len());
+        Some(slice)
+    }
+
+    fn take_probe(&mut self) -> bool {
+        if self.remaining_probes == 0 {
+            return false;
+        }
+        self.remaining_probes -= 1;
+        true
+    }
+}
+
+fn probe_candidate_project_root(
+    candidate: &str,
+    budget: &mut CodexToolScanBudget,
+) -> Option<String> {
+    if !candidate.starts_with('/')
+        || candidate.starts_with("//")
+        || candidate.matches('/').count() < 2
+    {
+        return None;
+    }
+    if !budget.take_probe() {
+        return None;
+    }
+    if is_ephemeral_codex_cwd(candidate) {
+        return None;
+    }
+    let ws = normalize_candidate_workspace(candidate, true, true)?;
+    (!is_ephemeral_codex_cwd(&ws)).then_some(ws)
+}
+
+/// Scan Codex `function_call` / `custom_tool_call` payloads for real existing
+/// repository paths (`workdir`, `cwd`, `path`, `file_path`, or absolute paths
+/// inside shell commands / patches resolving to a `.git` or project manifest root),
+/// strictly respecting `is_disallowed_workspace_path`, ignoring ephemeral Codex
+/// scratch folders, and enforcing strict O(N) byte/item/syscall budgets.
+fn infer_workspace_from_codex_tool_call(
+    payload: &serde_json::Map<String, Value>,
+) -> Option<String> {
+    let mut budget = CodexToolScanBudget::new();
+    for key in ["arguments", "input", "args"] {
+        if budget.exhausted() {
+            return None;
+        }
+        if let Some(val) = payload.get(key) {
+            if let Some(ws) = extract_workspace_from_codex_tool_value(val, 0, &mut budget) {
+                return Some(ws);
+            }
+        }
+    }
+    if budget.exhausted() {
+        return None;
+    }
+    extract_workspace_from_codex_tool_object(payload, 0, &mut budget)
+}
+
+fn extract_workspace_from_codex_tool_value(
+    val: &Value,
+    depth: usize,
+    budget: &mut CodexToolScanBudget,
+) -> Option<String> {
+    if depth > 4 || !budget.take_item() || budget.remaining_probes == 0 {
+        return None;
+    }
+    match val {
+        Value::Object(map) => extract_workspace_from_codex_tool_object(map, depth + 1, budget),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && trimmed.len() <= MAX_CODEX_TOOL_TEXT_SCAN_BYTES
+            {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some(ws) =
+                        extract_workspace_from_codex_tool_value(&parsed, depth + 1, budget)
+                    {
+                        return Some(ws);
+                    }
+                }
+            }
+            extract_project_root_from_shell_text(trimmed, budget)
+        }
+        Value::Array(items) => {
+            for item in items {
+                if budget.exhausted() {
+                    break;
+                }
+                if let Some(ws) = extract_workspace_from_codex_tool_value(item, depth + 1, budget)
+                {
+                    return Some(ws);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_workspace_from_codex_tool_object(
+    map: &serde_json::Map<String, Value>,
+    depth: usize,
+    budget: &mut CodexToolScanBudget,
+) -> Option<String> {
+    if depth > 5 || !budget.take_item() || budget.remaining_probes == 0 {
+        return None;
+    }
+
+    const PATH_KEYS: &[&str] = &[
+        "workdir",
+        "cwd",
+        "Cwd",
+        "working_dir",
+        "working_directory",
+        "path",
+        "Path",
+        "file_path",
+        "FilePath",
+        "target_file",
+        "TargetFile",
+        "directory",
+        "DirectoryPath",
+        "dir",
+        "root",
+    ];
+    for key in PATH_KEYS {
+        if budget.remaining_probes == 0 {
+            return None;
+        }
+        if let Some(raw) = extract_non_empty_str(map.get(*key)) {
+            let unescaped = unescape_tool_arg_path(&raw);
+            if let Some(ws) = probe_candidate_project_root(&unescaped, budget) {
+                return Some(ws);
+            }
+        }
+    }
+
+    const SHELL_KEYS: &[&str] = &["cmd", "command", "script", "input", "patch", "args"];
+    for key in SHELL_KEYS {
+        if budget.exhausted() || budget.remaining_bytes == 0 {
+            break;
+        }
+        if let Some(val) = map.get(*key) {
+            match val {
+                Value::String(s) => {
+                    if let Some(ws) = extract_project_root_from_shell_text(s, budget) {
+                        return Some(ws);
+                    }
+                }
+                Value::Array(arr) => {
+                    for elem in arr {
+                        if budget.exhausted() || budget.remaining_bytes == 0 {
+                            break;
+                        }
+                        if !budget.take_item() {
+                            break;
+                        }
+                        if let Some(s) = elem.as_str() {
+                            if let Some(ws) = extract_project_root_from_shell_text(s, budget) {
+                                return Some(ws);
+                            }
+                        }
+                    }
+                }
+                Value::Object(nested) => {
+                    if let Some(ws) =
+                        extract_workspace_from_codex_tool_object(nested, depth + 1, budget)
+                    {
+                        return Some(ws);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    None
+}
+
+fn scan_escaped_double_quoted_paths(
+    line: &str,
+    budget: &mut CodexToolScanBudget,
+) -> Option<String> {
+    let mut pos = 0usize;
+    while pos < line.len() {
+        if budget.remaining_probes == 0 {
+            return None;
+        }
+        let rel = line[pos..].find("\\\"")?;
+        let start = pos + rel + 2;
+        pos = start;
+        if start >= line.len() {
+            return None;
+        }
+        let after_open = &line[start..];
+        let trimmed_start = after_open.trim_start_matches([' ', '\t']);
+        if !trimmed_start.starts_with('/') || trimmed_start.starts_with("//") {
+            continue;
+        }
+        let close_rel = after_open.find("\\\"")?;
+        pos = start + close_rel + 2;
+        let inner = after_open[..close_rel].trim();
+        if let Some(ws) = probe_candidate_project_root(inner, budget) {
+            return Some(ws);
+        }
+    }
+    None
+}
+
+fn scan_unescaped_quoted_paths(
+    line: &str,
+    quote: u8,
+    budget: &mut CodexToolScanBudget,
+) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if budget.remaining_probes == 0 {
+            return None;
+        }
+        let b = bytes[i];
+        if quote == b'"' && escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if quote == b'"' && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == quote {
+            let is_contraction = quote == b'\''
+                && i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let start = i + 1;
+            i = start;
+            if is_contraction || start >= bytes.len() {
+                continue;
+            }
+            let after_open = &line[start..];
+            let trimmed_start = after_open.trim_start_matches([' ', '\t']);
+            if !trimmed_start.starts_with('/') || trimmed_start.starts_with("//") {
+                continue;
+            }
+            // Advance strictly forward so every byte on `line` is visited at most once (O(N)).
+            let mut j = start;
+            let mut inner_escaped = false;
+            let mut close_pos = None;
+            while j < bytes.len() {
+                let bj = bytes[j];
+                if quote == b'"' && inner_escaped {
+                    inner_escaped = false;
+                    j += 1;
+                    continue;
+                }
+                if quote == b'"' && bj == b'\\' {
+                    inner_escaped = true;
+                    j += 1;
+                    continue;
+                }
+                if bj == quote {
+                    close_pos = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            let end = close_pos?;
+            i = end + 1;
+            escaped = false;
+            let inner = line[start..end].trim();
+            if let Some(ws) = probe_candidate_project_root(inner, budget) {
+                return Some(ws);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_project_root_from_shell_text(
+    text: &str,
+    budget: &mut CodexToolScanBudget,
+) -> Option<String> {
+    let slice = budget.take_text_slice(text)?;
+
+    // 1. Scan `apply_patch` file header lines first so unquoted paths containing spaces
+    //    (e.g. `*** Update File: /Users/me/My Repo/src/lib.rs`) are preserved intact.
+    const PATCH_HEADER_PREFIXES: &[&str] = &[
+        "*** Update File:",
+        "*** Add File:",
+        "*** Delete File:",
+        "*** Move to:",
+    ];
+    for line in slice.lines() {
+        if budget.remaining_probes == 0 {
+            return None;
+        }
+        let trimmed_line = line.trim();
+        for prefix in PATCH_HEADER_PREFIXES {
+            if let Some(rest) = trimmed_line.strip_prefix(prefix) {
+                let candidate = rest
+                    .trim()
+                    .trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+                if let Some(ws) = probe_candidate_project_root(candidate, budget) {
+                    return Some(ws);
+                }
+            }
+        }
+    }
+
+    // 2. Strictly O(N) linear per-line quoted path scans handling BOTH escaped `\"...\"`
+    //    nested pairs (e.g. `bash -lc "cd \"/Users/me/My Repo\" && git status"`) and
+    //    unescaped `"..."` / `'...'` pairs without rescanning tails or letting apostrophes
+    //    (`don't`) or Rust lifetimes (`'a`) swallow quoted paths.
+    for line in slice.lines() {
+        if budget.remaining_probes == 0 {
+            return None;
+        }
+        if line.contains("\\\"") {
+            if let Some(ws) = scan_escaped_double_quoted_paths(line, budget) {
+                return Some(ws);
+            }
+        }
+        if line.contains('"') {
+            if let Some(ws) = scan_unescaped_quoted_paths(line, b'"', budget) {
+                return Some(ws);
+            }
+        }
+        if line.contains('\'') {
+            if let Some(ws) = scan_unescaped_quoted_paths(line, b'\'', budget) {
+                return Some(ws);
+            }
+        }
+    }
+
+    // 3. Scan whitespace/delimiter-separated tokens, supporting `--flag=/abs/path`, `KEY=/abs/path`,
+    //    and shell separators (`;`, `|`, `&`).
+    for raw_word in slice.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&')) {
+        if budget.remaining_probes == 0 {
+            return None;
+        }
+        let trimmed = raw_word.trim_matches(|c| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ':' | '<' | '>'
+            )
+        });
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = if trimmed.starts_with('/') {
+            trimmed
+        } else if let Some((_, rhs)) = trimmed.split_once('=') {
+            let rhs_clean = rhs.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+            if rhs_clean.starts_with('/') {
+                rhs_clean
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        if let Some(ws) = probe_candidate_project_root(candidate, budget) {
+            return Some(ws);
+        }
+    }
+
+    None
+}
+
 fn infer_workspace_from_tool_calls(tool_calls: Option<&Value>) -> Option<String> {
     let calls = tool_calls?.as_array()?;
     const PATH_KEYS: &[&str] = &[
@@ -1642,8 +2262,12 @@ fn infer_workspace_from_tool_calls(tool_calls: Option<&Value>) -> Option<String>
         for key in PATH_KEYS {
             if let Some(raw) = extract_non_empty_str(args.get(*key)) {
                 let unescaped = unescape_tool_arg_path(&raw);
-                if let Some(ws) = normalize_candidate_workspace(&unescaped, true, false) {
-                    return Some(ws);
+                if !is_ephemeral_codex_cwd(&unescaped) {
+                    if let Some(ws) = normalize_candidate_workspace(&unescaped, true, false) {
+                        if !is_ephemeral_codex_cwd(&ws) {
+                            return Some(ws);
+                        }
+                    }
                 }
             }
         }
@@ -1667,8 +2291,12 @@ fn infer_workspace_from_text(text: &str) -> Option<String> {
                     .next()
                     .unwrap_or("")
                     .trim_matches(|c| matches!(c, '`' | '"' | '\'' | ',' | ';'));
-                if let Some(ws) = normalize_candidate_workspace(token, true, false) {
-                    return Some(ws);
+                if !is_ephemeral_codex_cwd(token) {
+                    if let Some(ws) = normalize_candidate_workspace(token, true, false) {
+                        if !is_ephemeral_codex_cwd(&ws) {
+                            return Some(ws);
+                        }
+                    }
                 }
             }
         }
@@ -1684,10 +2312,15 @@ fn infer_workspace_from_text(text: &str) -> Option<String> {
                 '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '<' | '>'
             )
         });
-        if cleaned.starts_with('/') && !cleaned.starts_with("//") && cleaned.matches('/').count() >= 2
+        if cleaned.starts_with('/')
+            && !cleaned.starts_with("//")
+            && cleaned.matches('/').count() >= 2
+            && !is_ephemeral_codex_cwd(cleaned)
         {
             if let Some(ws) = normalize_candidate_workspace(cleaned, true, true) {
-                return Some(ws);
+                if !is_ephemeral_codex_cwd(&ws) {
+                    return Some(ws);
+                }
             }
         }
     }
@@ -1695,7 +2328,7 @@ fn infer_workspace_from_text(text: &str) -> Option<String> {
     None
 }
 
-/// Returns `true` for container, OS/system, temporary, traversal, or internal
+/// Returns `true` for container, relative, OS/system, temporary, traversal, or internal
 /// agent/Graft paths that must NEVER be auto-created as a `Workspace` root
 /// (across Antigravity, Codex, and Claude Code).
 pub(crate) fn is_disallowed_workspace_path(path_str: &str) -> bool {
@@ -1704,28 +2337,32 @@ pub(crate) fn is_disallowed_workspace_path(path_str: &str) -> bool {
         return true;
     }
 
+    let raw_path = Path::new(trimmed);
+    // Reject relative paths so `GraftStore::get_or_create_workspace` can never resolve them
+    // against Graft's process working directory.
+    if !raw_path.is_absolute() {
+        return true;
+    }
+
     // Reject explicit parent-directory traversal (`..`) in the raw input before normalizing.
-    if Path::new(trimmed)
+    if raw_path
         .components()
         .any(|c| matches!(c, Component::ParentDir))
     {
         return true;
     }
 
-    // Collapse redundant `/` and `.` segments, and also check canonical target if it exists.
+    // Collapse redundant `/` and `.` segments, then also evaluate canonicalized ancestors
+    // (even for non-existent leaves!) to match `GraftStore::get_or_create_workspace` identically.
     let lexical = lexically_normalize_path(trimmed);
     if is_disallowed_normalized_path(&lexical) {
         return true;
     }
 
-    let lex_path = Path::new(&lexical);
-    if lex_path.exists() {
-        if let Ok(canon) = std::fs::canonicalize(lex_path) {
-            let canon_str = canon.to_string_lossy();
-            if is_disallowed_normalized_path(&canon_str) {
-                return true;
-            }
-        }
+    let canon = canonicalize_workspace_path(Path::new(&lexical));
+    let canon_str = canon.to_string_lossy();
+    if is_disallowed_normalized_path(&canon_str) {
+        return true;
     }
 
     false
@@ -1747,8 +2384,45 @@ fn lexically_normalize_path(raw: &str) -> String {
     }
 }
 
+fn path_eq_platform(a: &str, b: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        a == b
+    }
+}
+
+fn path_has_prefix_platform(path_str: &str, prefix: &str) -> bool {
+    if path_eq_platform(path_str, prefix) {
+        return true;
+    }
+    let with_slash = format!("{prefix}/");
+    #[cfg(target_os = "macos")]
+    {
+        path_str
+            .get(..with_slash.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&with_slash))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        path_str.starts_with(&with_slash)
+    }
+}
+
 fn contains_path_marker(path_str: &str, marker: &str) -> bool {
-    path_str.ends_with(marker) || path_str.contains(&format!("{marker}/"))
+    #[cfg(target_os = "macos")]
+    {
+        let p = path_str.to_ascii_lowercase();
+        let m = marker.to_ascii_lowercase();
+        p.ends_with(&m) || p.contains(&format!("{m}/"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        path_str.ends_with(marker) || path_str.contains(&format!("{marker}/"))
+    }
 }
 
 fn is_disallowed_normalized_path(path_str: &str) -> bool {
@@ -1757,23 +2431,23 @@ fn is_disallowed_normalized_path(path_str: &str) -> bool {
     // Reject root `/`, home-root containers, and the user's `$HOME` directory itself
     // (running in `$HOME` or reading `~/.zshrc` must never auto-create a workspace at
     // `$HOME` that swallows every project beneath `$HOME`).
+    const CONTAINER_ROOTS: &[&str] = &["/Users", "/home", "/root", "/var", "/private", "/private/var"];
     if normalized_trimmed.is_empty()
-        || matches!(
-            normalized_trimmed,
-            "/Users" | "/home" | "/root" | "/var" | "/private" | "/private/var"
-        )
+        || CONTAINER_ROOTS
+            .iter()
+            .any(|root| path_eq_platform(normalized_trimmed, root))
     {
         return true;
     }
 
     if let Some(home) = dirs::home_dir() {
         let home_raw = home.to_string_lossy();
-        if normalized_trimmed == home_raw.trim_end_matches('/') {
+        if path_eq_platform(normalized_trimmed, home_raw.trim_end_matches('/')) {
             return true;
         }
         if let Ok(canon_home) = std::fs::canonicalize(&home) {
             let canon_raw = canon_home.to_string_lossy();
-            if normalized_trimmed == canon_raw.trim_end_matches('/') {
+            if path_eq_platform(normalized_trimmed, canon_raw.trim_end_matches('/')) {
                 return true;
             }
         }
@@ -1821,9 +2495,9 @@ fn is_disallowed_normalized_path(path_str: &str) -> bool {
         "/private/var/tmp",
         "/private/var/empty",
     ];
-    DISALLOWED_PREFIXES.iter().any(|prefix| {
-        normalized_trimmed == *prefix || normalized_trimmed.starts_with(&format!("{prefix}/"))
-    })
+    DISALLOWED_PREFIXES
+        .iter()
+        .any(|prefix| path_has_prefix_platform(normalized_trimmed, prefix))
 }
 
 fn normalize_candidate_workspace(
@@ -1875,14 +2549,22 @@ fn normalize_candidate_workspace(
 
 fn find_project_root(start_dir: &Path) -> Option<PathBuf> {
     // Prefer nearest `.git` root first so workspace sub-crates resolve to the repo root.
+    // Stop walking once hitting a disallowed root (e.g. `$HOME` or `/`) so a dotfiles `.git`
+    // in `$HOME` never masks a nested project manifest.
     for anc in start_dir.ancestors() {
+        if is_disallowed_workspace_path(&anc.to_string_lossy()) {
+            break;
+        }
         if anc.join(".git").exists() {
             return Some(anc.to_path_buf());
         }
     }
-    // Otherwise pick the highest project-manifest directory within ancestors.
+    // Otherwise pick the highest project-manifest directory within allowed ancestors.
     let mut best: Option<PathBuf> = None;
     for anc in start_dir.ancestors() {
+        if is_disallowed_workspace_path(&anc.to_string_lossy()) {
+            break;
+        }
         if anc.join("Cargo.toml").exists()
             || anc.join("package.json").exists()
             || anc.join("pyproject.toml").exists()
